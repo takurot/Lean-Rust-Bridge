@@ -1,0 +1,13 @@
+[package]
+name = "lean-bridge"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "CLI and code generation tools bridging Lean 4 reference models with Rust implementations"
+
+[dependencies]
+lean-bridge-runtime = { workspace = true }
+syn = { workspace = true }
+thiserror = { workspace = true }
