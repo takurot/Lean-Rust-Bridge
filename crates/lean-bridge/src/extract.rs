@@ -2,7 +2,8 @@
 
 use crate::config::LoadedConfig;
 use crate::ident::{
-    is_ascii_ident_syntax, is_lean_generated_type_collision, is_lean_reserved, is_raw_ident,
+    is_ascii_ident_syntax, is_lean_enum_variant_collision, is_lean_generated_type_collision,
+    is_lean_reserved, is_lean_struct_field_collision, is_raw_ident,
     is_reserved_generated_module_name, is_rust_ident, is_rust_keyword, is_valid_module_path,
     is_valid_target_id_ident,
 };
@@ -1165,10 +1166,18 @@ fn collect_shadowed_use(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentRole {
+    ModelType,
+    TransitionFn,
+    StructField,
+    EnumVariant,
+}
+
 fn validate_ident(
     path: &str,
     ident: &syn::Ident,
-    is_model_type: bool,
+    role: IdentRole,
     diags: &mut Vec<ExtractDiagnostic>,
 ) -> String {
     let raw = ident.to_string();
@@ -1192,16 +1201,18 @@ fn validate_ident(
         ));
         return raw;
     }
-    if is_rust_keyword(&raw)
-        || is_lean_reserved(&raw)
-        || (is_model_type && is_lean_generated_type_collision(&raw))
-    {
+    let role_collision = match role {
+        IdentRole::ModelType | IdentRole::TransitionFn => is_lean_generated_type_collision(&raw),
+        IdentRole::StructField => is_lean_struct_field_collision(&raw),
+        IdentRole::EnumVariant => is_lean_enum_variant_collision(&raw),
+    };
+    if is_rust_keyword(&raw) || is_lean_reserved(&raw) || role_collision {
         diags.push(make_diag(
             path,
             Some(ident.span()),
             "RESERVED_IDENTIFIER",
             format!(
-                "identifier '{raw}' conflicts with a Rust/Lean reserved keyword or generated type"
+                "identifier '{raw}' conflicts with a Rust/Lean reserved keyword or generated member"
             ),
             "choose a non-reserved ASCII identifier",
         ));
@@ -1306,7 +1317,7 @@ fn parse_model_struct(
             "remove generic and lifetime parameters from MVP models",
         ));
     }
-    let name = validate_ident(path, &st.ident, true, diags);
+    let name = validate_ident(path, &st.ident, IdentRole::ModelType, diags);
     check_required_derives(path, &st.attrs, st.ident.span(), &name, diags);
 
     let Fields::Named(named) = &st.fields else {
@@ -1343,7 +1354,7 @@ fn parse_model_struct(
         );
         check_pub_visibility(path, &f.vis, "NON_PUBLIC_FIELD", "struct field", diags);
         let ident = f.ident.as_ref().expect("named field has ident");
-        let fname = validate_ident(path, ident, false, diags);
+        let fname = validate_ident(path, ident, IdentRole::StructField, diags);
         if !seen_fields.insert(fname.clone()) {
             diags.push(make_diag(
                 path,
@@ -1389,7 +1400,7 @@ fn parse_model_enum(
             "remove generic and lifetime parameters from MVP models",
         ));
     }
-    let name = validate_ident(path, &en.ident, true, diags);
+    let name = validate_ident(path, &en.ident, IdentRole::ModelType, diags);
     check_required_derives(path, &en.attrs, en.ident.span(), &name, diags);
 
     if en.variants.is_empty() {
@@ -1414,7 +1425,7 @@ fn parse_model_enum(
             "on an enum variant",
             diags,
         );
-        let vname = validate_ident(path, &v.ident, false, diags);
+        let vname = validate_ident(path, &v.ident, IdentRole::EnumVariant, diags);
         if !seen_variants.insert(vname.clone()) {
             diags.push(make_diag(
                 path,
@@ -1515,7 +1526,7 @@ fn parse_transition_fn(
             "use concrete `State`, `Event`, and `Error` types",
         ));
     }
-    let name = validate_ident(path, &func.sig.ident, false, diags);
+    let name = validate_ident(path, &func.sig.ident, IdentRole::TransitionFn, diags);
 
     let mut typed_args = Vec::new();
     for input in &func.sig.inputs {
@@ -2495,6 +2506,35 @@ pub const fn step(s: State, _e: Event) -> std::result::Result<State, Error> {
             &format!(
                 "/// @lean_bridge model\n#[derive(Clone, Debug)]\n#[allow(non_camel_case_types)]\npub struct step {{ pub v: u8 }}\n{COUNTER_SRC}"
             ),
+            "RESERVED_IDENTIFIER",
+        );
+        assert_code(
+            &COUNTER_SRC.replace("pub struct State", "pub struct Repr"),
+            "RESERVED_IDENTIFIER",
+        );
+        assert_code(
+            &COUNTER_SRC.replace("pub struct State", "pub struct init_ok"),
+            "RESERVED_IDENTIFIER",
+        );
+        assert_code(
+            &COUNTER_SRC.replace("pub count: u8", "pub mk: u8"),
+            "RESERVED_IDENTIFIER",
+        );
+        assert_code(&COUNTER_SRC.replace("Inc,", "rec,"), "RESERVED_IDENTIFIER");
+        assert_code(
+            &COUNTER_SRC.replace("Inc,", "ofNat,"),
+            "RESERVED_IDENTIFIER",
+        );
+        assert_code(
+            &COUNTER_SRC.replace("pub fn step(", "pub fn Bool("),
+            "RESERVED_IDENTIFIER",
+        );
+        assert_code(
+            &COUNTER_SRC.replace("pub fn step(", "pub fn inv("),
+            "RESERVED_IDENTIFIER",
+        );
+        assert_code(
+            &COUNTER_SRC.replace("pub count: u8", "pub meta: u8"),
             "RESERVED_IDENTIFIER",
         );
         assert_code(

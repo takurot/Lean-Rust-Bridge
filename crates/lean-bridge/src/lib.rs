@@ -6,11 +6,15 @@ pub mod extract;
 pub mod ident;
 pub mod init;
 pub mod ir;
+pub mod lean_gen;
+pub mod sync;
+pub mod sync_engine;
 
 use crate::cargo_meta::CargoMetaError;
 use crate::config::ConfigError;
 use crate::extract::ExtractError;
 use crate::init::{run_init, InitError, InitOptions};
+use crate::sync::{run_sync, SyncError, SyncOptions};
 use clap::{error::ErrorKind, Parser, Subcommand};
 use lean_bridge_runtime::oracle::ExitCode;
 use std::ffi::OsString;
@@ -41,6 +45,15 @@ pub enum Commands {
         #[arg(long, value_name = "DIR", default_value = ".")]
         dir: PathBuf,
     },
+    /// Extract Rust target IR, generate Lean artifacts, and sync or verify managed files.
+    Sync {
+        /// Check for drift or extra managed files without writing anything (exits 1 on drift).
+        #[arg(long)]
+        check: bool,
+        /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+    },
     /// Print CLI version.
     Version,
     /// Print CLI and phase status information.
@@ -62,10 +75,12 @@ pub enum CliError {
     Init(#[from] InitError),
     #[error(transparent)]
     Extract(#[from] ExtractError),
+    #[error(transparent)]
+    Sync(#[from] SyncError),
 }
 
 impl CliError {
-    /// Maps CLI and subcommand errors to `docs/SPEC.md` §8 exit codes (`4` or `6`).
+    /// Maps CLI and subcommand errors to `docs/SPEC.md` §8 exit codes (`1`, `4`, or `6`).
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::Syntax(_) | Self::Usage(_) => ExitCode::ConfigOrSyntaxError,
@@ -73,6 +88,7 @@ impl CliError {
             Self::CargoMeta(e) => e.exit_code(),
             Self::Init(e) => e.exit_code(),
             Self::Extract(e) => e.exit_code(),
+            Self::Sync(e) => e.exit_code(),
         }
     }
 }
@@ -114,7 +130,7 @@ where
     match cli.command {
         Commands::Version => Ok(format!("lean-bridge {}", env!("CARGO_PKG_VERSION"))),
         Commands::Info => Ok(format!(
-            "lean-bridge {} (Phase 1 P1-1/P1-2: config, cargo metadata, init, AST extractor, IR)",
+            "lean-bridge {} (Phase 1 P1-1/P1-2/P1-3: config, cargo metadata, init, AST extractor, IR, sync)",
             env!("CARGO_PKG_VERSION")
         )),
         Commands::Init { lean_version, dir } => {
@@ -123,6 +139,13 @@ where
                 lean_version,
             })?;
             Ok(outcome.guidance)
+        }
+        Commands::Sync { check, config } => {
+            let outcome = run_sync(&SyncOptions {
+                config_path: config,
+                check,
+            })?;
+            Ok(outcome.summary)
         }
     }
 }
