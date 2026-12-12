@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lean-bridge",
+    "crates/lean-bridge-runtime",
+    "examples/counter-poc",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "MIT"
+repository = "https://github.com/takurot/Lean-Rust-Bridge"
+
+[workspace.dependencies]
+lean-bridge-runtime = { path = "crates/lean-bridge-runtime" }
+proptest = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+syn = { version = "2.0", features = ["full"] }
+thiserror = "2.0"

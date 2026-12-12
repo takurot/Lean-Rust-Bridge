@@ -1,0 +1,13 @@
+[package]
+name = "lean-bridge-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Runtime support library for Lean-Rust-Bridge (strict JSON, JSON Lines v1 oracle IPC, and Lean audit classification)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
