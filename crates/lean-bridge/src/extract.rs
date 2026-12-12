@@ -3,18 +3,19 @@
 use crate::config::LoadedConfig;
 use crate::ident::{
     is_ascii_ident_syntax, is_lean_generated_type_collision, is_lean_reserved, is_raw_ident,
-    is_rust_keyword,
+    is_reserved_generated_module_name, is_rust_ident, is_rust_keyword, is_valid_module_path,
+    is_valid_target_id_ident,
 };
 use crate::ir::{
     normalize_source_rel_path, IrDocument, IrEnumVariant, IrMappingRules, IrPrimitive,
     IrStructField, IrTransition, IrTypeDef, IrTypeKind, IrTypeRef, IR_SCHEMA_VERSION,
 };
 use lean_bridge_runtime::oracle::ExitCode;
-use proc_macro2::Span;
+use proc_macro2::{Span, TokenStream};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{
@@ -178,11 +179,7 @@ fn err_single(diag: ExtractDiagnostic) -> ExtractError {
     }
 }
 
-/// Extracts and validates a target Rust source string into Normalized IR + SHA-256 + spans.
-pub fn extract_from_str(
-    source: &str,
-    ctx: &ExtractContext,
-) -> Result<ExtractedTarget, ExtractError> {
+fn validate_extract_context(ctx: &ExtractContext) -> Result<String, ExtractError> {
     let norm_path = normalize_source_rel_path(&ctx.source_rel_path).map_err(|reason| {
         err_single(make_diag(
             &ctx.source_rel_path,
@@ -192,6 +189,44 @@ pub fn extract_from_str(
             "configure `target.source` as a relative POSIX path",
         ))
     })?;
+    if !is_valid_target_id_ident(&ctx.target_id)
+        || is_reserved_generated_module_name(&ctx.target_id)
+    {
+        return Err(err_single(make_diag(
+            &norm_path,
+            None,
+            "INVALID_CONTEXT",
+            format!("invalid extract context target_id '{}'", ctx.target_id),
+            "set a valid non-reserved ASCII identifier for `target.id`",
+        )));
+    }
+    if !is_rust_ident(&ctx.crate_name) {
+        return Err(err_single(make_diag(
+            &norm_path,
+            None,
+            "INVALID_CONTEXT",
+            format!("invalid extract context crate_name '{}'", ctx.crate_name),
+            "provide a valid ASCII Rust crate identifier",
+        )));
+    }
+    if !is_valid_module_path(&ctx.module) {
+        return Err(err_single(make_diag(
+            &norm_path,
+            None,
+            "INVALID_CONTEXT",
+            format!("invalid extract context module '{}'", ctx.module),
+            "provide `::`-separated ASCII module identifiers",
+        )));
+    }
+    Ok(norm_path)
+}
+
+/// Extracts and validates a target Rust source string into Normalized IR + SHA-256 + spans.
+pub fn extract_from_str(
+    source: &str,
+    ctx: &ExtractContext,
+) -> Result<ExtractedTarget, ExtractError> {
+    let norm_path = validate_extract_context(ctx)?;
 
     let file = syn::parse_file(source).map_err(|e| {
         err_single(make_diag(
@@ -297,16 +332,16 @@ pub fn extract_from_str(
         ));
     } else if transitions.len() > 1 {
         for extra in &transitions[1..] {
-            diags.push(make_diag(
-                &norm_path,
-                None,
-                "MULTIPLE_TRANSITIONS",
-                format!(
+            diags.push(ExtractDiagnostic {
+                path: norm_path.clone(),
+                location: Some(extra.loc),
+                code: "MULTIPLE_TRANSITIONS",
+                reason: format!(
                     "multiple `@lean_bridge transition` functions found (including '{}'); MVP allows exactly 1",
                     extra.name
                 ),
-                "keep only one `@lean_bridge transition` function in the target file",
-            ));
+                hint: "keep only one `@lean_bridge transition` function in the target file".to_owned(),
+            });
         }
     }
 
@@ -376,6 +411,19 @@ pub fn extract_from_str(
     let trans = &transitions[0];
     spans.transition = Some(trans.loc);
 
+    if model_indices.contains_key(&trans.name) {
+        diags.push(ExtractDiagnostic {
+            path: norm_path.clone(),
+            location: Some(trans.loc),
+            code: "RESERVED_IDENTIFIER",
+            reason: format!(
+                "transition function '{}' conflicts with `@lean_bridge model` '{}' in Lean namespace `Spec`",
+                trans.name, trans.name
+            ),
+            hint: "rename either the transition function or the model type".to_owned(),
+        });
+    }
+
     let ir_transition = validate_transition_signature(
         &norm_path,
         trans,
@@ -413,24 +461,71 @@ pub fn extract_from_str(
     })
 }
 
+fn strip_trailing_components(full: &Path, rel: &Path) -> Option<PathBuf> {
+    let full_comps: Vec<_> = full.components().collect();
+    let rel_comps: Vec<_> = rel.components().collect();
+    if rel_comps.is_empty() || full_comps.len() < rel_comps.len() {
+        return None;
+    }
+    let split_idx = full_comps.len() - rel_comps.len();
+    if full_comps[split_idx..] == rel_comps[..] {
+        let root: PathBuf = full_comps[..split_idx].iter().collect();
+        Some(if root.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            root
+        })
+    } else {
+        None
+    }
+}
+
 /// Reads a Rust source file and runs `extract_from_str`.
 pub fn extract_from_file(
     source_path: &Path,
     ctx: &ExtractContext,
 ) -> Result<ExtractedTarget, ExtractError> {
-    let source = fs::read_to_string(source_path).map_err(|e| {
+    let norm_path = validate_extract_context(ctx)?;
+    let meta = fs::symlink_metadata(source_path).map_err(|e| {
         err_single(make_diag(
-            &ctx.source_rel_path,
+            &norm_path,
             None,
             "FILE_READ_ERROR",
-            format!("failed to read '{}': {e}", source_path.display()),
+            format!("failed to read '{norm_path}': {e}"),
+            "verify `target.source` exists and is valid UTF-8",
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        if let Some(inferred_root) = strip_trailing_components(source_path, Path::new(&norm_path)) {
+            if let (Ok(canon_root), Ok(canon_file)) = (
+                fs::canonicalize(&inferred_root),
+                fs::canonicalize(source_path),
+            ) {
+                if !canon_file.starts_with(&canon_root) {
+                    return Err(err_single(make_diag(
+                        &norm_path,
+                        None,
+                        "SYMLINK_OUTSIDE_ROOT",
+                        format!("symlink target for '{norm_path}' escapes project root"),
+                        "keep `target.source` inside the project root without external symlinks",
+                    )));
+                }
+            }
+        }
+    }
+    let source = fs::read_to_string(source_path).map_err(|e| {
+        err_single(make_diag(
+            &norm_path,
+            None,
+            "FILE_READ_ERROR",
+            format!("failed to read '{norm_path}': {e}"),
             "verify `target.source` exists and is valid UTF-8",
         ))
     })?;
     extract_from_str(&source, ctx)
 }
 
-/// Validates `[target].transition` and `[generation.ranges]` against extracted IR.
+/// Validates `[target]` identity/source/module/transition and `[generation.ranges]` against extracted IR.
 pub fn validate_config_against_ir(
     loaded: &LoadedConfig,
     extracted: &ExtractedTarget,
@@ -449,6 +544,36 @@ pub fn validate_config_against_ir(
                 ir.target_id, loaded.config.target.id
             ),
             "re-extract IR using the current lean-bridge.toml target.id",
+        ));
+    }
+
+    match normalize_source_rel_path(&loaded.config.target.source) {
+        Ok(cfg_src) if cfg_src == ir.source_rel_path => {}
+        _ => {
+            diags.push(make_diag(
+                &cfg_path,
+                None,
+                "IR_CONFIG_MISMATCH",
+                format!(
+                    "IR source_rel_path '{}' does not match config target.source '{}'",
+                    ir.source_rel_path, loaded.config.target.source
+                ),
+                "re-extract IR using the current lean-bridge.toml target.source",
+            ));
+        }
+    }
+
+    let expected_module_path = format!("{}::{}", ir.crate_name, loaded.config.target.module);
+    if ir.module_path != expected_module_path {
+        diags.push(make_diag(
+            &cfg_path,
+            None,
+            "IR_CONFIG_MISMATCH",
+            format!(
+                "IR module_path '{}' does not match config target.module '{}'",
+                ir.module_path, loaded.config.target.module
+            ),
+            "re-extract IR using the current lean-bridge.toml target.module",
         ));
     }
 
@@ -751,16 +876,62 @@ fn reject_any_directive_in_attrs(
     }
 }
 
+fn check_macro_tokens(
+    path: &str,
+    tokens: &TokenStream,
+    span: Span,
+    diags: &mut Vec<ExtractDiagnostic>,
+) {
+    let rendered = tokens.to_string();
+    if rendered.contains("@lean_bridge") || rendered.contains("@ lean_bridge") {
+        diags.push(make_diag(
+            path,
+            Some(span),
+            "MACRO_GENERATED_ITEM",
+            "macro invocations cannot define `@lean_bridge` declarations",
+            "expand the declarations directly as top-level Rust items",
+        ));
+    }
+}
+
+fn scan_block(path: &str, block: &syn::Block, diags: &mut Vec<ExtractDiagnostic>) {
+    for stmt in &block.stmts {
+        match stmt {
+            syn::Stmt::Item(sub) => {
+                reject_any_directive_in_attrs(
+                    path,
+                    item_attrs(sub),
+                    "MISPLACED_DIRECTIVE",
+                    "inside a function body",
+                    diags,
+                );
+                scan_nested_items_and_macros(path, std::slice::from_ref(sub), diags);
+            }
+            syn::Stmt::Macro(m) => {
+                reject_any_directive_in_attrs(
+                    path,
+                    &m.attrs,
+                    "MISPLACED_DIRECTIVE",
+                    "inside a function body",
+                    diags,
+                );
+                check_macro_tokens(path, &m.mac.tokens, m.span(), diags);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn scan_nested_items_and_macros(path: &str, items: &[Item], diags: &mut Vec<ExtractDiagnostic>) {
     for item in items {
         match item {
+            Item::Fn(f) => scan_block(path, &f.block, diags),
             Item::Macro(m) => {
                 let has_attr_dir = m.attrs.iter().any(|a| {
                     doc_lines(a)
                         .is_some_and(|ls| ls.iter().any(|l| is_lean_bridge_prefix(l.trim())))
                 });
-                let tokens_have_dir = m.mac.tokens.to_string().contains("@lean_bridge");
-                if has_attr_dir || tokens_have_dir {
+                if has_attr_dir {
                     diags.push(make_diag(
                         path,
                         Some(m.span()),
@@ -768,60 +939,130 @@ fn scan_nested_items_and_macros(path: &str, items: &[Item], diags: &mut Vec<Extr
                         "macro invocations cannot define `@lean_bridge` declarations",
                         "expand the declarations directly as top-level Rust items",
                     ));
+                } else {
+                    check_macro_tokens(path, &m.mac.tokens, m.span(), diags);
                 }
             }
             Item::Impl(imp) => {
                 for ii in &imp.items {
-                    let attrs = match ii {
-                        ImplItem::Const(x) => &x.attrs,
-                        ImplItem::Fn(x) => &x.attrs,
-                        ImplItem::Type(x) => &x.attrs,
-                        ImplItem::Macro(x) => &x.attrs,
-                        _ => continue,
-                    };
-                    reject_any_directive_in_attrs(
-                        path,
-                        attrs,
-                        "MISPLACED_DIRECTIVE",
-                        "inside an `impl` block",
-                        diags,
-                    );
+                    match ii {
+                        ImplItem::Const(x) => reject_any_directive_in_attrs(
+                            path,
+                            &x.attrs,
+                            "MISPLACED_DIRECTIVE",
+                            "inside an `impl` block",
+                            diags,
+                        ),
+                        ImplItem::Type(x) => reject_any_directive_in_attrs(
+                            path,
+                            &x.attrs,
+                            "MISPLACED_DIRECTIVE",
+                            "inside an `impl` block",
+                            diags,
+                        ),
+                        ImplItem::Fn(x) => {
+                            reject_any_directive_in_attrs(
+                                path,
+                                &x.attrs,
+                                "MISPLACED_DIRECTIVE",
+                                "inside an `impl` block",
+                                diags,
+                            );
+                            scan_block(path, &x.block, diags);
+                        }
+                        ImplItem::Macro(x) => {
+                            reject_any_directive_in_attrs(
+                                path,
+                                &x.attrs,
+                                "MISPLACED_DIRECTIVE",
+                                "inside an `impl` block",
+                                diags,
+                            );
+                            check_macro_tokens(path, &x.mac.tokens, x.span(), diags);
+                        }
+                        _ => {}
+                    }
                 }
             }
             Item::Trait(tr) => {
                 for ti in &tr.items {
-                    let attrs = match ti {
-                        TraitItem::Const(x) => &x.attrs,
-                        TraitItem::Fn(x) => &x.attrs,
-                        TraitItem::Type(x) => &x.attrs,
-                        TraitItem::Macro(x) => &x.attrs,
-                        _ => continue,
-                    };
-                    reject_any_directive_in_attrs(
-                        path,
-                        attrs,
-                        "MISPLACED_DIRECTIVE",
-                        "inside a `trait` block",
-                        diags,
-                    );
+                    match ti {
+                        TraitItem::Const(x) => reject_any_directive_in_attrs(
+                            path,
+                            &x.attrs,
+                            "MISPLACED_DIRECTIVE",
+                            "inside a `trait` block",
+                            diags,
+                        ),
+                        TraitItem::Type(x) => reject_any_directive_in_attrs(
+                            path,
+                            &x.attrs,
+                            "MISPLACED_DIRECTIVE",
+                            "inside a `trait` block",
+                            diags,
+                        ),
+                        TraitItem::Fn(x) => {
+                            reject_any_directive_in_attrs(
+                                path,
+                                &x.attrs,
+                                "MISPLACED_DIRECTIVE",
+                                "inside a `trait` block",
+                                diags,
+                            );
+                            if let Some(block) = &x.default {
+                                scan_block(path, block, diags);
+                            }
+                        }
+                        TraitItem::Macro(x) => {
+                            reject_any_directive_in_attrs(
+                                path,
+                                &x.attrs,
+                                "MISPLACED_DIRECTIVE",
+                                "inside a `trait` block",
+                                diags,
+                            );
+                            check_macro_tokens(path, &x.mac.tokens, x.span(), diags);
+                        }
+                        _ => {}
+                    }
                 }
             }
             Item::ForeignMod(fm) => {
                 for fi in &fm.items {
-                    let attrs = match fi {
-                        syn::ForeignItem::Fn(x) => &x.attrs,
-                        syn::ForeignItem::Static(x) => &x.attrs,
-                        syn::ForeignItem::Type(x) => &x.attrs,
-                        syn::ForeignItem::Macro(x) => &x.attrs,
-                        _ => continue,
-                    };
-                    reject_any_directive_in_attrs(
-                        path,
-                        attrs,
-                        "MISPLACED_DIRECTIVE",
-                        "inside an `extern` block",
-                        diags,
-                    );
+                    match fi {
+                        syn::ForeignItem::Fn(x) => reject_any_directive_in_attrs(
+                            path,
+                            &x.attrs,
+                            "MISPLACED_DIRECTIVE",
+                            "inside an `extern` block",
+                            diags,
+                        ),
+                        syn::ForeignItem::Static(x) => reject_any_directive_in_attrs(
+                            path,
+                            &x.attrs,
+                            "MISPLACED_DIRECTIVE",
+                            "inside an `extern` block",
+                            diags,
+                        ),
+                        syn::ForeignItem::Type(x) => reject_any_directive_in_attrs(
+                            path,
+                            &x.attrs,
+                            "MISPLACED_DIRECTIVE",
+                            "inside an `extern` block",
+                            diags,
+                        ),
+                        syn::ForeignItem::Macro(x) => {
+                            reject_any_directive_in_attrs(
+                                path,
+                                &x.attrs,
+                                "MISPLACED_DIRECTIVE",
+                                "inside an `extern` block",
+                                diags,
+                            );
+                            check_macro_tokens(path, &x.mac.tokens, x.span(), diags);
+                        }
+                        _ => {}
+                    }
                 }
             }
             Item::Mod(m) => {
@@ -1197,6 +1438,13 @@ fn parse_model_enum(
             Fields::Unnamed(uf) if uf.unnamed.len() == 1 => {
                 let field = &uf.unnamed[0];
                 check_no_cfg_attrs(path, &field.attrs, diags);
+                reject_any_directive_in_attrs(
+                    path,
+                    &field.attrs,
+                    "MISPLACED_DIRECTIVE",
+                    "on an enum variant payload",
+                    diags,
+                );
                 Some(field.ty.clone())
             }
             other => {
@@ -1976,6 +2224,29 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
         assert_eq!(missing.exit_code(), ExitCode::ConfigOrSyntaxError);
         assert_eq!(missing.diagnostics[0].code, "FILE_READ_ERROR");
         assert!(missing.to_string().contains("FILE_READ_ERROR"));
+        assert!(!missing.to_string().contains(&tmp.0.display().to_string()));
+
+        let mut bad_ctx = counter_ctx();
+        bad_ctx.target_id = "1Bad".to_owned();
+        let bad_ctx_err = extract_from_str(COUNTER_SRC, &bad_ctx).unwrap_err();
+        assert_eq!(bad_ctx_err.diagnostics[0].code, "INVALID_CONTEXT");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_dir = TempDir::new("outside");
+            let outside_file = outside_dir.0.join("secret.rs");
+            fs::write(&outside_file, COUNTER_SRC).unwrap();
+
+            let ws_dir = TempDir::new("symlink-ws");
+            fs::create_dir_all(ws_dir.0.join("src")).unwrap();
+            let link_file = ws_dir.0.join("src/counter.rs");
+            symlink(&outside_file, &link_file).unwrap();
+
+            let err = extract_from_file(&link_file, &counter_ctx()).unwrap_err();
+            assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
+            assert_eq!(err.diagnostics[0].code, "SYMLINK_OUTSIDE_ROOT");
+        }
     }
 
     #[test]
@@ -2086,16 +2357,29 @@ pub const fn step(s: State, _e: Event) -> std::result::Result<State, Error> {
 
     #[test]
     fn diagnoses_all_mvp_directive_visibility_syntax_and_cycle_violations() {
-        let assert_code = |src: &str, expected_code: &str| {
+        let assert_code_loc = |src: &str, expected_code: &str, expect_loc: bool| {
             let err = extract_from_str(src, &counter_ctx())
                 .expect_err(&format!("expected {expected_code} for:\n{src}"));
             assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
+            let matching: Vec<_> = err
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == expected_code)
+                .collect();
             assert!(
-                err.diagnostics.iter().any(|d| d.code == expected_code),
+                !matching.is_empty(),
                 "expected code {expected_code}, got {:?}",
                 err.diagnostics
             );
+            if expect_loc {
+                assert!(
+                    matching.iter().all(|d| d.location.is_some()),
+                    "expected location for {expected_code}, got {matching:?}"
+                );
+            }
         };
+        let assert_code =
+            |src: &str, expected_code: &str| assert_code_loc(src, expected_code, true);
 
         assert_code("fn broken( {", "SYNTAX_ERROR");
         assert_code(
@@ -2128,10 +2412,29 @@ pub const fn step(s: State, _e: Event) -> std::result::Result<State, Error> {
             &format!("macro_rules! mk {{ () => {{}} }}\nmk! {{ /// @lean_bridge model\n pub struct X {{ pub a: u8 }} }}\n{COUNTER_SRC}"),
             "MACRO_GENERATED_ITEM",
         );
-        assert_code("pub fn f() {}", "NO_MODELS");
         assert_code(
+            &format!(
+                "macro_rules! mk {{ () => {{}} }}\nimpl State {{ mk! {{ @lean_bridge model }} }}\n{COUNTER_SRC}"
+            ),
+            "MACRO_GENERATED_ITEM",
+        );
+        assert_code(
+            &format!("trait Tr {{ mk! {{ @lean_bridge model }} }}\n{COUNTER_SRC}"),
+            "MACRO_GENERATED_ITEM",
+        );
+        assert_code(
+            &format!("pub fn helper() {{ /// @lean_bridge model\n pub struct Inner {{ pub x: u8 }} }}\n{COUNTER_SRC}"),
+            "MISPLACED_DIRECTIVE",
+        );
+        assert_code(
+            &COUNTER_SRC.replace("Full,", "Full(/// @lean_bridge model\n    u8),"),
+            "MISPLACED_DIRECTIVE",
+        );
+        assert_code_loc("pub fn f() {}", "NO_MODELS", false);
+        assert_code_loc(
             "/// @lean_bridge model\n#[derive(Clone, Debug)]\npub struct State { pub count: u8 }",
             "NO_TRANSITION",
+            false,
         );
         assert_code(
             &format!("{COUNTER_SRC}\n/// @lean_bridge transition\npub fn step2(s: State, e: Event) -> Result<State, Error> {{ Ok(s) }}"),
@@ -2182,6 +2485,16 @@ pub const fn step(s: State, _e: Event) -> std::result::Result<State, Error> {
         );
         assert_code(
             &COUNTER_SRC.replace("pub struct State", "pub struct Type"),
+            "RESERVED_IDENTIFIER",
+        );
+        assert_code(
+            &COUNTER_SRC.replace("pub struct State", "pub struct validResult"),
+            "RESERVED_IDENTIFIER",
+        );
+        assert_code(
+            &format!(
+                "/// @lean_bridge model\n#[derive(Clone, Debug)]\n#[allow(non_camel_case_types)]\npub struct step {{ pub v: u8 }}\n{COUNTER_SRC}"
+            ),
             "RESERVED_IDENTIFIER",
         );
         assert_code(
@@ -2286,6 +2599,26 @@ pub const fn step(s: State, _e: Event) -> std::result::Result<State, Error> {
         let bad_trans = make_loaded_with_ranges("", "other_step");
         let err = validate_config_against_ir(&bad_trans, &ext).unwrap_err();
         assert_eq!(err.diagnostics[0].code, "TRANSITION_NAME_MISMATCH");
+
+        let mut bad_src = ok_cfg.clone();
+        bad_src.config.target.source = "src/other.rs".to_owned();
+        assert_eq!(
+            validate_config_against_ir(&bad_src, &ext)
+                .unwrap_err()
+                .diagnostics[0]
+                .code,
+            "IR_CONFIG_MISMATCH"
+        );
+
+        let mut bad_mod = ok_cfg.clone();
+        bad_mod.config.target.module = "other".to_owned();
+        assert_eq!(
+            validate_config_against_ir(&bad_mod, &ext)
+                .unwrap_err()
+                .diagnostics[0]
+                .code,
+            "IR_CONFIG_MISMATCH"
+        );
 
         let missing_ty =
             make_loaded_with_ranges("[generation.ranges]\n\"Nope.count\" = [0, 3]", "step");

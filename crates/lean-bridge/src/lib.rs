@@ -114,7 +114,7 @@ where
     match cli.command {
         Commands::Version => Ok(format!("lean-bridge {}", env!("CARGO_PKG_VERSION"))),
         Commands::Info => Ok(format!(
-            "lean-bridge {} (Phase 1 P1-1: config, cargo metadata, init)",
+            "lean-bridge {} (Phase 1 P1-1/P1-2: config, cargo metadata, init, AST extractor, IR)",
             env!("CARGO_PKG_VERSION")
         )),
         Commands::Init { lean_version, dir } => {
