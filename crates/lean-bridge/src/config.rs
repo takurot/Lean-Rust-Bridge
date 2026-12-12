@@ -1,5 +1,9 @@
 //! Parser and static validator for `lean-bridge.toml` (`schema_version = 1`).
 
+use crate::ident::{
+    is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_module_path,
+    is_valid_target_id_ident,
+};
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::strict_json::parse_u64_str;
 use serde::de::{self, SeqAccess, Visitor};
@@ -12,62 +16,6 @@ use thiserror::Error;
 
 /// Expected configuration schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
-
-const RUST_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
-    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
-    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
-    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
-    "override", "priv", "try", "typeof", "unsized", "virtual", "yield", "gen",
-];
-
-const LEAN_RESERVED: &[&str] = &[
-    "abbrev",
-    "axiom",
-    "by",
-    "class",
-    "def",
-    "deriving",
-    "do",
-    "else",
-    "end",
-    "example",
-    "extends",
-    "false",
-    "for",
-    "fun",
-    "if",
-    "import",
-    "in",
-    "inductive",
-    "instance",
-    "let",
-    "match",
-    "mut",
-    "namespace",
-    "noncomputable",
-    "opaque",
-    "open",
-    "partial",
-    "private",
-    "Prop",
-    "protected",
-    "return",
-    "section",
-    "sorry",
-    "Sort",
-    "structure",
-    "theorem",
-    "then",
-    "true",
-    "type",
-    "Type",
-    "universe",
-    "unsafe",
-    "variable",
-    "where",
-    "with",
-];
 
 /// Inclusive `[min, max]` generation bounds for a scalar field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,11 +353,24 @@ fn validate_rel_path(source_label: &Path, field: &str, raw: &str) -> Result<(), 
             hint: "provide a relative path from lean-bridge.toml".to_owned(),
         });
     }
-    if Path::new(raw).is_absolute() {
+    let mut has_drive_prefix = false;
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        has_drive_prefix = true;
+    }
+    let has_parent_traversal = raw.split(['/', '\\']).any(|seg| seg == "..");
+    if Path::new(raw).is_absolute()
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || has_drive_prefix
+        || has_parent_traversal
+    {
         return Err(ConfigError::Validation {
             path: source_label.to_path_buf(),
             field: field.to_owned(),
-            reason: format!("absolute path '{raw}' is not allowed"),
+            reason: format!(
+                "path '{raw}' must be relative within the workspace without `..` or absolute/drive prefixes"
+            ),
             hint: "use a path relative to the directory containing lean-bridge.toml".to_owned(),
         });
     }
@@ -460,12 +421,7 @@ fn validate_rs_path(
 }
 
 fn validate_target_id(source_label: &Path, id: &str) -> Result<(), ConfigError> {
-    let valid_chars = id
-        .as_bytes()
-        .first()
-        .is_some_and(|b| b.is_ascii_alphabetic())
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    if !valid_chars || is_rust_keyword(id) || is_lean_reserved(id) {
+    if !is_valid_target_id_ident(id) {
         return Err(ConfigError::Validation {
             path: source_label.to_path_buf(),
             field: "target.id".to_owned(),
@@ -474,10 +430,7 @@ fn validate_target_id(source_label: &Path, id: &str) -> Result<(), ConfigError> 
                 .to_owned(),
         });
     }
-    if matches!(
-        id.to_ascii_lowercase().as_str(),
-        "goals" | "audit" | "oracle"
-    ) {
+    if is_reserved_generated_module_name(id) {
         return Err(ConfigError::Validation {
             path: source_label.to_path_buf(),
             field: "target.id".to_owned(),
@@ -491,25 +444,14 @@ fn validate_target_id(source_label: &Path, id: &str) -> Result<(), ConfigError> 
 }
 
 fn validate_module_path(source_label: &Path, module: &str) -> Result<(), ConfigError> {
-    if module.is_empty() || module.starts_with("::") || module.ends_with("::") {
+    if !is_valid_module_path(module) {
         return Err(ConfigError::Validation {
             path: source_label.to_path_buf(),
             field: "target.module".to_owned(),
             reason: format!("invalid Rust module path '{module}'"),
-            hint: "provide `::`-separated module segments such as `counter` or `foo::bar`"
+            hint: "provide `::`-separated plain ASCII identifiers without `crate`, `self`, `super`, or keywords"
                 .to_owned(),
         });
-    }
-    for seg in module.split("::") {
-        if !is_rust_ident(seg) {
-            return Err(ConfigError::Validation {
-                path: source_label.to_path_buf(),
-                field: "target.module".to_owned(),
-                reason: format!("invalid module path segment '{seg}' in '{module}'"),
-                hint: "use plain ASCII identifiers without `crate`, `self`, `super`, or keywords"
-                    .to_owned(),
-            });
-        }
     }
     Ok(())
 }
@@ -525,32 +467,6 @@ fn validate_range_key(source_label: &Path, key: &str) -> Result<(), ConfigError>
         });
     }
     Ok(())
-}
-
-fn is_ascii_ident_syntax(s: &str) -> bool {
-    let Some(&first) = s.as_bytes().first() else {
-        return false;
-    };
-    if s == "_" || !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn is_rust_keyword(s: &str) -> bool {
-    RUST_KEYWORDS.contains(&s)
-}
-
-fn is_lean_reserved(s: &str) -> bool {
-    LEAN_RESERVED.contains(&s)
-}
-
-fn is_rust_ident(s: &str) -> bool {
-    is_ascii_ident_syntax(s) && !is_rust_keyword(s)
-}
-
-fn is_rust_lean_ident(s: &str) -> bool {
-    is_ascii_ident_syntax(s) && !is_rust_keyword(s) && !is_lean_reserved(s)
 }
 
 #[cfg(test)]
@@ -700,7 +616,16 @@ seed = "18446744073709551615"
             VALID_TOML.replace("\"State.count\"", "\"State.a.b\""),
             VALID_TOML.replace("\"State.count\"", "\"type.count\""),
             VALID_TOML.replace(r#"lean_dir = "spec""#, r#"lean_dir = "/tmp/spec""#),
+            VALID_TOML.replace(r#"lean_dir = "spec""#, r#"lean_dir = "../spec""#),
             VALID_TOML.replace(r#"lean_dir = "spec""#, r#"lean_dir = "   ""#),
+            VALID_TOML.replace(
+                r#"source = "src/counter.rs""#,
+                r#"source = "../outside.rs""#,
+            ),
+            VALID_TOML.replace(
+                r#"source = "src/counter.rs""#,
+                r#"source = "src/../outside.rs""#,
+            ),
             VALID_TOML.replace(
                 r#"source = "src/counter.rs""#,
                 r#"source = "src/counter.txt""#,
