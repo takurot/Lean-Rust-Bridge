@@ -2,10 +2,14 @@
 
 pub mod cargo_meta;
 pub mod config;
+pub mod extract;
+pub mod ident;
 pub mod init;
+pub mod ir;
 
 use crate::cargo_meta::CargoMetaError;
 use crate::config::ConfigError;
+use crate::extract::ExtractError;
 use crate::init::{run_init, InitError, InitOptions};
 use clap::{error::ErrorKind, Parser, Subcommand};
 use lean_bridge_runtime::oracle::ExitCode;
@@ -56,6 +60,8 @@ pub enum CliError {
     CargoMeta(#[from] CargoMetaError),
     #[error(transparent)]
     Init(#[from] InitError),
+    #[error(transparent)]
+    Extract(#[from] ExtractError),
 }
 
 impl CliError {
@@ -66,6 +72,7 @@ impl CliError {
             Self::Config(e) => e.exit_code(),
             Self::CargoMeta(e) => e.exit_code(),
             Self::Init(e) => e.exit_code(),
+            Self::Extract(e) => e.exit_code(),
         }
     }
 }

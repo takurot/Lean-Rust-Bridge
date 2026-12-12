@@ -1,5 +1,6 @@
 //! Parser and static validator for `lean-bridge.toml` (`schema_version = 1`).
 
+use crate::ident::{is_lean_reserved, is_rust_ident, is_rust_keyword, is_rust_lean_ident};
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::strict_json::parse_u64_str;
 use serde::de::{self, SeqAccess, Visitor};
@@ -12,62 +13,6 @@ use thiserror::Error;
 
 /// Expected configuration schema version.
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
-
-const RUST_KEYWORDS: &[&str] = &[
-    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
-    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
-    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
-    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
-    "override", "priv", "try", "typeof", "unsized", "virtual", "yield", "gen",
-];
-
-const LEAN_RESERVED: &[&str] = &[
-    "abbrev",
-    "axiom",
-    "by",
-    "class",
-    "def",
-    "deriving",
-    "do",
-    "else",
-    "end",
-    "example",
-    "extends",
-    "false",
-    "for",
-    "fun",
-    "if",
-    "import",
-    "in",
-    "inductive",
-    "instance",
-    "let",
-    "match",
-    "mut",
-    "namespace",
-    "noncomputable",
-    "opaque",
-    "open",
-    "partial",
-    "private",
-    "Prop",
-    "protected",
-    "return",
-    "section",
-    "sorry",
-    "Sort",
-    "structure",
-    "theorem",
-    "then",
-    "true",
-    "type",
-    "Type",
-    "universe",
-    "unsafe",
-    "variable",
-    "where",
-    "with",
-];
 
 /// Inclusive `[min, max]` generation bounds for a scalar field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -525,32 +470,6 @@ fn validate_range_key(source_label: &Path, key: &str) -> Result<(), ConfigError>
         });
     }
     Ok(())
-}
-
-fn is_ascii_ident_syntax(s: &str) -> bool {
-    let Some(&first) = s.as_bytes().first() else {
-        return false;
-    };
-    if s == "_" || !(first.is_ascii_alphabetic() || first == b'_') {
-        return false;
-    }
-    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}
-
-fn is_rust_keyword(s: &str) -> bool {
-    RUST_KEYWORDS.contains(&s)
-}
-
-fn is_lean_reserved(s: &str) -> bool {
-    LEAN_RESERVED.contains(&s)
-}
-
-fn is_rust_ident(s: &str) -> bool {
-    is_ascii_ident_syntax(s) && !is_rust_keyword(s)
-}
-
-fn is_rust_lean_ident(s: &str) -> bool {
-    is_ascii_ident_syntax(s) && !is_rust_keyword(s) && !is_lean_reserved(s)
 }
 
 #[cfg(test)]
