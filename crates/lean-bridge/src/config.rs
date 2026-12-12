@@ -50,15 +50,18 @@ const LEAN_RESERVED: &[&str] = &[
     "open",
     "partial",
     "private",
+    "Prop",
     "protected",
     "return",
     "section",
     "sorry",
+    "Sort",
     "structure",
     "theorem",
     "then",
     "true",
     "type",
+    "Type",
     "universe",
     "unsafe",
     "variable",
@@ -420,6 +423,14 @@ fn validate_rs_path(
     allow_mod_stem: bool,
 ) -> Result<(), ConfigError> {
     validate_rel_path(source_label, field, raw)?;
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: field.to_owned(),
+            reason: format!("expected a `.rs` file path, got directory-like path '{raw}'"),
+            hint: "remove the trailing path separator".to_owned(),
+        });
+    }
     let p = Path::new(raw);
     if p.extension().and_then(|s| s.to_str()) != Some("rs") {
         return Err(ConfigError::Validation {
@@ -695,12 +706,18 @@ seed = "18446744073709551615"
                 r#"source = "src/counter.txt""#,
             ),
             VALID_TOML.replace(
+                r#"source = "src/counter.rs""#,
+                r#"source = "src/counter.rs/""#,
+            ),
+            VALID_TOML.replace(
                 r#"generated_tests_path = "tests/lean_bridge_generated.rs""#,
                 r#"generated_tests_path = "tests/mod.rs""#,
             ),
             VALID_TOML.replace(r#"id = "Counter""#, r#"id = "Goals""#),
             VALID_TOML.replace(r#"id = "Counter""#, r#"id = "audit""#),
             VALID_TOML.replace(r#"id = "Counter""#, r#"id = "ORACLE""#),
+            VALID_TOML.replace(r#"id = "Counter""#, r#"id = "Type""#),
+            VALID_TOML.replace(r#"id = "Counter""#, r#"id = "Sort""#),
             VALID_TOML.replace(r#"id = "Counter""#, r#"id = "1Bad""#),
             VALID_TOML.replace(r#"module = "counter""#, r#"module = "crate::counter""#),
             VALID_TOML.replace(r#"module = "counter""#, r#"module = "::counter""#),

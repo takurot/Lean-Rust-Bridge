@@ -1,5 +1,5 @@
 fn main() {
-    match lean_bridge::run_cli(std::env::args()) {
+    match lean_bridge::run_cli(std::env::args_os()) {
         Ok(msg) => {
             if msg.ends_with('\n') {
                 print!("{msg}");

@@ -9,6 +9,7 @@ use crate::config::ConfigError;
 use crate::init::{run_init, InitError, InitOptions};
 use clap::{error::ErrorKind, Parser, Subcommand};
 use lean_bridge_runtime::oracle::ExitCode;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -92,9 +93,9 @@ pub fn count_annotated_items(rust_source: &str) -> Result<usize, CliError> {
 pub fn run_cli<I, S>(args: I) -> Result<String, CliError>
 where
     I: IntoIterator<Item = S>,
-    S: Into<String>,
+    S: Into<OsString>,
 {
-    let raw: Vec<String> = args.into_iter().map(Into::into).collect();
+    let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
     let cli = match Cli::try_parse_from(raw) {
         Ok(cli) => cli,
         Err(err) => match err.kind() {
@@ -152,5 +153,13 @@ pub fn step(s: State) -> State { s }
 
         let unknown = run_cli(["lean-bridge", "unknown"]).unwrap_err();
         assert_eq!(unknown.exit_code(), ExitCode::ConfigOrSyntaxError);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad_os = OsString::from_vec(vec![0xFF, 0xFE]);
+            let err = run_cli([OsString::from("lean-bridge"), bad_os]).unwrap_err();
+            assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
+        }
     }
 }

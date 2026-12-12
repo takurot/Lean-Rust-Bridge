@@ -211,8 +211,15 @@ pub fn run_init(opts: &InitOptions) -> Result<InitOutcome, InitError> {
 
 fn create_exclusive_utf8(path: &Path, content: &str) -> std::io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    file.write_all(content.as_bytes())?;
-    file.flush()
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.flush())
+    {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn rollback(created_files: &[PathBuf], created_spec_dir: Option<&PathBuf>) -> Vec<PathBuf> {

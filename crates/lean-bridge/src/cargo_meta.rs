@@ -148,11 +148,13 @@ fn normalize_path_for_match(path: &Path) -> PathBuf {
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
                 }
-            }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
             other => out.push(other.as_os_str()),
         }
     }
@@ -252,6 +254,15 @@ mod tests {
         let bad =
             parse_cargo_metadata_json("{not json", Path::new("/repo/Cargo.toml")).unwrap_err();
         assert_eq!(bad.exit_code(), ExitCode::RuntimeOrIpcError);
+
+        assert_eq!(
+            normalize_path_for_match(Path::new("../../nonexistent-workspace/Cargo.toml")),
+            PathBuf::from("../../nonexistent-workspace/Cargo.toml")
+        );
+        assert_eq!(
+            normalize_path_for_match(Path::new("/../repo/Cargo.toml")),
+            PathBuf::from("/repo/Cargo.toml")
+        );
     }
 
     #[test]
