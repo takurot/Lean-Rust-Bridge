@@ -164,7 +164,17 @@ fn acquire_file_lock(path: &Path) -> FileLockGuard {
                     path: path.to_path_buf(),
                 };
             }
-            Err(_) => thread::sleep(Duration::from_millis(100)),
+            Err(_) => {
+                if let Ok(meta) = fs::metadata(path) {
+                    if let Ok(modified) = meta.modified() {
+                        if modified.elapsed().unwrap_or_default() > Duration::from_secs(120) {
+                            let _ = fs::remove_file(path);
+                            continue;
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
         }
     }
     panic!("timed out waiting for lake build lock at {path:?}");

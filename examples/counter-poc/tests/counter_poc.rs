@@ -225,6 +225,7 @@ fn oracle_strict_json_rejects_malformed_inputs() {
     let bad_lines = [
         r#"{"v":1,"id":0,"op":"handshake","target":"Counter","ir_digest":"phase0-counter-v1","target":"Counter"}"#,
         r#"{"v":1,"id":0,"op":"handshake","target":"Counter","ir_digest":"phase0-counter-v1","extra":1}"#,
+        r#"{"v":1,"id":0,"op":"validate","state":{"count":"0"}}"#,
         r#"{"v":1,"id":1,"op":"validate","state":{"count":"01"}}"#,
         r#"{"v":1,"id":1,"op":"validate","state":{"count":"256"}}"#,
         r#"{"v":1,"id":1,"op":"check","state":{"count":"0"},"event":{"tag":"Nope"},"actual":{"ok":{"count":"1"}}}"#,
@@ -243,7 +244,7 @@ fn oracle_strict_json_rejects_malformed_inputs() {
             .expect("spawn oracle");
         {
             let stdin = child.stdin.as_mut().unwrap();
-            if idx >= 2 {
+            if idx >= 3 {
                 // valid handshake first
                 writeln!(
                     stdin,
@@ -400,20 +401,20 @@ end Spec
         }
     }
 
-    // 8. `opaque` in executable definition -> caught -> Exit 2
+    // 8. `opaque` declaration in project module -> caught at runtime by Audit.lean -> Exit 2
     {
         let dir = TempSpecDir::new("opaque-def");
         let models = dir.path.join("Models/Counter.lean");
-        let mut src = fs::read_to_string(&models).unwrap();
-        src = src.replace(
-            "def inv (s : State) : Bool :=\n  s.count <= 3",
-            "opaque sneakyOpaque (s : State) : Bool := s.count <= 3\ndef inv (s : State) : Bool := sneakyOpaque s",
-        );
-        fs::write(&models, src).unwrap();
-        // `Proofs` still won't prove `decide` on opaque, or even if build fails -> Exit 2;
-        // also test standalone reachable opaque via `post`:
+        let src = fs::read_to_string(&models).unwrap();
+        let mutated = format!("{src}\nnamespace Spec\nopaque sneakyOpaque : Nat := 0\nend Spec\n");
+        fs::write(&models, mutated).unwrap();
         let outcome = run_lake_audit(&dir.path, Some(audit_bin));
         assert_eq!(outcome.exit_code(), ExitCode::ProofAuditFailure);
+        if let LakeAuditOutcome::Audited(AuditVerdict::Failed(rep)) = outcome {
+            assert!(rep.violations.iter().any(|v| v.kind == "opaque"));
+        } else {
+            panic!("expected Audited Failed verdict with opaque violation, got {outcome:?}");
+        }
     }
 
     // 9. `unsafe def` -> rejected at kernel build -> Exit 2
@@ -481,5 +482,26 @@ end Spec
         } else {
             panic!("expected Audited Failed verdict, got {outcome:?}");
         }
+    }
+
+    // 13. Forged `Proofs/Counter.lean` omitting `import Generated.Goals` -> rejected -> Exit 2
+    {
+        let dir = TempSpecDir::new("forged-proofs");
+        let proofs = dir.path.join("Proofs/Counter.lean");
+        let forged = r#"namespace Spec
+def initial : Nat := 0
+def inv (_ : Nat) : Bool := true
+def step (s _ : Nat) : Nat := s
+def post (_ _ _ : Nat) : Bool := true
+def validResult (_ : Nat) : Bool := true
+def InitGoal : Prop := True
+def StepGoal : Prop := True
+theorem init_ok : InitGoal := trivial
+theorem step_ok : StepGoal := trivial
+end Spec
+"#;
+        fs::write(&proofs, forged).unwrap();
+        let outcome = run_lake_audit(&dir.path, Some(audit_bin));
+        assert_eq!(outcome.exit_code(), ExitCode::ProofAuditFailure);
     }
 }

@@ -287,7 +287,11 @@ def encodeResult (r : Except Spec.Error Spec.State) : Json :=
 def expectedTarget : String := "Counter"
 def expectedDigest : String := "phase0-counter-v1"
 
-def handleLine (line : String) : Except String Json := do
+def maxLineBytes : Nat := 1024 * 1024
+
+def handleLine (handshaked : Bool) (line : String) : Except String (Bool × Json) := do
+  if line.toUTF8.size > maxLineBytes then
+    throw s!"request line exceeded {maxLineBytes} bytes"
   let root ← parseStrictJson line
   let obj ← match root with
     | .obj kvs => .ok kvs.toList
@@ -298,27 +302,32 @@ def handleLine (line : String) : Except String Json := do
   let op ← getStrField obj "op"
   match op with
   | "handshake" =>
+    if handshaked then throw "duplicate handshake"
     let _ ← expectExactFields root ["v", "id", "op", "target", "ir_digest"]
     let target ← getStrField obj "target"
     let digest ← getStrField obj "ir_digest"
     let ok := target == expectedTarget && digest == expectedDigest
-    .ok <| Json.mkObj [
+    let resp := Json.mkObj [
       ("v", Json.num 1),
       ("id", Json.num id),
       ("ok", Json.bool ok),
       ("target", Json.str expectedTarget),
       ("ir_digest", Json.str expectedDigest)
     ]
+    .ok (ok, resp)
   | "validate" =>
+    if !handshaked then throw "handshake required before validate"
     let _ ← expectExactFields root ["v", "id", "op", "state"]
     let stateJson ← getObjField obj "state"
     let s ← decodeState stateJson
-    .ok <| Json.mkObj [
+    let resp := Json.mkObj [
       ("v", Json.num 1),
       ("id", Json.num id),
       ("valid", Json.bool (Spec.inv s))
     ]
+    .ok (true, resp)
   | "check" =>
+    if !handshaked then throw "handshake required before check"
     let _ ← expectExactFields root ["v", "id", "op", "state", "event", "actual"]
     let s ← decodeState (← getObjField obj "state")
     let e ← decodeEvent (← getObjField obj "event")
@@ -329,7 +338,7 @@ def handleLine (line : String) : Except String Json := do
     let expectedPost := Spec.post s e expected
     let actualValid := Spec.validResult actual
     let postOk := Spec.post s e actual
-    .ok <| Json.mkObj [
+    let resp := Json.mkObj [
       ("v", Json.num 1),
       ("id", Json.num id),
       ("valid", Json.bool valid),
@@ -339,27 +348,28 @@ def handleLine (line : String) : Except String Json := do
       ("actualValid", Json.bool actualValid),
       ("post", Json.bool postOk)
     ]
+    .ok (true, resp)
   | other => .error s!"unknown op: {other}"
 
 end BridgeOracle
 
-partial def loop (stdin stdout stderr : IO.FS.Stream) : IO UInt32 := do
+partial def loop (stdin stdout stderr : IO.FS.Stream) (handshaked : Bool) : IO UInt32 := do
   let raw ← stdin.getLine
   if raw.isEmpty then
     return 0
   let trimmed := raw.trimAscii.toString
   if trimmed.isEmpty then
-    loop stdin stdout stderr
+    loop stdin stdout stderr handshaked
   else
-    match BridgeOracle.handleLine trimmed with
-    | .ok resp =>
+    match BridgeOracle.handleLine handshaked trimmed with
+    | .ok (nextHandshaked, resp) =>
       stdout.putStrLn resp.compress
       stdout.flush
-      loop stdin stdout stderr
+      loop stdin stdout stderr nextHandshaked
     | .error msg =>
       stderr.putStrLn s!"oracle protocol error: {msg}"
       stderr.flush
       return 1
 
 def main : IO UInt32 := do
-  loop (← IO.getStdin) (← IO.getStdout) (← IO.getStderr)
+  loop (← IO.getStdin) (← IO.getStdout) (← IO.getStderr) false

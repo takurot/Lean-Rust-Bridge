@@ -293,10 +293,16 @@ impl OracleClient {
 
         match self.line_rx.recv_timeout(self.config.timeout) {
             Ok(Ok(Some(line))) => Ok(line),
-            Ok(Ok(None)) => Err(OracleError::UnexpectedEof {
-                stderr: self.stderr_snapshot(),
-            }),
-            Ok(Err(err)) => Err(err),
+            Ok(Ok(None)) => {
+                self.force_kill_and_reap();
+                Err(OracleError::UnexpectedEof {
+                    stderr: self.stderr_snapshot(),
+                })
+            }
+            Ok(Err(err)) => {
+                self.force_kill_and_reap();
+                Err(err)
+            }
             Err(RecvTimeoutError::Timeout) => {
                 self.force_kill_and_reap();
                 Err(OracleError::Timeout {
@@ -304,9 +310,12 @@ impl OracleClient {
                     stderr: self.stderr_snapshot(),
                 })
             }
-            Err(RecvTimeoutError::Disconnected) => Err(OracleError::UnexpectedEof {
-                stderr: self.stderr_snapshot(),
-            }),
+            Err(RecvTimeoutError::Disconnected) => {
+                self.force_kill_and_reap();
+                Err(OracleError::UnexpectedEof {
+                    stderr: self.stderr_snapshot(),
+                })
+            }
         }
     }
 

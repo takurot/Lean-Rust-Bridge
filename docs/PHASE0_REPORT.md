@@ -50,7 +50,7 @@ Aligned with `docs/SPEC.md` §6:
 - `handshake`: verifies `v == 1`, `id == 0`, `ok == true`, `target`, and `ir_digest` (`"phase0-counter-v1"` in Phase 0).
 - `validate`: evaluates `Spec.inv s` before invoking Rust.
 - `check`: re-evaluates `Spec.inv s` (`valid`), computes `expected := Spec.step s e`, checks `expectedValid := Spec.validResult expected`, `expectedPost := Spec.post s e expected`, `actualValid := Spec.validResult actual`, and `post := Spec.post s e actual`.
-- Both Rust (`strict_json`) and Lean (`BridgeOracle.validateNoDuplicateKeys`) reject duplicate keys, unknown/missing keys, invalid enum tags, non-canonical integer strings (`"01"`, `"-1"`, `"1_0"`), and out-of-range integers. Any protocol violation, `valid == false` on `check`, or `expectedValid == false || expectedPost == false` maps to `Exit 6` (never `Exit 3` and never shrunk by `proptest`).
+- Both Rust (`strict_json`) and Lean (`BridgeOracle.validateNoDuplicateKeys`) reject duplicate keys, unknown/missing keys, invalid enum tags, non-canonical integer strings (`"01"`, `"-1"`, `"1_0"`), out-of-range integers, lines exceeding `1 MiB`, and `validate`/`check` requests sent before a successful `handshake`. Any protocol violation, `valid == false` on `check`, or `expectedValid == false || expectedPost == false` maps to `Exit 6` (never `Exit 3` and never shrunk by `proptest`).
 
 ### `AuditReport` Schema v1 & Exit Classifier
 `Audit.lean` emits JSON (`schema_version = 1`) with `target`, `lean_version`, `passed`, `allowed_axioms`, `symbols[]`, and `violations[]`:
@@ -63,15 +63,16 @@ Aligned with `docs/SPEC.md` §6:
 
 ## 4. Lean 4.34.1 Auditable Boundary
 
-Verified empirically on Lean `4.34.1` via `examples/counter-poc/tests/counter_poc.rs` (`audit_positive_and_negative_matrix`, 12 cases):
+Verified empirically on Lean `4.34.1` via `examples/counter-poc/tests/counter_poc.rs` (`audit_positive_and_negative_matrix`, 13 cases):
 
-1. **Lean 4.34.1 `loadExts` requirement**: `Lean.importModules` defaults `loadExts := false`, which leaves `implementedByAttr`, `externAttr`, and `CSimp.ext` empty. `Generated/Audit.lean` uses `unsafe def main` calling `Lean.initSearchPath`, `Lean.enableInitializersExecution`, and `Lean.importModules ... (loadExts := true)`.
-2. **Goal Type-Checking (`example`)**: `example : Spec.InitGoal := Spec.init_ok` and `example : Spec.StepGoal := Spec.step_ok` in `Generated/Audit.lean` cause `lake build` to fail (`Exit 2`) if either theorem is deleted or replaced with a weaker statement such as `True`.
+1. **Lean 4.34.1 `loadExts` requirement**: `Lean.importModules` defaults `loadExts := false`, which leaves `implementedByAttr`, `externAttr`, and `CSimp.ext` empty. `Generated/Audit.lean` uses `unsafe def main` calling `Lean.initSearchPath`, `Lean.enableInitializersExecution`, and `Lean.importModules #[{ module := `Generated.Goals }, { module := `Proofs.Counter }] {} (loadExts := true)`.
+2. **Goal Type-Checking (`example`) & Symbol Provenance**: `Generated/Audit.lean` imports both `Generated.Goals` and `Proofs.Counter`, checks `example : Spec.InitGoal := Spec.init_ok` and `example : Spec.StepGoal := Spec.step_ok` at compile time, and verifies `moduleNameOf` for each of the 9 required symbols (`Generated.Goals`, `Models.Counter`, `Proofs.Counter`) at runtime—preventing forged `Spec.*` redefinitions if `Proofs/Counter.lean` drops `import Generated.Goals`.
 3. **Transitive Axiom Auditing (`Lean.collectAxioms`)**: Audited across all 9 required symbols (`Spec.init_ok`, `Spec.step_ok`, `Spec.initial`, `Spec.inv`, `Spec.step`, `Spec.post`, `Spec.validResult`, `Spec.InitGoal`, `Spec.StepGoal`). Allowed set: `{propext, Classical.choice, Quot.sound}`. Indirect `sorryAx` via helper lemmas and custom `axiom`s are rejected (`Exit 2`), while `sorry` inside comments passes (`Exit 0`).
 4. **Execution Overrides & Totality**:
+   - Project modules are identified via `Lean.findOLean` resolving under the project's `.lake/build/lib/lean` directory (never trusting module root namespace prefixes).
    - Rejected at compile time (`lake build` -> `Exit 2`): direct calls from safe `def`s to `unsafe def`s.
-   - Rejected by `Audit.lean` (`Exit 2`): `partial` (`ConstantInfo.isPartial` + `.opaqueInfo`), `opaque` (`.opaqueInfo`), `unsafe` (`ConstantInfo.isUnsafe`), `noncomputable` on executable defs (`Lean.isNoncomputable`), `@[extern]` (`Lean.isExtern`), `@[implemented_by]` (`Lean.Compiler.getImplementedBy?`), and even **unreferenced** `@[csimp]` theorems in imported project modules (`Lean.Compiler.hasCSimpAttribute`).
-5. **Trust Boundary**: Standard library (`Init`, `Std`, `Lean`, `Lake`), Lean kernel, compiler/runtime, JSON codec, and test runner remain inside the trusted computing base.
+   - Rejected by `Audit.lean` (`Exit 2`): `partial` (`ConstantInfo.isPartial` + `.opaqueInfo`), `opaque` (`.opaqueInfo`), `unsafe` (`ConstantInfo.isUnsafe`), `noncomputable` on executable definitions and their transitive dependencies (`Lean.isNoncomputable`), `@[extern]` (`Lean.isExtern`), `@[implemented_by]` (`Lean.Compiler.getImplementedBy?`), and even **unreferenced** `@[csimp]` theorems in imported project modules (`Lean.Compiler.hasCSimpAttribute`).
+5. **Trust Boundary**: Standard library (`Init`, `Std`, `Lean`, `Lake`), Lean kernel, compiler/runtime, JSON codec, test runner, and any user-project `@[init]`/`initialize` hooks executed when `enableInitializersExecution` loads `.olean`s remain inside the trusted computing base (`docs/SPEC.md` §2).
 
 ---
 
