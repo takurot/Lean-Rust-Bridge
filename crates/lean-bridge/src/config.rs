@@ -1,0 +1,760 @@
+//! Parser and static validator for `lean-bridge.toml` (`schema_version = 1`).
+
+use lean_bridge_runtime::oracle::ExitCode;
+use lean_bridge_runtime::strict_json::parse_u64_str;
+use serde::de::{self, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+
+/// Expected configuration schema version.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+const RUST_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub",
+    "ref", "return", "self", "Self", "static", "struct", "super", "trait", "true", "type",
+    "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro",
+    "override", "priv", "try", "typeof", "unsized", "virtual", "yield", "gen",
+];
+
+const LEAN_RESERVED: &[&str] = &[
+    "abbrev",
+    "axiom",
+    "by",
+    "class",
+    "def",
+    "deriving",
+    "do",
+    "else",
+    "end",
+    "example",
+    "extends",
+    "false",
+    "for",
+    "fun",
+    "if",
+    "import",
+    "in",
+    "inductive",
+    "instance",
+    "let",
+    "match",
+    "mut",
+    "namespace",
+    "noncomputable",
+    "opaque",
+    "open",
+    "partial",
+    "private",
+    "Prop",
+    "protected",
+    "return",
+    "section",
+    "sorry",
+    "Sort",
+    "structure",
+    "theorem",
+    "then",
+    "true",
+    "type",
+    "Type",
+    "universe",
+    "unsafe",
+    "variable",
+    "where",
+    "with",
+];
+
+/// Inclusive `[min, max]` generation bounds for a scalar field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeSpec {
+    pub min: u64,
+    pub max: u64,
+}
+
+struct U64Flex(u64);
+
+impl<'de> Deserialize<'de> for U64Flex {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FlexVisitor;
+        impl<'de> Visitor<'de> for FlexVisitor {
+            type Value = U64Flex;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a non-negative integer or canonical base-10 unsigned integer string")
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u64::try_from(v)
+                    .map(U64Flex)
+                    .map_err(|_| E::custom(format!("negative integer {v} is out of range for u64")))
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(U64Flex(v))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                parse_u64_str(v)
+                    .map(U64Flex)
+                    .map_err(|e| E::custom(e.to_string()))
+            }
+        }
+        deserializer.deserialize_any(FlexVisitor)
+    }
+}
+
+fn deserialize_u64_flex<'de, D>(deserializer: D) -> Result<u64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    U64Flex::deserialize(deserializer).map(|v| v.0)
+}
+
+impl<'de> Deserialize<'de> for RangeSpec {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct RangeVisitor;
+        impl<'de> Visitor<'de> for RangeVisitor {
+            type Value = RangeSpec;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a 2-element array [min, max] of non-negative integers or u64 strings")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let min = seq
+                    .next_element::<U64Flex>()?
+                    .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+                let max = seq
+                    .next_element::<U64Flex>()?
+                    .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(3, &self));
+                }
+                Ok(RangeSpec {
+                    min: min.0,
+                    max: max.0,
+                })
+            }
+        }
+        deserializer.deserialize_seq(RangeVisitor)
+    }
+}
+
+/// `[project]` section of `lean-bridge.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectConfig {
+    pub rust_manifest: String,
+    pub lean_dir: String,
+    pub generated_tests_path: String,
+}
+
+/// `[target]` section of `lean-bridge.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetConfig {
+    pub id: String,
+    pub source: String,
+    pub module: String,
+    pub transition: String,
+    pub cases_file: String,
+}
+
+/// `[generation]` section of `lean-bridge.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct GenerationConfig {
+    pub ranges: BTreeMap<String, RangeSpec>,
+}
+
+/// `[verification]` section of `lean-bridge.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct VerificationConfig {
+    pub oracle_mode: String,
+    pub proptest_cases: u32,
+    pub max_rejects: u32,
+    #[serde(deserialize_with = "deserialize_u64_flex")]
+    pub seed: u64,
+    pub oracle_timeout_ms: u64,
+    pub test_timeout_ms: u64,
+}
+
+impl Default for VerificationConfig {
+    fn default() -> Self {
+        Self {
+            oracle_mode: "bridge".to_owned(),
+            proptest_cases: 1000,
+            max_rejects: 10_000,
+            seed: 42,
+            oracle_timeout_ms: 5_000,
+            test_timeout_ms: 120_000,
+        }
+    }
+}
+
+/// Raw parsed `lean-bridge.toml` preserving original config-relative paths.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub schema_version: u32,
+    pub project: ProjectConfig,
+    pub target: TargetConfig,
+    #[serde(default)]
+    pub generation: GenerationConfig,
+    #[serde(default)]
+    pub verification: VerificationConfig,
+}
+
+/// Paths resolved relative to the directory containing `lean-bridge.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedPaths {
+    pub rust_manifest: PathBuf,
+    pub lean_dir: PathBuf,
+    pub generated_tests_path: PathBuf,
+    pub target_source: PathBuf,
+    pub cases_file: PathBuf,
+}
+
+/// Validated `lean-bridge.toml` along with both original relative and resolved paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedConfig {
+    pub config_path: PathBuf,
+    pub base_dir: PathBuf,
+    pub config: Config,
+    pub resolved: ResolvedPaths,
+}
+
+/// Configuration loading and static validation errors (all map to `Exit 4`).
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("{path}: failed to read config file: {reason}. Hint: verify the path exists and is valid UTF-8.")]
+    ReadFile { path: PathBuf, reason: String },
+    #[error("{path}: invalid TOML syntax or unknown/duplicate key: {reason}")]
+    ParseToml { path: PathBuf, reason: String },
+    #[error("{path} [{field}]: {reason}. Hint: {hint}")]
+    Validation {
+        path: PathBuf,
+        field: String,
+        reason: String,
+        hint: String,
+    },
+}
+
+impl ConfigError {
+    /// All configuration and syntax errors map to `ExitCode::ConfigOrSyntaxError` (4).
+    pub fn exit_code(&self) -> ExitCode {
+        ExitCode::ConfigOrSyntaxError
+    }
+}
+
+impl Config {
+    /// Parses and statically validates `lean-bridge.toml` content.
+    pub fn parse_str(input: &str, source_label: &Path) -> Result<Self, ConfigError> {
+        let cfg: Config = toml::from_str(input).map_err(|e| ConfigError::ParseToml {
+            path: source_label.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        cfg.validate(source_label)?;
+        Ok(cfg)
+    }
+
+    fn validate(&self, source_label: &Path) -> Result<(), ConfigError> {
+        let err = |field: &str, reason: &str, hint: &str| ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: field.to_owned(),
+            reason: reason.to_owned(),
+            hint: hint.to_owned(),
+        };
+
+        if self.schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(err(
+                "schema_version",
+                &format!(
+                    "unsupported schema_version {} (expected {CONFIG_SCHEMA_VERSION})",
+                    self.schema_version
+                ),
+                "set `schema_version = 1`",
+            ));
+        }
+
+        validate_rel_path(
+            source_label,
+            "project.rust_manifest",
+            &self.project.rust_manifest,
+        )?;
+        validate_rel_path(source_label, "project.lean_dir", &self.project.lean_dir)?;
+        validate_rs_path(
+            source_label,
+            "project.generated_tests_path",
+            &self.project.generated_tests_path,
+            false,
+        )?;
+        validate_rel_path(source_label, "target.cases_file", &self.target.cases_file)?;
+        validate_rs_path(source_label, "target.source", &self.target.source, true)?;
+
+        validate_target_id(source_label, &self.target.id)?;
+        validate_module_path(source_label, &self.target.module)?;
+        if !is_rust_ident(&self.target.transition) {
+            return Err(err(
+                "target.transition",
+                &format!(
+                    "'{}' is not a valid ASCII Rust function identifier",
+                    self.target.transition
+                ),
+                "use a valid ASCII Rust identifier such as `step`",
+            ));
+        }
+
+        for (key, range) in &self.generation.ranges {
+            validate_range_key(source_label, key)?;
+            if range.min > range.max {
+                return Err(err(
+                    &format!("generation.ranges.{key}"),
+                    &format!("empty range: min ({}) > max ({})", range.min, range.max),
+                    "ensure `[min, max]` satisfies `min <= max` (bounds are inclusive)",
+                ));
+            }
+        }
+
+        if self.verification.oracle_mode != "bridge" {
+            return Err(err(
+                "verification.oracle_mode",
+                &format!(
+                    "unsupported oracle_mode '{}' (only \"bridge\" is supported in MVP)",
+                    self.verification.oracle_mode
+                ),
+                "set `oracle_mode = \"bridge\"`",
+            ));
+        }
+        if self.verification.proptest_cases == 0 {
+            return Err(err(
+                "verification.proptest_cases",
+                "proptest_cases must be greater than 0",
+                "set `proptest_cases` to a positive integer such as 1000",
+            ));
+        }
+        if self.verification.oracle_timeout_ms == 0 {
+            return Err(err(
+                "verification.oracle_timeout_ms",
+                "oracle_timeout_ms must be greater than 0",
+                "set `oracle_timeout_ms` to a positive millisecond duration such as 5000",
+            ));
+        }
+        if self.verification.test_timeout_ms == 0 {
+            return Err(err(
+                "verification.test_timeout_ms",
+                "test_timeout_ms must be greater than 0",
+                "set `test_timeout_ms` to a positive millisecond duration such as 120000",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Normalizes `config_path.parent()`, turning `""` (bare filename) into `"."`.
+pub fn normalize_base_dir(config_path: &Path) -> PathBuf {
+    match config_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+impl LoadedConfig {
+    /// Reads, parses, validates, and resolves relative paths from `config_path`.
+    pub fn load_from_file(config_path: &Path) -> Result<Self, ConfigError> {
+        let content = fs::read_to_string(config_path).map_err(|e| ConfigError::ReadFile {
+            path: config_path.to_path_buf(),
+            reason: e.to_string(),
+        })?;
+        let config = Config::parse_str(&content, config_path)?;
+        let base_dir = normalize_base_dir(config_path);
+        let resolved = ResolvedPaths {
+            rust_manifest: base_dir.join(&config.project.rust_manifest),
+            lean_dir: base_dir.join(&config.project.lean_dir),
+            generated_tests_path: base_dir.join(&config.project.generated_tests_path),
+            target_source: base_dir.join(&config.target.source),
+            cases_file: base_dir.join(&config.target.cases_file),
+        };
+        Ok(Self {
+            config_path: config_path.to_path_buf(),
+            base_dir,
+            config,
+            resolved,
+        })
+    }
+}
+
+fn validate_rel_path(source_label: &Path, field: &str, raw: &str) -> Result<(), ConfigError> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: field.to_owned(),
+            reason: "path must be non-empty and free of NUL bytes".to_owned(),
+            hint: "provide a relative path from lean-bridge.toml".to_owned(),
+        });
+    }
+    if Path::new(raw).is_absolute() {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: field.to_owned(),
+            reason: format!("absolute path '{raw}' is not allowed"),
+            hint: "use a path relative to the directory containing lean-bridge.toml".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_rs_path(
+    source_label: &Path,
+    field: &str,
+    raw: &str,
+    allow_mod_stem: bool,
+) -> Result<(), ConfigError> {
+    validate_rel_path(source_label, field, raw)?;
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: field.to_owned(),
+            reason: format!("expected a `.rs` file path, got directory-like path '{raw}'"),
+            hint: "remove the trailing path separator".to_owned(),
+        });
+    }
+    let p = Path::new(raw);
+    if p.extension().and_then(|s| s.to_str()) != Some("rs") {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: field.to_owned(),
+            reason: format!("expected a `.rs` file path, got '{raw}'"),
+            hint: "use a Rust source path ending in `.rs`".to_owned(),
+        });
+    }
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let valid_stem = if allow_mod_stem && stem == "mod" {
+        true
+    } else {
+        is_rust_ident(stem)
+    };
+    if !valid_stem {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: field.to_owned(),
+            reason: format!(
+                "file stem '{stem}' in '{raw}' is not a valid Rust module/test identifier"
+            ),
+            hint: "name the `.rs` file using a valid ASCII Rust identifier".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_target_id(source_label: &Path, id: &str) -> Result<(), ConfigError> {
+    let valid_chars = id
+        .as_bytes()
+        .first()
+        .is_some_and(|b| b.is_ascii_alphabetic())
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid_chars || is_rust_keyword(id) || is_lean_reserved(id) {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: "target.id".to_owned(),
+            reason: format!("'{id}' is not a valid ASCII Lean/Rust target identifier"),
+            hint: "start with an ASCII letter and use only ASCII letters, digits, or `_`"
+                .to_owned(),
+        });
+    }
+    if matches!(
+        id.to_ascii_lowercase().as_str(),
+        "goals" | "audit" | "oracle"
+    ) {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: "target.id".to_owned(),
+            reason: format!(
+                "'{id}' collides with reserved generated Lean module name (Goals/Audit/Oracle)"
+            ),
+            hint: "choose a domain target id such as `Counter`".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_module_path(source_label: &Path, module: &str) -> Result<(), ConfigError> {
+    if module.is_empty() || module.starts_with("::") || module.ends_with("::") {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: "target.module".to_owned(),
+            reason: format!("invalid Rust module path '{module}'"),
+            hint: "provide `::`-separated module segments such as `counter` or `foo::bar`"
+                .to_owned(),
+        });
+    }
+    for seg in module.split("::") {
+        if !is_rust_ident(seg) {
+            return Err(ConfigError::Validation {
+                path: source_label.to_path_buf(),
+                field: "target.module".to_owned(),
+                reason: format!("invalid module path segment '{seg}' in '{module}'"),
+                hint: "use plain ASCII identifiers without `crate`, `self`, `super`, or keywords"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_range_key(source_label: &Path, key: &str) -> Result<(), ConfigError> {
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.len() != 2 || !is_rust_lean_ident(parts[0]) || !is_rust_lean_ident(parts[1]) {
+        return Err(ConfigError::Validation {
+            path: source_label.to_path_buf(),
+            field: format!("generation.ranges.{key}"),
+            reason: format!("invalid range key '{key}' (expected `<Type>.<field>`)"),
+            hint: "format keys as `\"State.count\"` using valid ASCII identifiers".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn is_ascii_ident_syntax(s: &str) -> bool {
+    let Some(&first) = s.as_bytes().first() else {
+        return false;
+    };
+    if s == "_" || !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn is_rust_keyword(s: &str) -> bool {
+    RUST_KEYWORDS.contains(&s)
+}
+
+fn is_lean_reserved(s: &str) -> bool {
+    LEAN_RESERVED.contains(&s)
+}
+
+fn is_rust_ident(s: &str) -> bool {
+    is_ascii_ident_syntax(s) && !is_rust_keyword(s)
+}
+
+fn is_rust_lean_ident(s: &str) -> bool {
+    is_ascii_ident_syntax(s) && !is_rust_keyword(s) && !is_lean_reserved(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(1);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let root = PathBuf::from("/Volumes/Storage/private/lean-rust-bridge-tmp");
+            fs::create_dir_all(&root).unwrap();
+            let dir = root.join(format!(
+                "p1-1-cfg-{name}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const VALID_TOML: &str = r#"
+schema_version = 1
+
+[project]
+rust_manifest = "Cargo.toml"
+lean_dir = "spec"
+generated_tests_path = "tests/lean_bridge_generated.rs"
+
+[target]
+id = "Counter"
+source = "src/counter.rs"
+module = "counter"
+transition = "step"
+cases_file = "lean-bridge/cases.jsonl"
+
+[generation.ranges]
+"State.count" = [0, 3]
+
+[verification]
+oracle_mode = "bridge"
+proptest_cases = 1000
+max_rejects = 10000
+seed = 42
+oracle_timeout_ms = 5000
+test_timeout_ms = 120000
+"#;
+
+    #[test]
+    fn parses_valid_full_config_and_minimal_defaults() {
+        let cfg = Config::parse_str(VALID_TOML, Path::new("lean-bridge.toml")).unwrap();
+        assert_eq!(cfg.schema_version, 1);
+        assert_eq!(cfg.target.id, "Counter");
+        assert_eq!(
+            cfg.generation.ranges.get("State.count"),
+            Some(&RangeSpec { min: 0, max: 3 })
+        );
+        assert_eq!(cfg.verification.seed, 42);
+
+        let minimal = r#"
+schema_version = 1
+[project]
+rust_manifest = "Cargo.toml"
+lean_dir = "spec"
+generated_tests_path = "tests/lean_bridge_generated.rs"
+[target]
+id = "Counter"
+source = "src/counter/mod.rs"
+module = "foo::bar"
+transition = "step"
+cases_file = "cases.jsonl"
+"#;
+        let min_cfg = Config::parse_str(minimal, Path::new("lean-bridge.toml")).unwrap();
+        assert!(min_cfg.generation.ranges.is_empty());
+        assert_eq!(min_cfg.verification, VerificationConfig::default());
+        assert_eq!(
+            normalize_base_dir(Path::new("lean-bridge.toml")),
+            Path::new(".")
+        );
+    }
+
+    #[test]
+    fn supports_u64_max_strings_for_ranges_and_seed() {
+        let toml = r#"
+schema_version = 1
+[project]
+rust_manifest = "Cargo.toml"
+lean_dir = "spec"
+generated_tests_path = "tests/lean_bridge_generated.rs"
+[target]
+id = "BigUint"
+source = "src/lib.rs"
+module = "big"
+transition = "step"
+cases_file = "cases.jsonl"
+[generation.ranges]
+"State.val" = ["9007199254740991", "18446744073709551615"]
+[verification]
+max_rejects = 0
+seed = "18446744073709551615"
+"#;
+        let cfg = Config::parse_str(toml, Path::new("lean-bridge.toml")).unwrap();
+        assert_eq!(
+            cfg.generation.ranges["State.val"],
+            RangeSpec {
+                min: 9_007_199_254_740_991,
+                max: u64::MAX,
+            }
+        );
+        assert_eq!(cfg.verification.max_rejects, 0);
+        assert_eq!(cfg.verification.seed, u64::MAX);
+    }
+
+    #[test]
+    fn rejects_unknown_keys_duplicate_keys_and_invalid_values() {
+        let cases = [
+            VALID_TOML.replace("schema_version = 1", "schema_version = 2"),
+            format!("{VALID_TOML}\nextra_root = 1\n"),
+            VALID_TOML.replace("seed = 42", "seed = 42\nunknown_ver = true"),
+            VALID_TOML.replace("seed = 42", "seed = 42\nseed = 43"),
+            VALID_TOML.replace(
+                "\"State.count\" = [0, 3]",
+                "\"State.count\" = [0, 3]\n\"State.count\" = [1, 2]",
+            ),
+            VALID_TOML.replace(r#"oracle_mode = "bridge""#, r#"oracle_mode = "transpile""#),
+            VALID_TOML.replace("proptest_cases = 1000", "proptest_cases = 0"),
+            VALID_TOML.replace("oracle_timeout_ms = 5000", "oracle_timeout_ms = 0"),
+            VALID_TOML.replace("test_timeout_ms = 120000", "test_timeout_ms = 0"),
+            VALID_TOML.replace("[0, 3]", "[]"),
+            VALID_TOML.replace("[0, 3]", "[0]"),
+            VALID_TOML.replace("[0, 3]", "[0, 1, 2]"),
+            VALID_TOML.replace("[0, 3]", "[3, 0]"),
+            VALID_TOML.replace("[0, 3]", "[-1, 3]"),
+            VALID_TOML.replace("[0, 3]", r#"["01", "3"]"#),
+            VALID_TOML.replace("[0, 3]", r#"["0", "18446744073709551616"]"#),
+            VALID_TOML.replace("\"State.count\"", "\"count\""),
+            VALID_TOML.replace("\"State.count\"", "\"State.a.b\""),
+            VALID_TOML.replace("\"State.count\"", "\"type.count\""),
+            VALID_TOML.replace(r#"lean_dir = "spec""#, r#"lean_dir = "/tmp/spec""#),
+            VALID_TOML.replace(r#"lean_dir = "spec""#, r#"lean_dir = "   ""#),
+            VALID_TOML.replace(
+                r#"source = "src/counter.rs""#,
+                r#"source = "src/counter.txt""#,
+            ),
+            VALID_TOML.replace(
+                r#"source = "src/counter.rs""#,
+                r#"source = "src/counter.rs/""#,
+            ),
+            VALID_TOML.replace(
+                r#"generated_tests_path = "tests/lean_bridge_generated.rs""#,
+                r#"generated_tests_path = "tests/mod.rs""#,
+            ),
+            VALID_TOML.replace(r#"id = "Counter""#, r#"id = "Goals""#),
+            VALID_TOML.replace(r#"id = "Counter""#, r#"id = "audit""#),
+            VALID_TOML.replace(r#"id = "Counter""#, r#"id = "ORACLE""#),
+            VALID_TOML.replace(r#"id = "Counter""#, r#"id = "Type""#),
+            VALID_TOML.replace(r#"id = "Counter""#, r#"id = "Sort""#),
+            VALID_TOML.replace(r#"id = "Counter""#, r#"id = "1Bad""#),
+            VALID_TOML.replace(r#"module = "counter""#, r#"module = "crate::counter""#),
+            VALID_TOML.replace(r#"module = "counter""#, r#"module = "::counter""#),
+            VALID_TOML.replace(r#"module = "counter""#, r#"module = "counter::""#),
+            VALID_TOML.replace(r#"transition = "step""#, r#"transition = "fn""#),
+        ];
+
+        for (i, bad) in cases.iter().enumerate() {
+            let err = Config::parse_str(bad, Path::new("lean-bridge.toml"))
+                .expect_err(&format!("case #{i} should fail:\n{bad}"));
+            assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
+        }
+    }
+
+    #[test]
+    fn resolves_paths_relative_to_config_file_and_handles_missing_files() {
+        let tmp = TempDir::new("paths");
+        let sub = tmp.0.join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        let cfg_path = sub.join("lean-bridge.toml");
+        fs::write(&cfg_path, VALID_TOML).unwrap();
+
+        let loaded = LoadedConfig::load_from_file(&cfg_path).unwrap();
+        assert_eq!(loaded.base_dir, sub);
+        assert_eq!(loaded.config.project.lean_dir, "spec");
+        assert_eq!(loaded.resolved.lean_dir, sub.join("spec"));
+        assert_eq!(loaded.resolved.target_source, sub.join("src/counter.rs"));
+
+        let missing = LoadedConfig::load_from_file(&tmp.0.join("missing.toml")).unwrap_err();
+        assert_eq!(missing.exit_code(), ExitCode::ConfigOrSyntaxError);
+
+        let dir_err = LoadedConfig::load_from_file(&sub).unwrap_err();
+        assert_eq!(dir_err.exit_code(), ExitCode::ConfigOrSyntaxError);
+
+        let bad_utf8 = tmp.0.join("bad.toml");
+        fs::write(&bad_utf8, [0xFF, 0xFE, 0x00]).unwrap();
+        let utf8_err = LoadedConfig::load_from_file(&bad_utf8).unwrap_err();
+        assert_eq!(utf8_err.exit_code(), ExitCode::ConfigOrSyntaxError);
+    }
+}

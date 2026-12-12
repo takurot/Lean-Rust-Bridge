@@ -1,17 +1,76 @@
-//! CLI and Phase 0 AST smoke-check utilities for Lean-Rust-Bridge.
+//! CLI and code generation tools for Lean-Rust-Bridge.
 
+pub mod cargo_meta;
+pub mod config;
+pub mod init;
+
+use crate::cargo_meta::CargoMetaError;
+use crate::config::ConfigError;
+use crate::init::{run_init, InitError, InitOptions};
+use clap::{error::ErrorKind, Parser, Subcommand};
+use lean_bridge_runtime::oracle::ExitCode;
+use std::ffi::OsString;
+use std::path::PathBuf;
 use thiserror::Error;
+
+/// Top-level `lean-bridge` CLI definition.
+#[derive(Debug, Parser)]
+#[command(
+    name = "lean-bridge",
+    version,
+    about = "Bridge formally verified Lean 4 reference models with Rust implementations"
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Commands,
+}
+
+/// Supported CLI subcommands.
+#[derive(Debug, Subcommand)]
+pub enum Commands {
+    /// Initialize Lake configuration, pinned lean-toolchain, and starter lean-bridge.toml.
+    Init {
+        /// Exact Lean 4 version (e.g., 4.34.1 or leanprover/lean4:v4.34.1).
+        #[arg(long = "lean-version", value_name = "VERSION")]
+        lean_version: String,
+        /// Target project directory (defaults to current directory).
+        #[arg(long, value_name = "DIR", default_value = ".")]
+        dir: PathBuf,
+    },
+    /// Print CLI version.
+    Version,
+    /// Print CLI and phase status information.
+    Info,
+}
 
 /// Errors raised by `lean-bridge` CLI helpers.
 #[derive(Debug, Error)]
 pub enum CliError {
     #[error("Rust syntax parse error: {0}")]
     Syntax(#[from] syn::Error),
-    #[error("unknown command: {0}")]
-    UnknownCommand(String),
+    #[error("{0}")]
+    Usage(String),
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    CargoMeta(#[from] CargoMetaError),
+    #[error(transparent)]
+    Init(#[from] InitError),
 }
 
-/// Smoke-checks `syn` parsing compatibility for Phase 0 MSRV verification.
+impl CliError {
+    /// Maps CLI and subcommand errors to `docs/SPEC.md` §8 exit codes (`4` or `6`).
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Syntax(_) | Self::Usage(_) => ExitCode::ConfigOrSyntaxError,
+            Self::Config(e) => e.exit_code(),
+            Self::CargoMeta(e) => e.exit_code(),
+            Self::Init(e) => e.exit_code(),
+        }
+    }
+}
+
+/// Smoke-checks `syn` parsing compatibility for AST annotation discovery.
 pub fn count_annotated_items(rust_source: &str) -> Result<usize, CliError> {
     let file = syn::parse_file(rust_source)?;
     let count = file
@@ -30,23 +89,34 @@ pub fn count_annotated_items(rust_source: &str) -> Result<usize, CliError> {
     Ok(count)
 }
 
-/// Runs the minimal Phase 0 CLI command dispatcher.
+/// Parses arguments with `clap` (mapping usage errors to Exit 4 instead of Exit 2) and runs command.
 pub fn run_cli<I, S>(args: I) -> Result<String, CliError>
 where
     I: IntoIterator<Item = S>,
-    S: Into<String>,
+    S: Into<OsString>,
 {
-    let mut iter = args.into_iter().map(Into::into);
-    let _bin = iter.next();
-    match iter.next().as_deref() {
-        None | Some("--version") | Some("version") => {
-            Ok(format!("lean-bridge {}", env!("CARGO_PKG_VERSION")))
-        }
-        Some("info") => Ok(format!(
-            "lean-bridge {} (Phase 0 PoC)",
+    let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match Cli::try_parse_from(raw) {
+        Ok(cli) => cli,
+        Err(err) => match err.kind() {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => return Ok(err.to_string()),
+            _ => return Err(CliError::Usage(err.to_string())),
+        },
+    };
+
+    match cli.command {
+        Commands::Version => Ok(format!("lean-bridge {}", env!("CARGO_PKG_VERSION"))),
+        Commands::Info => Ok(format!(
+            "lean-bridge {} (Phase 1 P1-1: config, cargo metadata, init)",
             env!("CARGO_PKG_VERSION")
         )),
-        Some(other) => Err(CliError::UnknownCommand(other.to_owned())),
+        Commands::Init { lean_version, dir } => {
+            let outcome = run_init(&InitOptions {
+                project_dir: dir,
+                lean_version,
+            })?;
+            Ok(outcome.guidance)
+        }
     }
 }
 
@@ -67,11 +137,29 @@ pub fn step(s: State) -> State { s }
     }
 
     #[test]
-    fn cli_commands_work() {
-        assert!(run_cli(["lean-bridge"]).unwrap().contains("lean-bridge"));
+    fn cli_maps_help_version_to_ok_and_usage_errors_to_exit_4() {
+        assert!(run_cli(["lean-bridge", "--version"])
+            .unwrap()
+            .contains("lean-bridge"));
+        assert!(run_cli(["lean-bridge", "--help"])
+            .unwrap()
+            .contains("Usage:"));
         assert!(run_cli(["lean-bridge", "info"])
             .unwrap()
-            .contains("Phase 0"));
-        assert!(run_cli(["lean-bridge", "unknown"]).is_err());
+            .contains("lean-bridge"));
+
+        let bare = run_cli(["lean-bridge"]).unwrap_err();
+        assert_eq!(bare.exit_code(), ExitCode::ConfigOrSyntaxError);
+
+        let unknown = run_cli(["lean-bridge", "unknown"]).unwrap_err();
+        assert_eq!(unknown.exit_code(), ExitCode::ConfigOrSyntaxError);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let bad_os = OsString::from_vec(vec![0xFF, 0xFE]);
+            let err = run_cli([OsString::from("lean-bridge"), bad_os]).unwrap_err();
+            assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
+        }
     }
 }
