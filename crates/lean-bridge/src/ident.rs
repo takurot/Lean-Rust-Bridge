@@ -14,9 +14,12 @@ pub const LEAN_RESERVED: &[&str] = &[
     "abbrev",
     "attribute",
     "axiom",
+    "builtin_initialize",
     "by",
     "calc",
     "class",
+    "coinductive",
+    "declare_syntax_cat",
     "decreasing_by",
     "def",
     "deriving",
@@ -36,24 +39,37 @@ pub const LEAN_RESERVED: &[&str] = &[
     "import",
     "in",
     "inductive",
+    "infix",
+    "infixl",
+    "infixr",
+    "initialize",
     "instance",
+    "lemma",
     "let",
+    "local",
     "macro",
     "match",
+    "meta",
     "mut",
     "mutual",
     "namespace",
     "nofun",
     "nomatch",
     "noncomputable",
+    "nonrec",
     "notation",
     "opaque",
     "open",
     "partial",
+    "postfix",
+    "prefix",
     "private",
     "Prop",
     "protected",
+    "public",
+    "register_simp_attr",
     "return",
+    "scoped",
     "section",
     "set_option",
     "show",
@@ -92,12 +108,51 @@ pub const LEAN_GENERATED_TYPE_COLLISIONS: &[&str] = &[
     "Array",
     "Unit",
     "Result",
+    "Repr",
+    "DecidableEq",
     "InitGoal",
     "StepGoal",
     "initial",
     "inv",
     "post",
     "validResult",
+    "init_ok",
+    "step_ok",
+];
+
+/// Lean 4 auto-generated `structure` declarations that struct fields must not collide with.
+pub const LEAN_STRUCT_FIELD_COLLISIONS: &[&str] = &[
+    "mk",
+    "rec",
+    "recOn",
+    "casesOn",
+    "noConfusion",
+    "noConfusionType",
+    "ctorIdx",
+    "toCtorIdx",
+    "below",
+    "brecOn",
+    "_sizeOf_1",
+    "_sizeOf_inst",
+];
+
+/// Lean 4 auto-generated `inductive` declarations that enum variants must not collide with.
+pub const LEAN_ENUM_VARIANT_COLLISIONS: &[&str] = &[
+    "rec",
+    "recOn",
+    "casesOn",
+    "noConfusion",
+    "noConfusionType",
+    "ctorIdx",
+    "toCtorIdx",
+    "below",
+    "brecOn",
+    "ctorElim",
+    "ctorElimType",
+    "ofNat",
+    "ofNat_ctorIdx",
+    "_sizeOf_1",
+    "_sizeOf_inst",
 ];
 
 /// Returns `true` if `raw` is a Rust raw identifier (`r#...`).
@@ -126,6 +181,14 @@ pub fn is_lean_reserved(s: &str) -> bool {
 
 pub fn is_lean_generated_type_collision(s: &str) -> bool {
     LEAN_GENERATED_TYPE_COLLISIONS.contains(&s)
+}
+
+pub fn is_lean_struct_field_collision(s: &str) -> bool {
+    LEAN_STRUCT_FIELD_COLLISIONS.contains(&s)
+}
+
+pub fn is_lean_enum_variant_collision(s: &str) -> bool {
+    LEAN_ENUM_VARIANT_COLLISIONS.contains(&s)
 }
 
 pub fn is_rust_ident(s: &str) -> bool {
@@ -182,7 +245,14 @@ mod tests {
         assert!(is_lean_generated_type_collision("Step"));
         assert!(is_lean_generated_type_collision("UInt64"));
         assert!(is_lean_generated_type_collision("validResult"));
+        assert!(is_lean_generated_type_collision("init_ok"));
+        assert!(is_lean_generated_type_collision("Repr"));
         assert!(!is_lean_generated_type_collision("State"));
+        assert!(is_lean_struct_field_collision("mk"));
+        assert!(is_lean_struct_field_collision("_sizeOf_1"));
+        assert!(is_lean_enum_variant_collision("ofNat"));
+        assert!(is_lean_enum_variant_collision("rec"));
+        assert!(!is_lean_enum_variant_collision("Inc"));
         assert!(is_valid_target_id_ident("Counter"));
         assert!(!is_valid_target_id_ident("1Bad"));
         assert!(is_reserved_generated_module_name("Goals"));
