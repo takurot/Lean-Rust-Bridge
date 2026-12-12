@@ -1,0 +1,269 @@
+# Lean-Rust-Bridge
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Status: Spec v0.2](https://img.shields.io/badge/Status-Design%20%26%20Spec%20v0.2-orange.svg)](docs/SPEC.md)
+
+**Lean-Rust-Bridge** connects formally verified [Lean 4](https://lean-lang.org/) reference models with production [Rust](https://www.rust-lang.org/) implementations. Rather than relying solely on weak runtime invariants or brittle transpilation, it generates synchronized Lean/Rust type contracts, audits Lean proofs and transitive axiom dependencies, executes the compiled Lean reference model as a live oracle, and validates the Rust implementation against it using both deterministic regression fixtures and property-based testing (`proptest`).
+
+In particular, Lean-Rust-Bridge is designed to serve as a **continuous formal verification guardrail for AI coding agents** modifying Rust code—ensuring that machine-generated implementation changes conform to human-approved, mathematically proven specifications.
+
+> **Project Status (Design & Specification v0.2)**
+>
+> This repository currently contains the functional specification ([`docs/SPEC.md`](docs/SPEC.md)) and design review ([`docs/COMMENTS.md`](docs/COMMENTS.md)). Rust/Lean compilation, proof execution, and runtime benchmarking are scheduled for **Phase 0 (Technical Validation)**.
+
+---
+
+## Why Lean-Rust-Bridge?
+
+The v0.2 design addresses three critical pitfalls in bridging formal specifications with systems code:
+
+### 1. Reference Model Comparison over Invariant-Only Checks
+Checking only state invariants (or only `Ok` outputs) allows trivially broken implementations to pass. For example, on a bounded counter (`0..3`), an implementation that always returns `Err(Full)` or always returns `Ok(s)` unchanged satisfies `count <= 3` on every `Ok` output.
+
+Lean-Rust-Bridge requires an **executable Lean reference model (`step`)** alongside independent **postconditions (`post`)** and compares Rust's full result—success/failure tag, all struct fields, and error variants—against Lean:
+
+| Injected Fault (`0..3` Bounded Counter) | Invariant-Only Check | Reference Model + Postcondition |
+|---|---|---|
+| Always returns `Err(Full)` | Missed (if checking `Ok` only) | Detected (`7 / 8` inputs fail) |
+| Returns input state unchanged on `Ok` | Missed | Detected (`6 / 8` inputs fail) |
+| Swaps `Error::Empty` and `Error::Full` | Missed | Detected (`1 / 8` inputs fail) |
+| Wraps modulo 4 at upper boundary (`3 + Inc -> 0`) | Missed | Detected (`2 / 8` inputs fail) |
+| Exceeds upper bound (`3 + Inc -> 4`) | Detected | Detected |
+
+### 2. Persistent Lean Oracle before Transpilation
+Having a `Decidable` instance in Lean does not guarantee that arbitrary Lean expressions can be faithfully transpiled to Rust, and Lean attributes such as `@[implemented_by]` can silently decouple proven definitions from compiled runtime behavior.
+
+Instead of starting with a fragile transpiler, the MVP runs a **compiled, persistent Lean oracle process** communicating over stdio using UTF-8 JSON Lines (with unsigned 64-bit integers encoded as decimal strings to avoid precision loss). A restricted, typed expression transpiler is deferred to Phase 3.
+
+### 3. Proof & Axiom Auditing beyond `lake build`
+A clean `lake build` does not guarantee a complete proof: helper lemmas can use `sorry`, or an agent/developer can weaken or delete a theorem. Lean-Rust-Bridge enforces:
+- **Required Goal Type-Checking**: Generated `Audit.lean` explicitly checks `example : InitGoal := init_ok` and `example : StepGoal := step_ok` against the generated goal definitions.
+- **Transitive Axiom Auditing**: Inspects the transitive axiom closure of all required theorems and executable definitions against a pinned Lean toolchain. Only `propext`, `Classical.choice`, and `Quot.sound` are permitted; `sorryAx`, custom axioms, or missing audit outputs fail CI.
+- **Total Execution Definitions**: User executable definitions must be total `def`s; `partial`, `unsafe`, `extern`, and `implemented_by` overrides are forbidden in user code.
+
+---
+
+## Architecture & Verification Boundaries
+
+```mermaid
+flowchart TD
+    A["Rust Implementation"] --> B["syn AST Extraction"]
+    B --> C["Normalized Common IR"]
+    C --> D["Generated Lean Types and Step"]
+    C --> E["Generated Rust Integration Tests"]
+
+    D --> F["Lean Reference Model"]
+    F --> G["Invariants and Postconditions"]
+    G --> H["Lean Proofs"]
+    H --> I["Proof and Axiom Audit"]
+
+    F --> J["Lean Oracle Process"]
+    E --> K["proptest and Fixtures"]
+    A --> K
+
+    K --> L["Result and Postcondition Comparison"]
+    J --> L
+
+    I --> M["CI Gate"]
+    L --> M
+
+    M --> N["JSON Report"]
+    M --> O["Counterexample Storage and Replay"]
+```
+
+Lean-Rust-Bridge explicitly separates verification into three orthogonal layers:
+
+| Verification Layer | What Is Checked | What Passing Proves | Remaining Limits |
+|---|---|---|---|
+| **Structural Sync** | Selected Rust types/functions match generated Lean definitions and Rust tests | Signatures, field order, and variants match the normalized IR | Does not verify semantic equivalence of function bodies |
+| **Formal Verification (Lean Proofs)** | `InitGoal`, `StepGoal`, and transitive axiom closure on the Lean model | Reference model satisfies invariants and postconditions for **all** valid inputs | Assumes specs and preconditions accurately capture product requirements |
+| **Conformance Testing (Rust vs. Lean Oracle)** | Regression fixtures (`cases.jsonl`) + `proptest` comparing Rust against the Lean oracle | Rust outputs and postconditions matched Lean on **all executed** inputs | Does not formally prove the Rust code or cover unexecuted inputs/other build configs |
+
+**Trust Boundary**: Lean-Rust-Bridge does **not** formally prove the Rust implementation itself. The trusted computing base consists of the Lean kernel, allowed standard axioms, compilers, runtimes, the IR/code generator, the JSON Lines codec, the test runner, and the execution environment.
+
+---
+
+## Walkthrough Example: Bounded Counter (`0..3`)
+
+### 1. Annotated Rust Target
+
+Target types and the transition function are marked with standard doc-comment directives (avoiding custom proc-macro attributes in the MVP) and must be `pub` with `Clone` and `Debug`:
+
+```rust
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub struct State { pub count: u8 }
+
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub enum Event { Inc, Dec }
+
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub enum Error { Full, Empty }
+
+/// @lean_bridge transition
+pub fn step(s: State, e: Event) -> Result<State, Error> {
+    match e {
+        Event::Inc if s.count < 3 => Ok(State { count: s.count + 1 }),
+        Event::Dec if s.count > 0 => Ok(State { count: s.count - 1 }),
+        Event::Inc => Err(Error::Full),
+        Event::Dec => Err(Error::Empty),
+    }
+}
+```
+
+### 2. Lean Reference Model Contract
+
+From the extracted IR, Lean-Rust-Bridge generates the types and `Step` alias, while the developer provides `initial`, `inv`, `step`, `post`, and proves `init_ok` and `step_ok`:
+
+```lean
+abbrev Step := State → Event → Except Error State
+-- User-provided definitions in Spec:
+-- initial : State
+-- inv     : State → Bool
+-- step    : Step
+-- post    : State → Event → Except Error State → Bool
+
+-- Generated Goals:
+def validResult (r : Except Error State) : Bool :=
+  match r with
+  | .ok t    => inv t
+  | .error _ => true
+
+def InitGoal : Prop := inv initial = true
+
+def StepGoal : Prop :=
+  ∀ (s : State) (e : Event), inv s = true →
+    validResult (step s e) = true ∧ post s e (step s e) = true
+```
+
+### 3. MVP Type Mapping
+
+| Rust | Lean 4 | MVP Constraints |
+|---|---|---|
+| `bool` | `Bool` | JSON boolean |
+| `u8`, `u16`, `u32`, `u64` | `UInt8`, `UInt16`, `UInt32`, `UInt64` | Unsigned base-10 string in JSON Lines; out-of-range values rejected |
+| Named `struct` | `structure` | All fields `pub`, non-empty |
+| `enum` | `inductive` | Unit or single-payload variants (`Event` is unit-only in MVP) |
+| `Result<T, E>` | `Except E T` | Top-level transition return type only (note reversed type parameter order) |
+
+### 4. Generated & User-Managed Layout
+
+| Path | Managed By | Contents |
+|---|---|---|
+| `spec/Generated/Counter.lean` | `sync` | Generated Lean types, `Step`, and JSON codecs |
+| `spec/Models/Counter.lean` | User | `initial`, `inv`, `step`, and `post` definitions |
+| `spec/Generated/Goals.lean` | `sync` | Imports `Models`; defines `validResult`, `InitGoal`, `StepGoal` |
+| `spec/Proofs/Counter.lean` | User | Imports `Goals`; proves `init_ok` and `step_ok` |
+| `spec/Generated/Audit.lean` | `sync` | Imports `Proofs`; type-checks goals and audits transitive axioms |
+| `spec/Generated/Oracle.lean` | `sync` | Imports `Goals`; stdio JSON Lines oracle server |
+| `tests/lean_bridge_generated.rs` | `gen-tests` | `proptest` strategies, oracle client, comparisons, counterexample capture |
+| `lean-bridge/cases.jsonl` | User | Independent regression inputs and expected results |
+| `target/lean-bridge/` | Runtime output | Per-run JSON reports, saved counterexamples, and audit artifacts |
+
+---
+
+## CLI, Configuration, and CI Integration
+
+### CLI Commands
+
+| Command | Behavior |
+|---|---|
+| `lean-bridge init --lean-version VERSION` | Initializes Lake configuration, pins the exact Lean toolchain version, and emits starter config (protects existing files) |
+| `lean-bridge sync [--check]` | Extracts Rust declarations, normalizes IR, generates Lean modules (`--check` fails on drift without writing) |
+| `lean-bridge gen-tests [--check]` | Generates Rust integration tests from the IR and Lean contract (`--check` fails on drift without writing) |
+| `lean-bridge verify --format json` | Runs `--check` gates, builds Lean audit & oracle via Lake, executes proof/axiom audit, builds & runs Rust tests, verifies case counts, and outputs structured JSON |
+| `lean-bridge replay FILE` | Re-runs sync/audit gates and executes a single saved counterexample against the current build |
+
+### Sample Configuration (`lean-bridge.toml`)
+
+```toml
+schema_version = 1
+
+[project]
+rust_manifest = "Cargo.toml"
+lean_dir = "spec"
+generated_tests_path = "tests/lean_bridge_generated.rs"
+
+[target]
+id = "Counter"
+source = "src/counter.rs"
+module = "counter"
+transition = "step"
+cases_file = "lean-bridge/cases.jsonl"
+
+[generation.ranges]
+"State.count" = [0, 3]
+
+[verification]
+oracle_mode = "bridge"
+proptest_cases = 1000
+max_rejects = 10000
+seed = 42
+oracle_timeout_ms = 5000
+test_timeout_ms = 120000
+```
+
+### Exit Codes
+
+| Exit Code | Classification |
+|---:|---|
+| `0` | Success (in `verify`, all gates passed) |
+| `1` | Generated artifact drift (missing, extra, or hand-edited generated files) |
+| `2` | Lean build failure, missing/ill-typed `InitGoal`/`StepGoal`, or disallowed axiom/`sorryAx` |
+| `3` | Conformance counterexample, postcondition violation, captured Rust panic, or fixture mismatch |
+| `4` | Invalid configuration, unsupported Rust syntax/directive, or invalid regression fixtures |
+| `5` | Rust integration test compilation failure |
+| `6` | Missing toolchain, oracle IPC/timeout/EOF error, or missing audit/completion record |
+| `7` | Excess `proptest` rejections, zero executed tests, or insufficient valid test cases |
+
+### AI Coding Agent Workflow
+
+When paired with AI coding agents, keep `spec/Models/`, `spec/Proofs/`, and `lean-bridge/cases.jsonl` protected from edits by the implementation agent so the agent cannot weaken the verification oracle to make a broken Rust patch pass:
+
+```mermaid
+flowchart TD
+    A["Human Approves Specification"] --> B["Lean Model and Proofs"]
+    B --> C["AI Agent Edits Rust Code"]
+    C --> D["lean-bridge verify"]
+    D --> E{"All Gates Pass?"}
+    E -->|Yes| F["Human Review and Merge"]
+    E -->|No| G["Counterexample and Diagnostic JSON"]
+    G --> H["AI Agent Fixes Rust Implementation"]
+    H --> D
+```
+
+---
+
+## Ideal Use Cases
+
+Lean-Rust-Bridge initially targets **deterministic, single-output state machines**, including:
+- Autonomous mobile robot (AMR) task state machines and zone mutual-exclusion logic
+- Task schedulers and dependency-ordering engines
+- Financial balance, order-state, and margin-consistency rules
+- Distributed protocol and event-ordering state transitions
+
+*(Future phases plan to add a relational specification mode for problems with multiple valid outputs, such as dispatch optimization.)*
+
+---
+
+## Roadmap
+
+- **Phase 0 — Technical Validation**: End-to-end bounded counter PoC (single JSON Lines round-trip, goal type-checking, transitive axiom detection, Cargo test invocation, and latency breakdown).
+- **Phase 1 — MVP**: Single-target bridge, `proptest` conformance runner, structured JSON diagnostics, `replay`, and the 10-case acceptance suite (`A01`–`A10` in [`docs/SPEC.md`](docs/SPEC.md)).
+- **Phase 2 — Scope Expansion**: Multiple targets, `Option`, signed integers, bounded collections, constructive state generators, event sequences with sequence shrinking, JUnit XML reports, and Lean-side reproduction snippets.
+- **Phase 3 — Performance Optimization**: Oracle request batching and an optional typed, restricted Lean-to-Rust expression transpiler validated via differential testing.
+
+---
+
+## Documentation
+
+- [`docs/SPEC.md`](docs/SPEC.md) — Functional Specification v0.2 (Japanese)
+- [`docs/COMMENTS.md`](docs/COMMENTS.md) — Architecture Design Review & Notes (Japanese)
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
