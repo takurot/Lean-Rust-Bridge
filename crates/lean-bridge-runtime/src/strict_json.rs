@@ -32,11 +32,60 @@ pub enum StrictJsonError {
     },
 }
 
+/// Validates JSON strictly without deserializing into a target Rust type.
+pub fn validate_strict(input: &str) -> Result<(), StrictJsonError> {
+    validate_json_strict(input)
+}
+
 /// Validates JSON strictly (no duplicate keys, depth <= 128, no trailing data) and deserializes `T`.
 pub fn parse_strict<T: DeserializeOwned>(input: &str) -> Result<T, StrictJsonError> {
     validate_json_strict(input)?;
     serde_json::from_str::<T>(input).map_err(|e| StrictJsonError::Schema(e.to_string()))
 }
+
+macro_rules! define_uint_serde_mod {
+    ($mod_name:ident, $ty:ty, $parse_fn:ident, $ty_name:literal) => {
+        /// Serde helper (`#[serde(with = "...")]`) enforcing canonical decimal string encoding.
+        pub mod $mod_name {
+            use super::$parse_fn;
+            use serde::{de, Deserializer, Serializer};
+            use std::fmt;
+
+            pub fn serialize<S: Serializer>(val: &$ty, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(&val.to_string())
+            }
+
+            pub fn deserialize<'de, D: Deserializer<'de>>(
+                deserializer: D,
+            ) -> Result<$ty, D::Error> {
+                struct CanonicalUintVisitor;
+
+                impl<'de> de::Visitor<'de> for CanonicalUintVisitor {
+                    type Value = $ty;
+
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        write!(
+                            f,
+                            "a canonical unsigned base-10 string representing {}",
+                            $ty_name
+                        )
+                    }
+
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        $parse_fn(v).map_err(de::Error::custom)
+                    }
+                }
+
+                deserializer.deserialize_str(CanonicalUintVisitor)
+            }
+        }
+    };
+}
+
+define_uint_serde_mod!(u8_str, u8, parse_u8_str, "u8");
+define_uint_serde_mod!(u16_str, u16, parse_u16_str, "u16");
+define_uint_serde_mod!(u32_str, u32, parse_u32_str, "u32");
+define_uint_serde_mod!(u64_str, u64, parse_u64_str, "u64");
 
 /// Validates canonical unsigned base-10 representation (`"0"` or `[1-9][0-9]*`) and parses `u8`.
 pub fn parse_u8_str(s: &str) -> Result<u8, StrictJsonError> {
@@ -495,5 +544,52 @@ mod tests {
         assert!(parse_strict::<serde_json::Value>(r#"{"x":"\uD800"}"#).is_err());
         assert!(parse_strict::<serde_json::Value>("{\"x\":\"a\nb\"}").is_err());
         assert!(parse_strict::<serde_json::Value>(r#"{"x":01}"#).is_err());
+    }
+
+    #[test]
+    fn serde_uint_str_codecs_enforce_canonical_strings_and_reject_numbers() {
+        #[derive(Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct AllUints {
+            #[serde(with = "u8_str")]
+            a: u8,
+            #[serde(with = "u16_str")]
+            b: u16,
+            #[serde(with = "u32_str")]
+            c: u32,
+            #[serde(with = "u64_str")]
+            d: u64,
+        }
+
+        let sample = AllUints {
+            a: u8::MAX,
+            b: u16::MAX,
+            c: u32::MAX,
+            d: 9_007_199_254_740_993,
+        };
+        let encoded = serde_json::to_string(&sample).unwrap();
+        assert_eq!(
+            encoded,
+            r#"{"a":"255","b":"65535","c":"4294967295","d":"9007199254740993"}"#
+        );
+        assert_eq!(parse_strict::<AllUints>(&encoded).unwrap(), sample);
+        assert!(validate_strict(&encoded).is_ok());
+
+        for bad in [
+            r#"{"a":255,"b":"65535","c":"4294967295","d":"0"}"#,
+            r#"{"a":"01","b":"0","c":"0","d":"0"}"#,
+            r#"{"a":"0","b":"+1","c":"0","d":"0"}"#,
+            r#"{"a":"0","b":"0","c":"4294967296","d":"0"}"#,
+            r#"{"a":"0","b":"0","c":"0","d":"18446744073709551616"}"#,
+            r#"{"a":"0","b":"0","c":"0","d":null}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_strict::<AllUints>(bad),
+                    Err(StrictJsonError::Schema(_))
+                ),
+                "expected schema error for {bad}"
+            );
+        }
     }
 }
