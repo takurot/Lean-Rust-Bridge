@@ -128,6 +128,7 @@ fn cli_sync_counter_lifecycle_drift_safety_and_real_lean_audit() {
     assert!(tmp.path().join("spec/Generated/Counter.lean").is_file());
     assert!(tmp.path().join("spec/Generated/Goals.lean").is_file());
     assert!(tmp.path().join("spec/Generated/Audit.lean").is_file());
+    assert!(tmp.path().join("spec/Generated/Oracle.lean").is_file());
     assert!(tmp.path().join("spec/Models/Counter.lean").is_file());
     assert!(tmp.path().join("spec/Proofs/Counter.lean").is_file());
 
