@@ -130,8 +130,8 @@ When AI coding agents modify Rust implementations in a continuous verification l
 ### Recommended GitHub Branch Protection / Ruleset Settings on `main`
 - Require pull requests before merging and enable **Require review from Code Owners** (`Dismiss stale pull request approvals when new commits are pushed`).
 - Require status checks to pass before merging:
-  - `lint-msrv`
-  - `test (ubuntu-latest)`
-  - `test (macos-latest)`
-  - `a09-cross-os-compare`
+  - `Format, Clippy, MSRV (1.90.0), Docs & Hygiene`
+  - `Workspace, A01-A10 & Counter (ubuntu-latest)`
+  - `Workspace, A01-A10 & Counter (macos-latest)`
+  - `A09 Cross-OS Determinism Compare (Linux vs macOS)`
 - During code review of any PR touching `spec/Models/` or `spec/Proofs/`, explicitly verify that `post` remains non-tautological (`inv` and `post` are not weakened to `true`) and that independent expected values in `lean-bridge/cases.jsonl` match domain requirements (`docs/SPEC.md` §5 rule 5).
