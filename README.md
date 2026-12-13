@@ -5,17 +5,17 @@
 > *A continuous conformance testing framework for AI-generated Rust, powered by formally verified Lean 4 reference models.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Status: Phase 1 MVP](https://img.shields.io/badge/Status-Phase%201%20MVP%20(In%20Progress)-blue.svg)](docs/SPEC.md)
-[![Lean 4: v4.34.1](https://img.shields.io/badge/Lean%204-v4.34.1-purple.svg)](examples/counter-poc/spec/lean-toolchain)
+[![Status: Phase 1 MVP](https://img.shields.io/badge/Status-Phase%201%20MVP%20(Complete)-brightgreen.svg)](docs/SPEC.md)
+[![Lean 4: v4.34.1](https://img.shields.io/badge/Lean%204-v4.34.1-purple.svg)](examples/counter/spec/lean-toolchain)
 
 **Lean-Rust-Bridge** connects formally verified [Lean 4](https://lean-lang.org/) reference models with production [Rust](https://www.rust-lang.org/) implementations. Rather than relying solely on weak runtime invariants or brittle transpilation, it generates synchronized Lean/Rust type contracts, audits Lean proofs and transitive axiom dependencies, executes the compiled Lean reference model as a live oracle, and validates the Rust implementation against it using both deterministic regression fixtures and property-based testing (`proptest`).
 
 In particular, Lean-Rust-Bridge is designed to serve as a **continuous formal verification guardrail for AI coding agents** modifying Rust code—ensuring that machine-generated implementation changes conform to human-approved, mathematically proven specifications.
 
-> **Current Project Status (`v0.1.0` Phase 1 MVP in progress)**
+> **Current Project Status (`v0.1.0` Phase 1 MVP — Complete)**
 >
 > - **Phase 0 (`v0.0.1`) — Completed**: End-to-end bounded counter PoC (`examples/counter-poc`), compiled Lean `4.34.1` persistent JSON Lines oracle, strict duplicate-key-rejecting codecs (`lean-bridge-runtime`), and transitive axiom/execution-override auditing (`Audit.lean`) verified empirically in [`docs/PHASE0_REPORT.md`](docs/PHASE0_REPORT.md).
-> - **Phase 1 (`v0.1.0`) — In Progress**: Implemented `lean-bridge.toml` configuration parser, `cargo metadata` resolution, `lean-bridge init`, `syn` AST extraction + deterministic Normalized IR (`SHA-256`), deterministic file sync engine, Lean `4.34.1` codegen, and `lean-bridge sync [--check]`. Codegen/runtime conformance runner (`gen-tests`, `verify`, `replay`) and cross-OS CI remain in active development.
+> - **Phase 1 (`v0.1.0`) — Completed**: Implemented all 5 CLI subcommands (`init`, `sync [--check]`, `gen-tests [--check]`, `verify [--format human|json] [--seed U64]`, `replay FILE`), the standalone bounded counter reference project ([`examples/counter/`](examples/counter/README.md)), the full automated release acceptance suite (`A01`–`A10` in [`crates/lean-bridge/tests/acceptance_a01_a10.rs`](crates/lean-bridge/tests/acceptance_a01_a10.rs)), Linux/macOS CI + `A09` cross-OS comparison + nightly seed verification workflows, and operations documentation ([`docs/OPERATIONS.md`](docs/OPERATIONS.md)).
 
 ---
 
@@ -203,9 +203,9 @@ def StepGoal : Prop :=
 |---|---|---|
 | `lean-bridge init --lean-version VERSION` | Implemented (`P1-1`) | Initializes Lake configuration, pins exact `4.34.1` toolchain, and emits starter `lean-bridge.toml` (protects existing files) |
 | `lean-bridge sync [--check]` | Implemented (`P1-2`, `P1-3`) | Extracts Rust AST (`syn`), computes Normalized IR + `SHA-256`, generates Lean `4.34.1` modules and starter `Models`/`Proofs` (`--check` fails `Exit 1` on drift without writing) |
-| `lean-bridge gen-tests [--check]` | Planned (`Phase 1`) | Generates deterministic `tests/lean_bridge_generated.rs` from IR and Lean API contracts |
-| `lean-bridge verify --format json` | Planned (`Phase 1`) | Runs `--check` gates, builds Lean audit & oracle via Lake, executes proof/axiom audit, builds & runs Rust tests, verifies case counts, and outputs structured JSON |
-| `lean-bridge replay FILE` | Planned (`Phase 1`) | Re-runs sync/audit gates and executes a single saved counterexample against the current build |
+| `lean-bridge gen-tests [--check]` | Implemented (`P1-5b`) | Generates deterministic `tests/lean_bridge_generated.rs` from IR and Lean API contracts (`--check` fails `Exit 1` on drift) |
+| `lean-bridge verify [--format human\|json] [--seed U64]` | Implemented (`P1-6a`) | Runs `--check` gates, builds Lean audit & oracle via Lake, executes proof/axiom audit, builds & runs Rust tests, verifies case counts, and outputs structured JSON |
+| `lean-bridge replay FILE [--format human\|json]` | Implemented (`P1-6b`) | Re-runs sync/audit gates and executes a single saved counterexample against the current build without mutating the source `case.json` |
 
 ### Sample Configuration (`lean-bridge.toml`)
 
@@ -282,7 +282,7 @@ Lean-Rust-Bridge initially targets **deterministic, single-output state machines
 ## Roadmap
 
 - **v0.0.1 (Phase 0 — Technical Validation) ✅**: End-to-end bounded counter PoC (live persistent JSON Lines oracle, goal type-checking, transitive axiom & `@[implemented_by]`/`@[csimp]` audit, Cargo test invocation, and latency breakdown in [`docs/PHASE0_REPORT.md`](docs/PHASE0_REPORT.md)).
-- **v0.1.0 (Phase 1 — MVP) 🔧**: `init`, `syn` AST extraction + Normalized IR, deterministic `sync [--check]` (implemented); remaining: hardened IPC & Lean codecs, `proptest` conformance runner, `gen-tests`, `verify`, `replay`, acceptance suite `A01`–`A10`, and cross-OS GitHub Actions CI.
+- **v0.1.0 (Phase 1 — MVP) ✅**: `init`, `syn` AST extraction + Normalized IR, deterministic `sync [--check]`, `gen-tests [--check]`, hardened IPC & Lean codecs, `proptest` conformance runner, `verify`, `replay`, standalone reference [`examples/counter/`](examples/counter/README.md), acceptance suite `A01`–`A10`, Linux/macOS CI + cross-OS `A09` verification + nightly seed workflow, and [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 - **v0.2.0 (Phase 2 — Scope Expansion)**: Multiple targets, `Option`, signed integers, bounded collections, constructive state generators, event sequences with trace shrinking, JUnit XML, Lean counterexample snippets, approved-spec protection (`CODEOWNERS`), coverage telemetry / auto-exhaustive mode, AMR FSM demo, and mutation testing.
 - **v0.3.0 (Phase 3 — Performance Optimization)**: Oracle request batching and an optional typed, restricted Lean-to-Rust expression transpiler validated via differential testing.
 - **v0.4.0 (Phase 4 — Ecosystem & Advanced Specs)**: AI coding agent authoring support (Lean Skill & MCP Server) and Relational Specification mode.
@@ -291,6 +291,9 @@ Lean-Rust-Bridge initially targets **deterministic, single-output state machines
 
 ## Documentation
 
+- [`docs/OPERATIONS.md`](docs/OPERATIONS.md) — Installation, CI/CD Workflows (Linux/macOS, `A09`, Nightly), and AI Agent Spec Governance
+- [`docs/PROTOCOL_V1.md`](docs/PROTOCOL_V1.md) — JSON Lines v1 Oracle IPC Protocol & Record Schemas
+- [`examples/counter/README.md`](examples/counter/README.md) — Standalone Bounded Counter (`0..=3`) Reference Project
 - [`docs/PHASE0_REPORT.md`](docs/PHASE0_REPORT.md) — Phase 0 Technical Validation Report & Benchmarks
 - [`docs/SPEC.md`](docs/SPEC.md) — Functional Specification v0.2 (Japanese)
 - [`docs/COMMENTS.md`](docs/COMMENTS.md) — Architecture Design Review & Notes (Japanese)

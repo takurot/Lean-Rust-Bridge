@@ -1,0 +1,291 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint-msrv:
+    name: Format, Clippy, MSRV (1.90.0), Docs & Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain (rustfmt + clippy)
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --all -- --check
+          rustfmt --edition 2021 --check examples/counter/src/lib.rs examples/counter/src/counter.rs
+
+      - name: Run Clippy (-D warnings)
+        run: |
+          cargo clippy --workspace --locked --all-targets -- -D warnings
+          cargo clippy --manifest-path examples/counter/Cargo.toml --locked --lib -- -D warnings
+
+      - name: Check MSRV (Rust 1.90.0)
+        env:
+          CARGO_TARGET_DIR: target-msrv
+        run: |
+          rustup toolchain install 1.90.0 --profile minimal
+          cargo +1.90.0 check --workspace --locked
+          cargo +1.90.0 check --manifest-path examples/counter/Cargo.toml --locked --lib
+
+      - name: Run documentation tests
+        run: cargo test --workspace --locked --doc
+
+      - name: Check portability (no hardcoded developer paths)
+        run: |
+          set +e
+          git grep -n '/Volumes/Storage/private' -- crates/ examples/ docs/ README.md
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "Hardcoded developer temp path found!" >&2
+            exit 1
+          elif [ "$rc" -ne 1 ]; then
+            echo "git grep failed with exit code $rc" >&2
+            exit "$rc"
+          fi
+
+  test:
+    name: Workspace, A01-A10 & Counter (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      LEAN_BRIDGE_TEST_TMPDIR: ${{ runner.temp }}/lean-bridge-tests
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install pinned elan (v4.5.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-all-errors \
+            -o "$RUNNER_TEMP/elan-init.sh" \
+            https://raw.githubusercontent.com/leanprover/elan/a39a93da45933cf1244b1cda1a300b5804366a15/elan-init.sh
+          python3 - "$RUNNER_TEMP/elan-init.sh" "4e745b036b1b79a11c88efd607032cf10bf81ed51eada7a8428078975cb26727" <<'PY'
+          import hashlib, pathlib, sys
+          actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+          expected = sys.argv[2]
+          if actual != expected:
+              raise SystemExit(f"elan-init.sh SHA-256 mismatch: {actual} != {expected}")
+          PY
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lean toolchains
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.elan/toolchains
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('examples/counter/spec/lean-toolchain', 'examples/counter-poc/spec/lean-toolchain') }}
+
+      - name: Install pinned Lean toolchain and verify Lake
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(tr -d '\r\n' < examples/counter/spec/lean-toolchain)"
+          if ! elan toolchain list | grep -Fx "$TOOLCHAIN" >/dev/null 2>&1; then
+            elan toolchain install "$TOOLCHAIN"
+          fi
+          (cd examples/counter/spec && lean --version && lake --version)
+
+      - name: Build lean-bridge CLI and fetch counter dependencies
+        run: |
+          cargo build -p lean-bridge --locked
+          cargo fetch --locked --manifest-path examples/counter/Cargo.toml
+
+      - name: A09 check & clean regeneration SHA-256 manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/debug/lean-bridge sync --check --config examples/counter/lean-bridge.toml
+          ./target/debug/lean-bridge gen-tests --check --config examples/counter/lean-bridge.toml
+
+          python3 - "$GITHUB_WORKSPACE" "$RUNNER_TEMP/a09-counter" "$RUNNER_TEMP/a09-sha256-${{ matrix.os }}.txt" <<'PY'
+          import hashlib
+          import pathlib
+          import shutil
+          import subprocess
+          import sys
+
+          repo = pathlib.Path(sys.argv[1])
+          tmp = pathlib.Path(sys.argv[2])
+          manifest_out = pathlib.Path(sys.argv[3])
+          if tmp.exists():
+              shutil.rmtree(tmp)
+
+          shutil.copytree(
+              repo / "examples" / "counter",
+              tmp,
+              ignore=shutil.ignore_patterns("target", ".lake", ".DS_Store"),
+          )
+
+          cargo_toml = tmp / "Cargo.toml"
+          raw_cargo = cargo_toml.read_text(encoding="utf-8")
+          needle = 'path = "../../crates/lean-bridge-runtime"'
+          assert needle in raw_cargo, "expected relative lean-bridge-runtime path in Cargo.toml"
+          runtime_abs = (repo / "crates" / "lean-bridge-runtime").as_posix()
+          cargo_toml.write_text(
+              raw_cargo.replace(needle, f'path = "{runtime_abs}"'),
+              encoding="utf-8",
+          )
+
+          expected_rels = [
+              "spec/Generated/Audit.lean",
+              "spec/Generated/Counter.lean",
+              "spec/Generated/Goals.lean",
+              "spec/Generated/Oracle.lean",
+              "tests/lean_bridge_generated.rs",
+          ]
+          for rel in expected_rels:
+              (tmp / rel).unlink()
+
+          cli = repo / "target" / "debug" / "lean-bridge"
+          cfg = tmp / "lean-bridge.toml"
+          subprocess.run([str(cli), "sync", "--config", str(cfg)], check=True)
+          subprocess.run([str(cli), "gen-tests", "--config", str(cfg)], check=True)
+
+          actual_gen_lean = sorted(
+              p.relative_to(tmp).as_posix() for p in (tmp / "spec" / "Generated").iterdir() if p.is_file()
+          )
+          actual_tests = sorted(
+              p.relative_to(tmp).as_posix() for p in (tmp / "tests").iterdir() if p.is_file()
+          )
+          assert actual_gen_lean == expected_rels[:4], f"unexpected spec/Generated files: {actual_gen_lean}"
+          assert actual_tests == [expected_rels[4]], f"unexpected tests files: {actual_tests}"
+
+          lines = []
+          for rel in sorted(expected_rels):
+              regen_bytes = (tmp / rel).read_bytes()
+              checked_bytes = (repo / "examples" / "counter" / rel).read_bytes()
+              if regen_bytes != checked_bytes:
+                  raise SystemExit(f"A09 regenerated bytes differ from checked-in examples/counter/{rel}")
+              digest = hashlib.sha256(regen_bytes).hexdigest()
+              lines.append(f"{digest}  {rel}")
+
+          manifest_out.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+          PY
+
+      - name: Upload A09 SHA-256 manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: a09-sha256-${{ matrix.os }}
+          path: ${{ runner.temp }}/a09-sha256-${{ matrix.os }}.txt
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Run full workspace tests (unit, E2E, acceptance A01-A10)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$LEAN_BRIDGE_TEST_TMPDIR"
+          cargo test --workspace --locked --lib --tests
+
+      - name: Verify checked-in examples/counter (fixed seed 42)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/debug/lean-bridge verify --format json --config examples/counter/lean-bridge.toml \
+            > "$RUNNER_TEMP/verify-counter-${{ matrix.os }}.json"
+
+      - name: Upload verify JSON report and run artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-report-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/verify-counter-${{ matrix.os }}.json
+            examples/counter/target/lean-bridge/
+          retention-days: 7
+          if-no-files-found: warn
+
+  a09-cross-os-compare:
+    name: A09 Cross-OS Determinism Compare (Linux vs macOS)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [test]
+    steps:
+      - name: Download Linux A09 manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: a09-sha256-ubuntu-latest
+          path: a09/ubuntu
+
+      - name: Download macOS A09 manifest
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: a09-sha256-macos-latest
+          path: a09/macos
+
+      - name: Validate and diff Linux vs macOS SHA-256 manifests
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+
+          expected_paths = [
+              "spec/Generated/Audit.lean",
+              "spec/Generated/Counter.lean",
+              "spec/Generated/Goals.lean",
+              "spec/Generated/Oracle.lean",
+              "tests/lean_bridge_generated.rs",
+          ]
+          pattern = re.compile(r"^[0-9a-f]{64}  (.+)$")
+
+          for label, p in [
+              ("ubuntu-latest", pathlib.Path("a09/ubuntu/a09-sha256-ubuntu-latest.txt")),
+              ("macos-latest", pathlib.Path("a09/macos/a09-sha256-macos-latest.txt")),
+          ]:
+              if not p.is_file():
+                  raise SystemExit(f"Missing manifest for {label}: {p}")
+              raw = p.read_text(encoding="utf-8")
+              print(f"=== {label} ===\n{raw}", end="")
+              lines = raw.splitlines()
+              if len(lines) != len(expected_paths):
+                  raise SystemExit(f"{label}: expected {len(expected_paths)} lines, got {len(lines)}")
+              seen = []
+              for line in lines:
+                  m = pattern.match(line)
+                  if not m:
+                      raise SystemExit(f"{label}: malformed manifest line: {line!r}")
+                  seen.append(m.group(1))
+              if seen != expected_paths:
+                  raise SystemExit(f"{label}: unexpected file set {seen} != {expected_paths}")
+          PY
+          diff -u a09/ubuntu/a09-sha256-ubuntu-latest.txt a09/macos/a09-sha256-macos-latest.txt
