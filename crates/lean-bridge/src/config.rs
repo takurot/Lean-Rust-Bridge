@@ -472,31 +472,8 @@ fn validate_range_key(source_label: &Path, key: &str) -> Result<(), ConfigError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lean_bridge_runtime::test_support::TestTempDir;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static SEQ: AtomicUsize = AtomicUsize::new(1);
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let root = PathBuf::from("/Volumes/Storage/private/lean-rust-bridge-tmp");
-            fs::create_dir_all(&root).unwrap();
-            let dir = root.join(format!(
-                "p1-1-cfg-{name}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     const VALID_TOML: &str = r#"
 schema_version = 1
@@ -659,8 +636,8 @@ seed = "18446744073709551615"
 
     #[test]
     fn resolves_paths_relative_to_config_file_and_handles_missing_files() {
-        let tmp = TempDir::new("paths");
-        let sub = tmp.0.join("nested");
+        let tmp = TestTempDir::new("p1-1-cfg-paths");
+        let sub = tmp.path().join("nested");
         fs::create_dir_all(&sub).unwrap();
         let cfg_path = sub.join("lean-bridge.toml");
         fs::write(&cfg_path, VALID_TOML).unwrap();
@@ -671,13 +648,13 @@ seed = "18446744073709551615"
         assert_eq!(loaded.resolved.lean_dir, sub.join("spec"));
         assert_eq!(loaded.resolved.target_source, sub.join("src/counter.rs"));
 
-        let missing = LoadedConfig::load_from_file(&tmp.0.join("missing.toml")).unwrap_err();
+        let missing = LoadedConfig::load_from_file(&tmp.path().join("missing.toml")).unwrap_err();
         assert_eq!(missing.exit_code(), ExitCode::ConfigOrSyntaxError);
 
         let dir_err = LoadedConfig::load_from_file(&sub).unwrap_err();
         assert_eq!(dir_err.exit_code(), ExitCode::ConfigOrSyntaxError);
 
-        let bad_utf8 = tmp.0.join("bad.toml");
+        let bad_utf8 = tmp.path().join("bad.toml");
         fs::write(&bad_utf8, [0xFF, 0xFE, 0x00]).unwrap();
         let utf8_err = LoadedConfig::load_from_file(&bad_utf8).unwrap_err();
         assert_eq!(utf8_err.exit_code(), ExitCode::ConfigOrSyntaxError);

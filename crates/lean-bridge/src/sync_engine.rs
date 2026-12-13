@@ -664,30 +664,8 @@ fn render_diff(rel_path: &str, existing: &[u8], expected: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lean_bridge_runtime::test_support::TestTempDir;
     use std::time::{Duration, SystemTime};
-
-    static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let root = PathBuf::from("/Volumes/Storage/private/lean-rust-bridge-tmp");
-            fs::create_dir_all(&root).unwrap();
-            let dir = root.join(format!(
-                "p1-3-sync-eng-{name}-{}-{}",
-                std::process::id(),
-                TEST_SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn lean_managed(body: &str) -> ManagedFile {
         let header = MarkerKind::Lean.format_header(1, &"a".repeat(64));
@@ -747,13 +725,13 @@ mod tests {
 
     #[test]
     fn creates_preserves_mtime_detects_drift_and_leaves_scaffolds_and_extras() {
-        let tmp = TempDir::new("happy");
-        let plan = sample_plan(&tmp.0);
+        let tmp = TestTempDir::new("p1-3-sync-eng-happy");
+        let plan = sample_plan(tmp.path());
 
         // Missing managed dir in --check -> Drift (Exit 1), does NOT create dirs or exit 6.
         let missing_err = execute_sync(&plan, true).unwrap_err();
         assert_eq!(missing_err.exit_code(), ExitCode::Drift);
-        assert!(!tmp.0.join("spec").exists());
+        assert!(!tmp.path().join("spec").exists());
 
         // First sync creates managed + scaffold.
         let first = execute_sync(&plan, false).unwrap();
@@ -768,7 +746,7 @@ mod tests {
         assert!(!chk.has_drift());
 
         // Backdate mtime and verify unchanged sync skips rewrite (mtime preserved).
-        let gen_path = tmp.0.join("spec/Generated/Counter.lean");
+        let gen_path = tmp.path().join("spec/Generated/Counter.lean");
         let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         OpenOptions::new()
             .write(true)
@@ -784,7 +762,7 @@ mod tests {
         assert_eq!(before_mtime, after_mtime);
 
         // Edit user scaffold; neither sync nor sync --check touches it.
-        let model_path = tmp.0.join("spec/Models/Counter.lean");
+        let model_path = tmp.path().join("spec/Models/Counter.lean");
         fs::write(&model_path, "-- user customized\n").unwrap();
         assert!(execute_sync(&plan, true).is_ok());
         execute_sync(&plan, false).unwrap();
@@ -812,7 +790,7 @@ mod tests {
         execute_sync(&plan, false).unwrap();
 
         // Extra managed file -> Exit 1 on --check, never auto-deleted on sync (hint emitted).
-        let extra_path = tmp.0.join("spec/Generated/nested/Stale.lean");
+        let extra_path = tmp.path().join("spec/Generated/nested/Stale.lean");
         fs::create_dir_all(extra_path.parent().unwrap()).unwrap();
         fs::write(
             &extra_path,
@@ -834,11 +812,11 @@ mod tests {
 
     #[test]
     fn aborts_with_exit_4_on_unmanaged_collisions_binary_files_and_symlinks() {
-        let tmp = TempDir::new("collisions");
-        let plan = sample_plan(&tmp.0);
+        let tmp = TestTempDir::new("p1-3-sync-eng-collisions");
+        let plan = sample_plan(tmp.path());
 
         // Unmanaged regular file (including fake @lean-bridge:managed_custom and binary bytes).
-        let target = tmp.0.join("spec/Generated/Counter.lean");
+        let target = tmp.path().join("spec/Generated/Counter.lean");
         fs::create_dir_all(target.parent().unwrap()).unwrap();
         for bad_bytes in [
             b"-- manual file\n".as_slice(),
@@ -851,11 +829,11 @@ mod tests {
             let err_sync = execute_sync(&plan, false).unwrap_err();
             assert_eq!(err_sync.exit_code(), ExitCode::ConfigOrSyntaxError);
             // Must not create scaffold when pre-flight aborts.
-            assert!(!tmp.0.join("spec/Models/Counter.lean").exists());
+            assert!(!tmp.path().join("spec/Models/Counter.lean").exists());
         }
 
         // Duplicate normalized paths across plan -> InvalidPlan (Exit 4).
-        let mut dup_plan = sample_plan(&tmp.0);
+        let mut dup_plan = sample_plan(tmp.path());
         dup_plan.managed_files.insert(
             "./spec/Generated/Counter.lean".to_owned(),
             lean_managed("namespace Spec\nend Spec\n"),
@@ -868,24 +846,24 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let outside = TempDir::new("outside");
-            let sym_ws = TempDir::new("sym-dir");
-            fs::create_dir_all(sym_ws.0.join("spec")).unwrap();
-            symlink(&outside.0, sym_ws.0.join("spec/Generated")).unwrap();
+            let outside = TestTempDir::new("p1-3-sync-eng-outside");
+            let sym_ws = TestTempDir::new("p1-3-sync-eng-sym-dir");
+            fs::create_dir_all(sym_ws.path().join("spec")).unwrap();
+            symlink(outside.path(), sym_ws.path().join("spec/Generated")).unwrap();
 
-            let sym_plan = sample_plan(&sym_ws.0);
+            let sym_plan = sample_plan(sym_ws.path());
             for check_mode in [true, false] {
                 let err = execute_sync(&sym_plan, check_mode).unwrap_err();
                 assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
             }
-            assert!(!outside.0.join("Counter.lean").exists());
+            assert!(!outside.path().join("Counter.lean").exists());
         }
     }
 
     #[test]
     fn rejects_invalid_plan_variants_non_dir_and_handles_root_scan_and_missing_scaffold() {
-        let tmp = TempDir::new("invalid-plans");
-        let file_base = tmp.0.join("not-a-dir");
+        let tmp = TestTempDir::new("p1-3-sync-eng-invalid-plans");
+        let file_base = tmp.path().join("not-a-dir");
         fs::write(&file_base, b"x").unwrap();
 
         let mut bad_base_plan = sample_plan(&file_base);
@@ -893,14 +871,14 @@ mod tests {
             execute_sync(&bad_base_plan, true).unwrap_err().exit_code(),
             ExitCode::ConfigOrSyntaxError
         );
-        bad_base_plan.base_dir = tmp.0.join("missing-dir");
+        bad_base_plan.base_dir = tmp.path().join("missing-dir");
         assert_eq!(
             execute_sync(&bad_base_plan, true).unwrap_err().exit_code(),
             ExitCode::RuntimeOrIpcError
         );
 
         // ManagedFile without valid marker -> InvalidPlan
-        let mut missing_marker = sample_plan(&tmp.0);
+        let mut missing_marker = sample_plan(tmp.path());
         missing_marker.managed_files.insert(
             "spec/Generated/Counter.lean".to_owned(),
             ManagedFile {
@@ -916,7 +894,7 @@ mod tests {
         );
 
         // Cross-set collision between managed_files and scaffold_files -> InvalidPlan
-        let mut cross_dup = sample_plan(&tmp.0);
+        let mut cross_dup = sample_plan(tmp.path());
         cross_dup.scaffold_files.insert(
             "spec/Generated/Counter.lean".to_owned(),
             ScaffoldFile {
@@ -929,7 +907,7 @@ mod tests {
         );
 
         // Path prefix conflict (`spec/Generated` file vs `spec/Generated/Counter.lean`) -> InvalidPlan
-        let mut prefix_conflict = sample_plan(&tmp.0);
+        let mut prefix_conflict = sample_plan(tmp.path());
         prefix_conflict
             .managed_files
             .insert("spec/Generated".to_owned(), lean_managed("-- conflict\n"));
@@ -941,7 +919,7 @@ mod tests {
         );
 
         // `managed_dirs` colliding with planned file -> InvalidPlan
-        let mut dir_conflict = sample_plan(&tmp.0);
+        let mut dir_conflict = sample_plan(tmp.path());
         dir_conflict.managed_dirs.push(ManagedDirScan {
             rel_dir: "spec/Models/Counter.lean".to_owned(),
             marker_kind: MarkerKind::Lean,
@@ -952,36 +930,36 @@ mod tests {
         );
 
         // Intermediate dir replaced by regular file -> UnmanagedCollision (Exit 4)
-        let ws_file = TempDir::new("inter-file");
-        fs::create_dir_all(ws_file.0.join("spec")).unwrap();
-        fs::write(ws_file.0.join("spec/Generated"), b"not a dir").unwrap();
+        let ws_file = TestTempDir::new("p1-3-sync-eng-inter-file");
+        fs::create_dir_all(ws_file.path().join("spec")).unwrap();
+        fs::write(ws_file.path().join("spec/Generated"), b"not a dir").unwrap();
         assert_eq!(
-            execute_sync(&sample_plan(&ws_file.0), true)
+            execute_sync(&sample_plan(ws_file.path()), true)
                 .unwrap_err()
                 .exit_code(),
             ExitCode::ConfigOrSyntaxError
         );
 
         // Directory where regular file is expected -> UnmanagedCollision (Exit 4)
-        let ws_dir = TempDir::new("leaf-dir");
-        fs::create_dir_all(ws_dir.0.join("spec/Generated/Counter.lean")).unwrap();
+        let ws_dir = TestTempDir::new("p1-3-sync-eng-leaf-dir");
+        fs::create_dir_all(ws_dir.path().join("spec/Generated/Counter.lean")).unwrap();
         assert_eq!(
-            execute_sync(&sample_plan(&ws_dir.0), true)
+            execute_sync(&sample_plan(ws_dir.path()), true)
                 .unwrap_err()
                 .exit_code(),
             ExitCode::ConfigOrSyntaxError
         );
 
         // Root `"."` managed dir scan skips symlinks, detects line-content diff + missing scaffold in --check
-        let ws_root = TempDir::new("root-scan");
-        let mut root_plan = sample_plan(&ws_root.0);
+        let ws_root = TestTempDir::new("p1-3-sync-eng-root-scan");
+        let mut root_plan = sample_plan(ws_root.path());
         root_plan.managed_dirs = vec![ManagedDirScan {
             rel_dir: ".".to_owned(),
             marker_kind: MarkerKind::Lean,
         }];
         execute_sync(&root_plan, false).unwrap();
-        fs::remove_file(ws_root.0.join("spec/Models/Counter.lean")).unwrap();
-        let gen_file = ws_root.0.join("spec/Generated/Counter.lean");
+        fs::remove_file(ws_root.path().join("spec/Models/Counter.lean")).unwrap();
+        let gen_file = ws_root.path().join("spec/Generated/Counter.lean");
         let modified = format!(
             "{}\n-- extra line\n",
             fs::read_to_string(&gen_file).unwrap()
@@ -991,13 +969,17 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let outside_extra = TempDir::new("sym-extra");
+            let outside_extra = TestTempDir::new("p1-3-sync-eng-sym-extra");
             fs::write(
-                outside_extra.0.join("Ext.lean"),
+                outside_extra.path().join("Ext.lean"),
                 lean_managed("namespace Ext\nend Ext\n").content,
             )
             .unwrap();
-            symlink(outside_extra.0.join("Ext.lean"), ws_root.0.join("Sym.lean")).unwrap();
+            symlink(
+                outside_extra.path().join("Ext.lean"),
+                ws_root.path().join("Sym.lean"),
+            )
+            .unwrap();
         }
 
         let err = execute_sync(&root_plan, true).unwrap_err();

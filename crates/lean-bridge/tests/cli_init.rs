@@ -1,30 +1,5 @@
-use std::fs;
-use std::path::PathBuf;
+use lean_bridge_runtime::test_support::TestTempDir;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-static SEQ: AtomicUsize = AtomicUsize::new(1);
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let root = PathBuf::from("/Volumes/Storage/private/lean-rust-bridge-tmp");
-        fs::create_dir_all(&root).unwrap();
-        let dir = root.join(format!(
-            "p1-1-cli-{name}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn cli_binary_exit_codes_for_help_init_and_usage_errors() {
@@ -53,10 +28,10 @@ fn cli_binary_exit_codes_for_help_init_and_usage_errors() {
     }
 
     // End-to-end `init --lean-version 4.34.1 --dir <tmp>` -> Exit 0, second run -> Exit 4
-    let tmp = TempDir::new("bin-init");
+    let tmp = TestTempDir::new("p1-1-cli-bin-init");
     let ok = Command::new(bin)
         .args(["init", "--lean-version", "4.34.1", "--dir"])
-        .arg(&tmp.0)
+        .arg(tmp.path())
         .output()
         .unwrap();
     assert_eq!(ok.status.code(), Some(0));
@@ -65,7 +40,7 @@ fn cli_binary_exit_codes_for_help_init_and_usage_errors() {
 
     let second = Command::new(bin)
         .args(["init", "--lean-version", "4.34.1", "--dir"])
-        .arg(&tmp.0)
+        .arg(tmp.path())
         .output()
         .unwrap();
     assert_eq!(second.status.code(), Some(4));

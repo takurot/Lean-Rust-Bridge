@@ -2096,32 +2096,8 @@ mod tests {
     use crate::cargo_meta::resolve_cargo_lib;
     use crate::config::{Config, LoadedConfig, RangeSpec, ResolvedPaths};
     use crate::ir::{IrPrimitive, IrTypeKind, IrTypeRef, IR_SCHEMA_VERSION};
+    use lean_bridge_runtime::test_support::TestTempDir;
     use std::fs;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static SEQ: AtomicUsize = AtomicUsize::new(1);
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let root = PathBuf::from("/Volumes/Storage/private/lean-rust-bridge-tmp");
-            fs::create_dir_all(&root).unwrap();
-            let dir = root.join(format!(
-                "p1-2-ext-{name}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn counter_ctx() -> ExtractContext {
         ExtractContext {
@@ -2230,12 +2206,14 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
         .unwrap();
         assert_eq!(file_ext.ir.types.len(), 3);
 
-        let tmp = TempDir::new("missing");
-        let missing = extract_from_file(&tmp.0.join("nope.rs"), &counter_ctx()).unwrap_err();
+        let tmp = TestTempDir::new("p1-2-ext-missing");
+        let missing = extract_from_file(&tmp.path().join("nope.rs"), &counter_ctx()).unwrap_err();
         assert_eq!(missing.exit_code(), ExitCode::ConfigOrSyntaxError);
         assert_eq!(missing.diagnostics[0].code, "FILE_READ_ERROR");
         assert!(missing.to_string().contains("FILE_READ_ERROR"));
-        assert!(!missing.to_string().contains(&tmp.0.display().to_string()));
+        assert!(!missing
+            .to_string()
+            .contains(&tmp.path().display().to_string()));
 
         let mut bad_ctx = counter_ctx();
         bad_ctx.target_id = "1Bad".to_owned();
@@ -2245,13 +2223,13 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
-            let outside_dir = TempDir::new("outside");
-            let outside_file = outside_dir.0.join("secret.rs");
+            let outside_dir = TestTempDir::new("p1-2-ext-outside");
+            let outside_file = outside_dir.path().join("secret.rs");
             fs::write(&outside_file, COUNTER_SRC).unwrap();
 
-            let ws_dir = TempDir::new("symlink-ws");
-            fs::create_dir_all(ws_dir.0.join("src")).unwrap();
-            let link_file = ws_dir.0.join("src/counter.rs");
+            let ws_dir = TestTempDir::new("p1-2-ext-symlink-ws");
+            fs::create_dir_all(ws_dir.path().join("src")).unwrap();
+            let link_file = ws_dir.path().join("src/counter.rs");
             symlink(&outside_file, &link_file).unwrap();
 
             let err = extract_from_file(&link_file, &counter_ctx()).unwrap_err();

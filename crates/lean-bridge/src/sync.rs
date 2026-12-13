@@ -150,10 +150,9 @@ mod tests {
         let gen_err = SyncError::from(LeanGenError::CyclicTypes("State".to_owned()));
         assert_eq!(gen_err.exit_code(), ExitCode::ConfigOrSyntaxError);
 
+        let missing_base = lean_bridge_runtime::test_support::TestTempDir::new("p1-3-sync-missing");
         let missing_cfg = run_sync(&SyncOptions {
-            config_path: PathBuf::from(
-                "/Volumes/Storage/private/lean-rust-bridge-tmp/does-not-exist.toml",
-            ),
+            config_path: missing_base.path().join("does-not-exist.toml"),
             check: true,
         })
         .unwrap_err();
