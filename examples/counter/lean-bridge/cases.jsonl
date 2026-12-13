@@ -1,0 +1,8 @@
+{"name":"0_inc","state":{"count":"0"},"event":{"tag":"Inc"},"expected":{"ok":{"count":"1"}}}
+{"name":"0_dec","state":{"count":"0"},"event":{"tag":"Dec"},"expected":{"err":{"tag":"Empty"}}}
+{"name":"1_inc","state":{"count":"1"},"event":{"tag":"Inc"},"expected":{"ok":{"count":"2"}}}
+{"name":"1_dec","state":{"count":"1"},"event":{"tag":"Dec"},"expected":{"ok":{"count":"0"}}}
+{"name":"2_inc","state":{"count":"2"},"event":{"tag":"Inc"},"expected":{"ok":{"count":"3"}}}
+{"name":"2_dec","state":{"count":"2"},"event":{"tag":"Dec"},"expected":{"ok":{"count":"1"}}}
+{"name":"3_inc","state":{"count":"3"},"event":{"tag":"Inc"},"expected":{"err":{"tag":"Full"}}}
+{"name":"3_dec","state":{"count":"3"},"event":{"tag":"Dec"},"expected":{"ok":{"count":"2"}}}
