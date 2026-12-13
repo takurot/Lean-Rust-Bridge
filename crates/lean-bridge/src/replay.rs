@@ -16,13 +16,14 @@ use lean_bridge_runtime::record::{
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 /// Current schema version for `replay --format json` and `replay.json`.
 pub const REPLAY_SCHEMA_VERSION: u32 = VERIFY_SCHEMA_VERSION;
 
-const DEFAULT_RNG_ALGORITHM: &str = "ChaCha8Rng";
+const DEFAULT_RNG_ALGORITHM: &str = "ChaCha";
 
 /// Options for `lean-bridge replay`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,226 +111,118 @@ pub fn run_replay_with_runner<R: VerifyRunner>(opts: &ReplayOptions, runner: &R)
         abs_path_string(&opts.case_file)
     };
 
-    let mut exec_rec = init_execution_record(runner);
-    let mut diagnostics = Vec::new();
-    let mut stages = ReplayStagesReport::all_skipped();
-    let mut report_target = None;
-    let mut report_ir_digest = None;
+    let mut report = ReplayReport {
+        schema_version: REPLAY_SCHEMA_VERSION,
+        target: None,
+        run_id: run_id.clone(),
+        source_run_id: None,
+        source_case_file: source_case_display,
+        source_failure_code: None,
+        same_failure_classification: None,
+        ir_digest: None,
+        exit_code: ExitCode::RuntimeOrIpcError.as_i32(),
+        passed: false,
+        resolved: false,
+        failed_stage: Some("config".to_owned()),
+        stages: ReplayStagesReport::all_skipped(),
+        duration_ms: 0,
+        seed: None,
+        rng_algorithm: DEFAULT_RNG_ALGORITHM.to_owned(),
+        audit: None,
+        conformance: None,
+        failure: None,
+        counterexample: None,
+        diagnostics: Vec::new(),
+        execution_record: init_execution_record(runner),
+    };
 
     // Stage 1: Config & Lock
+    report.stages.config = StageStatus::Failed;
     let cfg = match stage_config(
         &opts.config_path,
-        &mut report_target,
-        &mut report_ir_digest,
-        &mut exec_rec.hashes,
-        &mut diagnostics,
+        &mut report.target,
+        &mut report.ir_digest,
+        &mut report.execution_record.hashes,
+        &mut report.diagnostics,
     ) {
-        Ok(ok) => {
-            stages.config = StageStatus::Passed;
-            ok
-        }
+        Ok(ok) => ok,
         Err((code, art_dir)) => {
-            stages.config = StageStatus::Failed;
-            return finalize_replay(
-                opts,
-                FinalizeParams {
-                    run_id,
-                    target: report_target,
-                    source_run_id: None,
-                    source_case_file: source_case_display,
-                    source_failure_code: None,
-                    same_failure_classification: None,
-                    ir_digest: report_ir_digest,
-                    exit_code: code,
-                    passed: false,
-                    resolved: false,
-                    failed_stage: Some("config".to_owned()),
-                    stages,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    seed: None,
-                    rng_algorithm: DEFAULT_RNG_ALGORITHM.to_owned(),
-                    audit: None,
-                    conformance: None,
-                    failure: None,
-                    counterexample: None,
-                    diagnostics,
-                    execution_record: exec_rec,
-                    artifact_dir: art_dir,
-                },
-            );
+            return finalize_replay(opts, started, report, art_dir.as_deref(), code);
         }
     };
 
-    let target_id = cfg.loaded.config.target.id.clone();
     let ir_digest = cfg.extracted.ir_digest.clone();
-    let fallback_seed = Some(cfg.loaded.config.verification.seed.to_string());
-    let artifact_dir = Some(cfg.artifact_dir.clone());
+    report.seed = Some(cfg.loaded.config.verification.seed.to_string());
+    report.stages.config = StageStatus::Passed;
+    let artifact_dir = Some(cfg.artifact_dir.as_path());
 
     // Stage 2: Extract + IR + Drift check
-    if let Err(code) = stage_drift(&cfg, &mut exec_rec.hashes, &mut diagnostics) {
-        stages.drift = StageStatus::Failed;
-        return finalize_replay(
-            opts,
-            FinalizeParams {
-                run_id,
-                target: Some(target_id),
-                source_run_id: None,
-                source_case_file: source_case_display,
-                source_failure_code: None,
-                same_failure_classification: None,
-                ir_digest: Some(ir_digest),
-                exit_code: code,
-                passed: false,
-                resolved: false,
-                failed_stage: Some("drift".to_owned()),
-                stages,
-                duration_ms: started.elapsed().as_millis() as u64,
-                seed: fallback_seed,
-                rng_algorithm: DEFAULT_RNG_ALGORITHM.to_owned(),
-                audit: None,
-                conformance: None,
-                failure: None,
-                counterexample: None,
-                diagnostics,
-                execution_record: exec_rec,
-                artifact_dir,
-            },
-        );
+    report.stages.drift = StageStatus::Failed;
+    report.failed_stage = Some("drift".to_owned());
+    if let Err(code) = stage_drift(
+        &cfg,
+        &mut report.execution_record.hashes,
+        &mut report.diagnostics,
+    ) {
+        return finalize_replay(opts, started, report, artifact_dir, code);
     }
-    stages.drift = StageStatus::Passed;
+    report.stages.drift = StageStatus::Passed;
 
     // Stage 3: Lean build + Proof/Axiom audit
-    let mut audit_summary: Option<AuditSummary> = None;
+    report.stages.audit = StageStatus::Failed;
+    report.failed_stage = Some("audit".to_owned());
     let audit_ok: StageAuditOk = match stage_audit(
         runner,
         &cfg,
         &run_id,
-        &mut exec_rec.hashes,
-        &mut exec_rec.tool_versions,
-        &mut audit_summary,
-        &mut diagnostics,
+        &mut report.execution_record.hashes,
+        &mut report.execution_record.tool_versions,
+        &mut report.audit,
+        &mut report.diagnostics,
     ) {
-        Ok(ok) => {
-            stages.audit = StageStatus::Passed;
-            ok
-        }
+        Ok(ok) => ok,
         Err(code) => {
-            stages.audit = StageStatus::Failed;
-            return finalize_replay(
-                opts,
-                FinalizeParams {
-                    run_id,
-                    target: Some(target_id),
-                    source_run_id: None,
-                    source_case_file: source_case_display,
-                    source_failure_code: None,
-                    same_failure_classification: None,
-                    ir_digest: Some(ir_digest),
-                    exit_code: code,
-                    passed: false,
-                    resolved: false,
-                    failed_stage: Some("audit".to_owned()),
-                    stages,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    seed: fallback_seed,
-                    rng_algorithm: DEFAULT_RNG_ALGORITHM.to_owned(),
-                    audit: audit_summary,
-                    conformance: None,
-                    failure: None,
-                    counterexample: None,
-                    diagnostics,
-                    execution_record: exec_rec,
-                    artifact_dir,
-                },
-            );
+            return finalize_replay(opts, started, report, artifact_dir, code);
         }
     };
+    report.stages.audit = StageStatus::Passed;
 
     // Stage 4: Counterexample Load & Validation
-    let (saved, abs_case_str) =
-        match stage_case_load(&opts.case_file, &cfg, &run_id, &ir_digest, &mut diagnostics) {
-            Ok(ok) => {
-                stages.case_load = StageStatus::Passed;
-                ok
-            }
-            Err(code) => {
-                stages.case_load = StageStatus::Failed;
-                return finalize_replay(
-                    opts,
-                    FinalizeParams {
-                        run_id,
-                        target: Some(target_id),
-                        source_run_id: None,
-                        source_case_file: source_case_display,
-                        source_failure_code: None,
-                        same_failure_classification: None,
-                        ir_digest: Some(ir_digest),
-                        exit_code: code,
-                        passed: false,
-                        resolved: false,
-                        failed_stage: Some("case_load".to_owned()),
-                        stages,
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        seed: fallback_seed,
-                        rng_algorithm: DEFAULT_RNG_ALGORITHM.to_owned(),
-                        audit: audit_summary,
-                        conformance: None,
-                        failure: None,
-                        counterexample: None,
-                        diagnostics,
-                        execution_record: exec_rec,
-                        artifact_dir,
-                    },
-                );
-            }
-        };
-
-    let saved_seed_str = saved.seed.to_string();
-    let rng_algorithm = saved.rng_algorithm.clone();
-    let source_run_id = Some(saved.run_id.clone());
-    let source_failure_code = Some(saved.failure_code);
-
-    // Stage 5: Rust test build
-    let test_exe = match stage_rust_build(runner, &cfg, &mut diagnostics) {
-        Ok(exe) => {
-            stages.rust_build = StageStatus::Passed;
-            exe
-        }
+    report.stages.case_load = StageStatus::Failed;
+    report.failed_stage = Some("case_load".to_owned());
+    let (saved, abs_case_str) = match stage_case_load(
+        &opts.case_file,
+        &cfg,
+        &run_id,
+        &ir_digest,
+        &mut report.diagnostics,
+    ) {
+        Ok(ok) => ok,
         Err(code) => {
-            stages.rust_build = StageStatus::Failed;
-            return finalize_replay(
-                opts,
-                FinalizeParams {
-                    run_id,
-                    target: Some(target_id),
-                    source_run_id,
-                    source_case_file: abs_case_str,
-                    source_failure_code,
-                    same_failure_classification: None,
-                    ir_digest: Some(ir_digest),
-                    exit_code: code,
-                    passed: false,
-                    resolved: false,
-                    failed_stage: Some("rust_build".to_owned()),
-                    stages,
-                    duration_ms: started.elapsed().as_millis() as u64,
-                    seed: Some(saved_seed_str),
-                    rng_algorithm,
-                    audit: audit_summary,
-                    conformance: None,
-                    failure: None,
-                    counterexample: None,
-                    diagnostics,
-                    execution_record: exec_rec,
-                    artifact_dir,
-                },
-            );
+            return finalize_replay(opts, started, report, artifact_dir, code);
         }
     };
+    report.stages.case_load = StageStatus::Passed;
+    report.source_run_id = Some(saved.run_id.clone());
+    report.source_case_file = abs_case_str.clone();
+    report.source_failure_code = Some(saved.failure_code);
+    report.seed = Some(saved.seed.to_string());
+    report.rng_algorithm = saved.rng_algorithm.clone();
+
+    // Stage 5: Rust test build
+    report.stages.rust_build = StageStatus::Failed;
+    report.failed_stage = Some("rust_build".to_owned());
+    let test_exe = match stage_rust_build(runner, &cfg, &mut report.diagnostics) {
+        Ok(exe) => exe,
+        Err(code) => {
+            return finalize_replay(opts, started, report, artifact_dir, code);
+        }
+    };
+    report.stages.rust_build = StageStatus::Passed;
 
     // Stage 6: Single-case Replay
     let mut envs = build_base_test_envs(&cfg, &audit_ok, &run_id, saved.seed);
-    envs.insert("LEAN_BRIDGE_REPLAY_FILE".to_owned(), abs_case_str.clone());
+    envs.insert("LEAN_BRIDGE_REPLAY_FILE".to_owned(), abs_case_str);
 
     let timeout_ms = cfg.loaded.config.verification.test_timeout_ms;
     let run = runner.run_test_binary(&test_exe, &cfg.loaded.base_dir, &envs, timeout_ms);
@@ -340,37 +233,18 @@ pub fn run_replay_with_runner<R: VerifyRunner>(opts: &ReplayOptions, runner: &R)
         &ir_digest,
         &saved,
         &run,
-        &mut diagnostics,
+        &mut report.diagnostics,
     );
 
-    stages.replay = verdict.stage_status;
-    finalize_replay(
-        opts,
-        FinalizeParams {
-            run_id,
-            target: Some(target_id),
-            source_run_id,
-            source_case_file: abs_case_str,
-            source_failure_code,
-            same_failure_classification: verdict.same_failure_classification,
-            ir_digest: Some(ir_digest),
-            exit_code: verdict.exit_code,
-            passed: verdict.passed,
-            resolved: verdict.resolved,
-            failed_stage: verdict.failed_stage,
-            stages,
-            duration_ms: started.elapsed().as_millis() as u64,
-            seed: Some(saved_seed_str),
-            rng_algorithm,
-            audit: audit_summary,
-            conformance: verdict.conformance,
-            failure: verdict.failure,
-            counterexample: verdict.counterexample,
-            diagnostics,
-            execution_record: exec_rec,
-            artifact_dir,
-        },
-    )
+    report.stages.replay = verdict.stage_status;
+    report.passed = verdict.passed;
+    report.resolved = verdict.resolved;
+    report.same_failure_classification = verdict.same_failure_classification;
+    report.failed_stage = verdict.failed_stage;
+    report.conformance = verdict.conformance;
+    report.failure = verdict.failure;
+    report.counterexample = verdict.counterexample;
+    finalize_replay(opts, started, report, artifact_dir, verdict.exit_code)
 }
 
 fn stage_case_load(
@@ -425,7 +299,7 @@ fn stage_case_load(
             return Err(ExitCode::ConfigOrSyntaxError);
         }
     };
-    if abs_case == current_case_path {
+    if normalize_for_conflict(&abs_case) == normalize_for_conflict(&current_case_path) {
         diagnostics.push(VerifyDiagnostic {
             stage: "case_load".to_owned(),
             path: Some(abs_case_str),
@@ -854,32 +728,84 @@ fn reconcile_stage6(
                 same_failure_classification: None,
                 stage_status: StageStatus::Failed,
                 failed_stage: Some("replay".to_owned()),
-                conformance: None,
+                conformance: Some(conf),
                 failure: None,
                 counterexample: None,
             }
         }
-        other => {
-            let reason = if other == 6 {
-                extract_test_failure_detail(run)
-            } else {
-                format!(
-                    "unexpected completion exit code {other}: {}",
-                    extract_test_failure_detail(run)
-                )
-            };
+        6 => {
+            if status_code == 0 {
+                diagnostics.push(VerifyDiagnostic {
+                    stage: "replay".to_owned(),
+                    path: Some(completion_path.display().to_string()),
+                    line: None,
+                    column: None,
+                    code: "COMPLETION_CONTRADICTION".to_owned(),
+                    reason: "completion reported exit 6 while test process exited 0".to_owned(),
+                    hint: None,
+                });
+                return Stage6Verdict::failed_internal(Some(conf));
+            }
             diagnostics.push(VerifyDiagnostic {
                 stage: "replay".to_owned(),
                 path: Some(completion_path.display().to_string()),
                 line: None,
                 column: None,
                 code: "REPLAY_RUNTIME_ERROR".to_owned(),
-                reason,
+                reason: extract_test_failure_detail(run),
                 hint: Some("inspect Lean oracle binary logs and completion.json".to_owned()),
             });
-            Stage6Verdict::failed_internal(None)
+            Stage6Verdict::failed_internal(Some(conf))
+        }
+        other => {
+            diagnostics.push(VerifyDiagnostic {
+                stage: "replay".to_owned(),
+                path: Some(completion_path.display().to_string()),
+                line: None,
+                column: None,
+                code: "REPLAY_RUNTIME_ERROR".to_owned(),
+                reason: format!(
+                    "unexpected completion exit code {other}: {}",
+                    extract_test_failure_detail(run)
+                ),
+                hint: Some("inspect Lean oracle binary logs and completion.json".to_owned()),
+            });
+            Stage6Verdict::failed_internal(Some(conf))
         }
     }
+}
+
+fn normalize_for_conflict(path: &Path) -> PathBuf {
+    let abs = abs_path(path);
+    let mut lexical = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other.as_os_str()),
+        }
+    }
+    if let Ok(canon) = fs::canonicalize(&lexical) {
+        return canon;
+    }
+    let mut existing = lexical.clone();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !existing.pop() {
+            break;
+        }
+    }
+    let mut out = fs::canonicalize(&existing).unwrap_or(existing);
+    for comp in tail.into_iter().rev() {
+        out.push(comp);
+    }
+    out
 }
 
 fn load_and_verify_replayed_case(
@@ -891,8 +817,8 @@ fn load_and_verify_replayed_case(
     saved: &CounterexampleRecord,
 ) -> Result<CounterexampleRecord, (&'static str, String)> {
     if let Some(reported) = &completion.case_file {
-        let norm_reported = PathBuf::from(reported);
-        if norm_reported != case_path && abs_path(&norm_reported) != abs_path(case_path) {
+        let norm_reported = normalize_for_conflict(Path::new(reported));
+        if norm_reported != normalize_for_conflict(case_path) {
             return Err((
                 "COMPLETION_INCONSISTENT",
                 format!(
@@ -942,59 +868,17 @@ fn load_and_verify_replayed_case(
     Ok(rec)
 }
 
-struct FinalizeParams {
-    run_id: String,
-    target: Option<String>,
-    source_run_id: Option<String>,
-    source_case_file: String,
-    source_failure_code: Option<HarnessFailureCode>,
-    same_failure_classification: Option<bool>,
-    ir_digest: Option<String>,
-    exit_code: ExitCode,
-    passed: bool,
-    resolved: bool,
-    failed_stage: Option<String>,
-    stages: ReplayStagesReport,
-    duration_ms: u64,
-    seed: Option<String>,
-    rng_algorithm: String,
-    audit: Option<AuditSummary>,
-    conformance: Option<ConformanceSummary>,
-    failure: Option<FailureSummary>,
-    counterexample: Option<CounterexampleDetail>,
-    diagnostics: Vec<VerifyDiagnostic>,
-    execution_record: ExecutionRecord,
-    artifact_dir: Option<PathBuf>,
-}
+fn finalize_replay(
+    opts: &ReplayOptions,
+    started_at: Instant,
+    mut report: ReplayReport,
+    artifact_dir: Option<&Path>,
+    mut exit_code: ExitCode,
+) -> ReplayOutcome {
+    report.duration_ms = started_at.elapsed().as_millis() as u64;
+    report.exit_code = exit_code.as_i32();
 
-fn finalize_replay(opts: &ReplayOptions, params: FinalizeParams) -> ReplayOutcome {
-    let mut exit_code = params.exit_code;
-    let mut report = ReplayReport {
-        schema_version: REPLAY_SCHEMA_VERSION,
-        target: params.target,
-        run_id: params.run_id,
-        source_run_id: params.source_run_id,
-        source_case_file: params.source_case_file,
-        source_failure_code: params.source_failure_code,
-        same_failure_classification: params.same_failure_classification,
-        ir_digest: params.ir_digest,
-        exit_code: exit_code.as_i32(),
-        passed: params.passed,
-        resolved: params.resolved,
-        failed_stage: params.failed_stage,
-        stages: params.stages,
-        duration_ms: params.duration_ms,
-        seed: params.seed,
-        rng_algorithm: params.rng_algorithm,
-        audit: params.audit,
-        conformance: params.conformance,
-        failure: params.failure,
-        counterexample: params.counterexample,
-        diagnostics: params.diagnostics,
-        execution_record: params.execution_record,
-    };
-
-    if let Some(dir) = params.artifact_dir {
+    if let Some(dir) = artifact_dir {
         let replay_path = dir.join(format!("run-{}/replay.json", report.run_id));
         if let Err(err) = write_json_atomic(&replay_path, &report) {
             report.diagnostics.push(VerifyDiagnostic {
@@ -1986,6 +1870,76 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             );
             assert_eq!(out.exit_code, expected_exit);
             assert!(!out.report.resolved);
+            assert!(out.report.conformance.is_some());
+        }
+
+        // Exit 6 completion with status_code 0 is rejected as COMPLETION_CONTRADICTION.
+        {
+            let target_owned = target_id.to_owned();
+            let digest_owned = ir_digest.to_owned();
+            let runner = MockRunner::passing(target_id);
+            *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+                let run_id = &envs["LEAN_BRIDGE_RUN_ID"];
+                let comp = CompletionRecord {
+                    schema_version: RECORD_SCHEMA_VERSION,
+                    target_id: target_owned.clone(),
+                    run_id: run_id.clone(),
+                    ir_digest: digest_owned.clone(),
+                    exit_code: 6,
+                    passed: false,
+                    fixture_cases_executed: 0,
+                    random_valid_cases_executed: 0,
+                    random_rejected_cases: 0,
+                    event_counts: BTreeMap::new(),
+                    result_counts: ResultCounts::default(),
+                    duration_ms: 1,
+                    seed: 55,
+                    rng_algorithm: "CustomTestRng".to_owned(),
+                    failure_code: None,
+                    case_file: None,
+                };
+                write_json_atomic(&completion_json_path(art_dir, run_id).unwrap(), &comp).unwrap();
+                ok_capture("", "")
+            }));
+            let out = run_replay_with_runner(
+                &ReplayOptions {
+                    case_file: saved_path.clone(),
+                    config_path: root.join("lean-bridge.toml"),
+                    format: VerifyFormat::Json,
+                },
+                &runner,
+            );
+            assert_eq!(out.exit_code, ExitCode::RuntimeOrIpcError);
+            assert_eq!(out.report.diagnostics[0].code, "COMPLETION_CONTRADICTION");
+            assert!(out.report.conformance.is_some());
+        }
+
+        // Stage 4 path conflict detects equivalent relative/parent/nonexistent paths.
+        {
+            let mut target = None;
+            let mut digest = None;
+            let mut hashes = crate::verify::ExecutionHashes::default();
+            let mut diags = Vec::new();
+            let mut cfg_ok = stage_config(
+                &root.join("lean-bridge.toml"),
+                &mut target,
+                &mut digest,
+                &mut hashes,
+                &mut diags,
+            )
+            .ok()
+            .unwrap();
+            cfg_ok.artifact_dir = PathBuf::from("./target/lean-bridge");
+            let err = stage_case_load(
+                Path::new("target/lean-bridge/run-r1/../run-r1/case.json"),
+                &cfg_ok,
+                "r1",
+                ir_digest,
+                &mut diags,
+            )
+            .unwrap_err();
+            assert_eq!(err, ExitCode::ConfigOrSyntaxError);
+            assert_eq!(diags[0].code, "REPLAY_CASE_PATH_CONFLICT");
         }
 
         // Persist failure on Exit 0 flips report to Exit 6, passed = false, resolved = false.
@@ -1998,15 +1952,17 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                 config_path: root.join("lean-bridge.toml"),
                 format: VerifyFormat::Json,
             },
-            FinalizeParams {
-                run_id: "persist-fail".to_owned(),
+            Instant::now(),
+            ReplayReport {
+                schema_version: REPLAY_SCHEMA_VERSION,
                 target: Some(target_id.to_owned()),
+                run_id: "persist-fail".to_owned(),
                 source_run_id: Some("prev".to_owned()),
                 source_case_file: "case.json".to_owned(),
                 source_failure_code: Some(HarnessFailureCode::ResultTagMismatch),
                 same_failure_classification: None,
                 ir_digest: Some(ir_digest.to_owned()),
-                exit_code: ExitCode::Success,
+                exit_code: ExitCode::Success.as_i32(),
                 passed: true,
                 resolved: true,
                 failed_stage: None,
@@ -2027,8 +1983,9 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                 counterexample: None,
                 diagnostics: Vec::new(),
                 execution_record: init_execution_record(&runner),
-                artifact_dir: Some(blocking_artifact_dir),
             },
+            Some(&blocking_artifact_dir),
+            ExitCode::Success,
         );
         assert_eq!(outcome.exit_code, ExitCode::RuntimeOrIpcError);
         assert!(!outcome.report.passed);
