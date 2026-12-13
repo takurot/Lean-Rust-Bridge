@@ -1,15 +1,21 @@
 # Lean-Rust-Bridge
 
+> **Let AI write the Rust. Let Lean define what correct means.**
+>
+> *A continuous conformance testing framework for AI-generated Rust, powered by formally verified Lean 4 reference models.*
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Status: Spec v0.2](https://img.shields.io/badge/Status-Design%20%26%20Spec%20v0.2-orange.svg)](docs/SPEC.md)
+[![Status: Phase 1 MVP](https://img.shields.io/badge/Status-Phase%201%20MVP%20(In%20Progress)-blue.svg)](docs/SPEC.md)
+[![Lean 4: v4.34.1](https://img.shields.io/badge/Lean%204-v4.34.1-purple.svg)](examples/counter-poc/spec/lean-toolchain)
 
 **Lean-Rust-Bridge** connects formally verified [Lean 4](https://lean-lang.org/) reference models with production [Rust](https://www.rust-lang.org/) implementations. Rather than relying solely on weak runtime invariants or brittle transpilation, it generates synchronized Lean/Rust type contracts, audits Lean proofs and transitive axiom dependencies, executes the compiled Lean reference model as a live oracle, and validates the Rust implementation against it using both deterministic regression fixtures and property-based testing (`proptest`).
 
 In particular, Lean-Rust-Bridge is designed to serve as a **continuous formal verification guardrail for AI coding agents** modifying Rust code—ensuring that machine-generated implementation changes conform to human-approved, mathematically proven specifications.
 
-> **Project Status (Design & Specification v0.2)**
+> **Current Project Status (`v0.1.0` Phase 1 MVP in progress)**
 >
-> This repository currently contains the functional specification ([`docs/SPEC.md`](docs/SPEC.md)) and design review ([`docs/COMMENTS.md`](docs/COMMENTS.md)). Rust/Lean compilation, proof execution, and runtime benchmarking are scheduled for **Phase 0 (Technical Validation)**.
+> - **Phase 0 (`v0.0.1`) — Completed**: End-to-end bounded counter PoC (`examples/counter-poc`), compiled Lean `4.34.1` persistent JSON Lines oracle, strict duplicate-key-rejecting codecs (`lean-bridge-runtime`), and transitive axiom/execution-override auditing (`Audit.lean`) verified empirically in [`docs/PHASE0_REPORT.md`](docs/PHASE0_REPORT.md).
+> - **Phase 1 (`v0.1.0`) — In Progress**: Implemented `lean-bridge.toml` configuration parser, `cargo metadata` resolution, `lean-bridge init`, `syn` AST extraction + deterministic Normalized IR (`SHA-256`), deterministic file sync engine, Lean `4.34.1` codegen, and `lean-bridge sync [--check]`. Codegen/runtime conformance runner (`gen-tests`, `verify`, `replay`) and cross-OS CI remain in active development.
 
 ---
 
@@ -40,6 +46,31 @@ A clean `lake build` does not guarantee a complete proof: helper lemmas can use 
 - **Required Goal Type-Checking**: Generated `Audit.lean` explicitly checks `example : InitGoal := init_ok` and `example : StepGoal := step_ok` against the generated goal definitions.
 - **Transitive Axiom Auditing**: Inspects the transitive axiom closure of all required theorems and executable definitions against a pinned Lean toolchain. Only `propext`, `Classical.choice`, and `Quot.sound` are permitted; `sorryAx`, custom axioms, or missing audit outputs fail CI.
 - **Total Execution Definitions**: User executable definitions must be total `def`s; `partial`, `unsafe`, `extern`, and `implemented_by` overrides are forbidden in user code.
+
+---
+
+## Working Counter PoC & Measured Phase 0 Benchmarks
+
+The runnable bounded counter (`0..3`) proof-of-concept lives in [`examples/counter-poc/`](examples/counter-poc) and is verified against **Lean `4.34.1`** (`Lake 5.0.0`) and **Rust `1.99.0`** (`rustc 1.90.0` checked via `cargo +1.90.0 check --workspace --locked`):
+
+```sh
+# Run unit tests + real Lean oracle E2E, strict JSON, and 13-case proof/axiom audit tests
+cargo test --workspace --locked --lib --tests
+
+# Run Phase 0 latency benchmarks on the compiled Lean oracle (Apple M1 reference)
+cargo test --workspace --locked --test benchmarks -- --ignored --nocapture
+```
+
+*(Optional: set `LEAN_BRIDGE_TEST_TMPDIR=/path/to/tmpdir` to control where test sandboxes are created; defaults to `$TMPDIR` / `std::env::temp_dir()`.)*
+
+Measured on Apple M1 (8 cores, see [`docs/PHASE0_REPORT.md`](docs/PHASE0_REPORT.md)):
+
+| Measurement | Measured Result | Notes |
+|---|---:|---|
+| Persistent oracle startup + handshake (warm median) | `23.36 ms` | First cold Mach-O exec incurs macOS verification overhead (`1565.67 ms`) |
+| `lake` clean / warm rebuild | `33.6 s` / `480 ms` | Clean build links the 270 MB interpreter-enabled `audit` binary; incremental rebuilds are sub-second |
+| 1,000 `validate` + `check` evaluations | `60.38 ms` total (`~60 µs` / eval) | Live stdio UTF-8 JSON Lines IPC (`1 MiB` line cap, `5s` per-op timeout) |
+| Fault discovery + `proptest` shrinking (`step_wrap_mod4`) | `0.41 ms` total (4 attempts) | Fault detection and minimal counterexample shrinking in sub-millisecond time |
 
 ---
 
@@ -168,13 +199,13 @@ def StepGoal : Prop :=
 
 ### CLI Commands
 
-| Command | Behavior |
-|---|---|
-| `lean-bridge init --lean-version VERSION` | Initializes Lake configuration, pins the exact Lean toolchain version, and emits starter config (protects existing files) |
-| `lean-bridge sync [--check]` | Extracts Rust declarations, normalizes IR, generates Lean modules (`--check` fails on drift without writing) |
-| `lean-bridge gen-tests [--check]` | Generates Rust integration tests from the IR and Lean contract (`--check` fails on drift without writing) |
-| `lean-bridge verify --format json` | Runs `--check` gates, builds Lean audit & oracle via Lake, executes proof/axiom audit, builds & runs Rust tests, verifies case counts, and outputs structured JSON |
-| `lean-bridge replay FILE` | Re-runs sync/audit gates and executes a single saved counterexample against the current build |
+| Command | Status | Behavior |
+|---|---|---|
+| `lean-bridge init --lean-version VERSION` | Implemented (`P1-1`) | Initializes Lake configuration, pins exact `4.34.1` toolchain, and emits starter `lean-bridge.toml` (protects existing files) |
+| `lean-bridge sync [--check]` | Implemented (`P1-2`, `P1-3`) | Extracts Rust AST (`syn`), computes Normalized IR + `SHA-256`, generates Lean `4.34.1` modules and starter `Models`/`Proofs` (`--check` fails `Exit 1` on drift without writing) |
+| `lean-bridge gen-tests [--check]` | Planned (`Phase 1`) | Generates deterministic `tests/lean_bridge_generated.rs` from IR and Lean API contracts |
+| `lean-bridge verify --format json` | Planned (`Phase 1`) | Runs `--check` gates, builds Lean audit & oracle via Lake, executes proof/axiom audit, builds & runs Rust tests, verifies case counts, and outputs structured JSON |
+| `lean-bridge replay FILE` | Planned (`Phase 1`) | Re-runs sync/audit gates and executes a single saved counterexample against the current build |
 
 ### Sample Configuration (`lean-bridge.toml`)
 
@@ -250,15 +281,17 @@ Lean-Rust-Bridge initially targets **deterministic, single-output state machines
 
 ## Roadmap
 
-- **Phase 0 — Technical Validation**: End-to-end bounded counter PoC (single JSON Lines round-trip, goal type-checking, transitive axiom detection, Cargo test invocation, and latency breakdown).
-- **Phase 1 — MVP**: Single-target bridge, `proptest` conformance runner, structured JSON diagnostics, `replay`, and the 10-case acceptance suite (`A01`–`A10` in [`docs/SPEC.md`](docs/SPEC.md)).
-- **Phase 2 — Scope Expansion**: Multiple targets, `Option`, signed integers, bounded collections, constructive state generators, event sequences with sequence shrinking, JUnit XML reports, and Lean-side reproduction snippets.
-- **Phase 3 — Performance Optimization**: Oracle request batching and an optional typed, restricted Lean-to-Rust expression transpiler validated via differential testing.
+- **v0.0.1 (Phase 0 — Technical Validation) ✅**: End-to-end bounded counter PoC (live persistent JSON Lines oracle, goal type-checking, transitive axiom & `@[implemented_by]`/`@[csimp]` audit, Cargo test invocation, and latency breakdown in [`docs/PHASE0_REPORT.md`](docs/PHASE0_REPORT.md)).
+- **v0.1.0 (Phase 1 — MVP) 🔧**: `init`, `syn` AST extraction + Normalized IR, deterministic `sync [--check]` (implemented); remaining: hardened IPC & Lean codecs, `proptest` conformance runner, `gen-tests`, `verify`, `replay`, acceptance suite `A01`–`A10`, and cross-OS GitHub Actions CI.
+- **v0.2.0 (Phase 2 — Scope Expansion)**: Multiple targets, `Option`, signed integers, bounded collections, constructive state generators, event sequences with trace shrinking, JUnit XML, Lean counterexample snippets, approved-spec protection (`CODEOWNERS`), coverage telemetry / auto-exhaustive mode, AMR FSM demo, and mutation testing.
+- **v0.3.0 (Phase 3 — Performance Optimization)**: Oracle request batching and an optional typed, restricted Lean-to-Rust expression transpiler validated via differential testing.
+- **v0.4.0 (Phase 4 — Ecosystem & Advanced Specs)**: AI coding agent authoring support (Lean Skill & MCP Server) and Relational Specification mode.
 
 ---
 
 ## Documentation
 
+- [`docs/PHASE0_REPORT.md`](docs/PHASE0_REPORT.md) — Phase 0 Technical Validation Report & Benchmarks
 - [`docs/SPEC.md`](docs/SPEC.md) — Functional Specification v0.2 (Japanese)
 - [`docs/COMMENTS.md`](docs/COMMENTS.md) — Architecture Design Review & Notes (Japanese)
 
