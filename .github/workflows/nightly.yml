@@ -1,0 +1,159 @@
+name: Nightly Randomized Seed Verification
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: 'Optional canonical unsigned 64-bit decimal seed (blank generates random u64)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  nightly-random-seed:
+    name: Nightly Randomized Seed Verify (examples/counter)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install pinned elan (v4.5.0)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-all-errors \
+            -o "$RUNNER_TEMP/elan-init.sh" \
+            https://raw.githubusercontent.com/leanprover/elan/a39a93da45933cf1244b1cda1a300b5804366a15/elan-init.sh
+          python3 - "$RUNNER_TEMP/elan-init.sh" "4e745b036b1b79a11c88efd607032cf10bf81ed51eada7a8428078975cb26727" <<'PY'
+          import hashlib, pathlib, sys
+          actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+          expected = sys.argv[2]
+          if actual != expected:
+              raise SystemExit(f"elan-init.sh SHA-256 mismatch: {actual} != {expected}")
+          PY
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lean toolchains
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.elan/toolchains
+          key: elan-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('examples/counter/spec/lean-toolchain') }}
+
+      - name: Install pinned Lean toolchain and verify Lake
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$(tr -d '\r\n' < examples/counter/spec/lean-toolchain)"
+          if ! elan toolchain list | grep -Fx "$TOOLCHAIN" >/dev/null 2>&1; then
+            elan toolchain install "$TOOLCHAIN"
+          fi
+          (cd examples/counter/spec && lean --version && lake --version)
+
+      - name: Select and validate u64 seed
+        env:
+          INPUT_SEED: ${{ inputs.seed }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/nightly-seed.txt" <<'PY'
+          import os, pathlib, re, secrets, sys
+
+          raw = os.environ.get("INPUT_SEED", "")
+          if raw == "":
+              seed_str = str(secrets.randbits(64))
+          else:
+              if not re.fullmatch(r"0|[1-9][0-9]*", raw):
+                  raise SystemExit(f"Invalid seed format (expected canonical unsigned decimal): {raw!r}")
+              val = int(raw)
+              if val > (1 << 64) - 1:
+                  raise SystemExit(f"Seed out of u64 range: {val}")
+              seed_str = str(val)
+
+          pathlib.Path(sys.argv[1]).write_text(seed_str + "\n", encoding="utf-8")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fh:
+              fh.write(f"SEED={seed_str}\n")
+          print(f"Selected nightly seed: {seed_str}")
+          PY
+
+      - name: Build lean-bridge CLI and fetch counter dependencies
+        run: |
+          cargo build -p lean-bridge --locked
+          cargo fetch --locked --manifest-path examples/counter/Cargo.toml
+
+      - name: Run lean-bridge verify with nightly seed
+        shell: bash
+        run: |
+          set +e
+          ./target/debug/lean-bridge verify \
+            --format json \
+            --seed "$SEED" \
+            --config examples/counter/lean-bridge.toml \
+            > "$RUNNER_TEMP/nightly-verify-report.json"
+          VERIFY_EXIT=$?
+          set -e
+
+          python3 - "$SEED" "$VERIFY_EXIT" "$RUNNER_TEMP/nightly-verify-report.json" <<'PY'
+          import json, os, pathlib, sys
+
+          seed, exit_code, report_path = sys.argv[1], int(sys.argv[2]), pathlib.Path(sys.argv[3])
+          lines = [
+              "## Nightly Randomized Seed Verification",
+              f"- **Seed**: `{seed}`",
+              f"- **Exit Code**: `{exit_code}`",
+          ]
+          try:
+              data = json.loads(report_path.read_text(encoding="utf-8"))
+              conf = data.get("conformance") or {}
+              lines.extend([
+                  f"- **Target**: `{data.get('target')}`",
+                  f"- **Passed**: `{data.get('passed')}`",
+                  f"- **Fixtures Executed**: `{conf.get('fixture_cases_executed')}`",
+                  f"- **Random Valid Cases**: `{conf.get('random_valid_cases_executed')}`",
+                  f"- **Result Counts**: `{conf.get('result_counts')}`",
+              ])
+              if data.get("replay_command"):
+                  lines.append(f"- **Replay Command**: `{data['replay_command']}`")
+          except Exception as exc:
+              lines.append(f"- **Report Parse Note**: failed to parse JSON report ({exc})")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              with open(summary, "a", encoding="utf-8") as fh:
+                  fh.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          PY
+          exit "$VERIFY_EXIT"
+
+      - name: Upload nightly seed, JSON report, and run artifacts
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nightly-verify-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/nightly-seed.txt
+            ${{ runner.temp }}/nightly-verify-report.json
+            examples/counter/target/lean-bridge/
+          retention-days: 30
+          if-no-files-found: warn
