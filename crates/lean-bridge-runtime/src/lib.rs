@@ -5,8 +5,11 @@
 //! Lean oracle IPC client, and structured Lean `Audit` output classification.
 
 pub mod audit;
+pub mod cases;
+pub mod harness;
 pub mod oracle;
 pub mod protocol;
+pub mod record;
 pub mod strict_json;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
