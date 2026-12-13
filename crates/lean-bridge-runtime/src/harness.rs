@@ -1,0 +1,1432 @@
+//! End-to-end conformance test harness (fixtures, proptest, classification-preserving shrink, records).
+
+use crate::cases::{load_regression_cases_from_file, LoadedRegressionCase};
+use crate::oracle::{CheckOutcome, ExitCode, OracleClient, OracleError};
+use crate::record::{
+    build_dependency_versions, case_json_path, completion_json_path, validate_non_empty_digest,
+    validate_safe_artifact_id, write_json_atomic, CaseInput, CaseStage, CompletionRecord,
+    CounterexampleRecord, HarnessFailureCode, RecordedActual, ResultCounts, RECORD_SCHEMA_VERSION,
+};
+use crate::value::{
+    compare_outcome, CanonicalResult, ConformanceComparison, ToCanonicalResult, ToCanonicalValue,
+};
+use proptest::prelude::Strategy;
+use proptest::test_runner::{
+    Config as ProptestConfig, FileFailurePersistence, RngAlgorithm, TestCaseError, TestRng,
+    TestRunner,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::any::Any;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Adapter mapping domain types (`Clone + Debug`) to strict wire types without hitting orphan rules.
+pub trait BridgeCodec {
+    type State: Clone + std::fmt::Debug;
+    type Event: Clone + std::fmt::Debug;
+    type Output;
+    type WireState: Serialize + DeserializeOwned + ToCanonicalValue;
+    type WireEvent: Serialize + DeserializeOwned + ToCanonicalValue;
+    type WireResult: Serialize + DeserializeOwned + ToCanonicalResult;
+
+    fn encode_state(&self, state: &Self::State) -> Self::WireState;
+    fn decode_state(&self, wire: &Self::WireState) -> Result<Self::State, String>;
+    fn encode_event(&self, event: &Self::Event) -> Self::WireEvent;
+    fn decode_event(&self, wire: &Self::WireEvent) -> Result<Self::Event, String>;
+    fn encode_output(&self, output: &Self::Output) -> Self::WireResult;
+    fn event_tag<'a>(&self, wire: &'a Self::WireEvent) -> &'a str;
+}
+
+/// Abstract oracle session implemented by [`OracleClient`] and in-memory mock oracles for tests.
+pub trait OracleSession {
+    fn validate<S: Serialize>(&mut self, state: &S) -> Result<bool, OracleError>;
+    fn check<S: Serialize, E: Serialize, R: Serialize + DeserializeOwned>(
+        &mut self,
+        state: &S,
+        event: &E,
+        actual: &R,
+    ) -> Result<CheckOutcome<R>, OracleError>;
+}
+
+impl OracleSession for OracleClient {
+    fn validate<S: Serialize>(&mut self, state: &S) -> Result<bool, OracleError> {
+        OracleClient::validate(self, state)
+    }
+
+    fn check<S: Serialize, E: Serialize, R: Serialize + DeserializeOwned>(
+        &mut self,
+        state: &S,
+        event: &E,
+        actual: &R,
+    ) -> Result<CheckOutcome<R>, OracleError> {
+        OracleClient::check(self, state, event, actual)
+    }
+}
+
+impl<O: OracleSession + ?Sized> OracleSession for &mut O {
+    fn validate<S: Serialize>(&mut self, state: &S) -> Result<bool, OracleError> {
+        (**self).validate(state)
+    }
+
+    fn check<S: Serialize, E: Serialize, R: Serialize + DeserializeOwned>(
+        &mut self,
+        state: &S,
+        event: &E,
+        actual: &R,
+    ) -> Result<CheckOutcome<R>, OracleError> {
+        (**self).check(state, event, actual)
+    }
+}
+
+/// Configuration for [`run_harness`].
+#[derive(Debug, Clone)]
+pub struct HarnessConfig {
+    pub target_id: String,
+    pub run_id: String,
+    pub ir_digest: String,
+    pub cases_path: PathBuf,
+    pub required_event_tags: Vec<String>,
+    pub proptest_cases: u32,
+    pub max_rejects: u32,
+    pub max_shrink_iters: u32,
+    pub seed: u64,
+    pub artifact_dir: PathBuf,
+    pub dependency_versions: BTreeMap<String, String>,
+}
+
+impl HarnessConfig {
+    /// Creates a config with spec defaults (`1000` cases, `10000` max rejects, `seed = 42`, `ChaCha`).
+    pub fn new(
+        target_id: impl Into<String>,
+        run_id: impl Into<String>,
+        ir_digest: impl Into<String>,
+        cases_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            target_id: target_id.into(),
+            run_id: run_id.into(),
+            ir_digest: ir_digest.into(),
+            cases_path: cases_path.into(),
+            required_event_tags: Vec::new(),
+            proptest_cases: 1000,
+            max_rejects: 10_000,
+            max_shrink_iters: 1024,
+            seed: 42,
+            artifact_dir: PathBuf::from("target/lean-bridge"),
+            dependency_versions: BTreeMap::new(),
+        }
+    }
+}
+
+/// Final outcome and written artifact paths returned by [`run_harness`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HarnessReport {
+    pub exit_code: ExitCode,
+    pub completion: Option<CompletionRecord>,
+    pub counterexample: Option<CounterexampleRecord>,
+    pub case_path: Option<PathBuf>,
+    pub completion_path: Option<PathBuf>,
+    pub diagnostic: String,
+}
+
+#[derive(Debug, Clone)]
+struct FailureSnapshot {
+    input: CaseInput,
+    expected: Option<serde_json::Value>,
+    fixture_expected: Option<serde_json::Value>,
+    actual: RecordedActual,
+    failure_code: HarnessFailureCode,
+}
+
+#[derive(Default)]
+struct RunCounters {
+    fixture_cases_executed: usize,
+    random_valid_cases_executed: usize,
+    random_rejected_cases: usize,
+    event_counts: BTreeMap<String, usize>,
+    result_counts: ResultCounts,
+}
+
+struct PreparedFixture<C: BridgeCodec> {
+    loaded: LoadedRegressionCase<C::WireState, C::WireEvent, C::WireResult>,
+    state: C::State,
+    event: C::Event,
+}
+
+struct ProptestLoopState<'a, O: OracleSession> {
+    oracle: &'a mut O,
+    counters: &'a mut RunCounters,
+    first_failure: Option<FailureSnapshot>,
+    best_shrunk: Option<FailureSnapshot>,
+    fatal_error: Option<OracleError>,
+    shrink_steps: usize,
+}
+
+fn extract_panic_message(payload: Box<dyn Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&'static str>() {
+        (*s).to_owned()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_owned()
+    }
+}
+
+fn chacha_seed_bytes(seed: u64) -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&seed.to_le_bytes());
+    bytes
+}
+
+fn make_case_input<WS: ToCanonicalValue, WE: ToCanonicalValue>(
+    wire_state: &WS,
+    wire_event: &WE,
+) -> CaseInput {
+    CaseInput {
+        state: wire_state.to_canonical_value().to_json_value(),
+        event: wire_event.to_canonical_value().to_json_value(),
+    }
+}
+
+fn finalize_run(
+    config: &HarnessConfig,
+    started_at: Instant,
+    counters: RunCounters,
+    mut exit_code: ExitCode,
+    counterexample: Option<CounterexampleRecord>,
+    mut diagnostic: String,
+) -> HarnessReport {
+    let case_path_target = match counterexample {
+        Some(ref record) => match case_json_path(&config.artifact_dir, &config.run_id) {
+            Ok(p) => {
+                if let Err(err) = write_json_atomic(&p, record) {
+                    exit_code = ExitCode::RuntimeOrIpcError;
+                    diagnostic = format!("{diagnostic}; failed to write case.json: {err}");
+                    None
+                } else {
+                    Some(p)
+                }
+            }
+            Err(err) => {
+                exit_code = ExitCode::RuntimeOrIpcError;
+                diagnostic = format!("{diagnostic}; invalid case.json path: {err}");
+                None
+            }
+        },
+        None => None,
+    };
+
+    let failure_code = counterexample.as_ref().map(|c| c.failure_code);
+    let completion = CompletionRecord {
+        schema_version: RECORD_SCHEMA_VERSION,
+        target_id: config.target_id.clone(),
+        run_id: config.run_id.clone(),
+        ir_digest: config.ir_digest.clone(),
+        exit_code: exit_code.as_i32(),
+        passed: exit_code == ExitCode::Success,
+        fixture_cases_executed: counters.fixture_cases_executed,
+        random_valid_cases_executed: counters.random_valid_cases_executed,
+        random_rejected_cases: counters.random_rejected_cases,
+        event_counts: counters.event_counts,
+        result_counts: counters.result_counts,
+        duration_ms: started_at.elapsed().as_millis() as u64,
+        seed: config.seed,
+        rng_algorithm: "ChaCha".to_owned(),
+        failure_code,
+        case_file: case_path_target
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    };
+
+    let completion_path = match completion_json_path(&config.artifact_dir, &config.run_id) {
+        Ok(p) => match write_json_atomic(&p, &completion) {
+            Ok(()) => Some(p),
+            Err(err) => {
+                exit_code = ExitCode::RuntimeOrIpcError;
+                diagnostic = format!("{diagnostic}; failed to write completion.json: {err}");
+                None
+            }
+        },
+        Err(err) => {
+            exit_code = ExitCode::RuntimeOrIpcError;
+            diagnostic = format!("{diagnostic}; invalid completion.json path: {err}");
+            None
+        }
+    };
+
+    HarnessReport {
+        exit_code,
+        completion: Some(completion),
+        counterexample,
+        case_path: case_path_target,
+        completion_path,
+        diagnostic,
+    }
+}
+
+/// Runs regression fixtures, oracle pre-validation, deterministic `proptest` execution,
+/// classification-preserving shrinking, and atomic `case.json` / `completion.json` recording.
+pub fn run_harness<C, O, S, F>(
+    config: &HarnessConfig,
+    codec: &C,
+    oracle: &mut O,
+    strategy: S,
+    step_fn: F,
+) -> HarnessReport
+where
+    C: BridgeCodec,
+    O: OracleSession,
+    S: Strategy<Value = (C::State, C::Event)>,
+    F: Fn(C::State, C::Event) -> C::Output,
+{
+    let started_at = Instant::now();
+    if let Err(err) = validate_safe_artifact_id("target_id", &config.target_id)
+        .and_then(|()| validate_safe_artifact_id("run_id", &config.run_id))
+        .and_then(|()| validate_non_empty_digest(&config.ir_digest))
+    {
+        return HarnessReport {
+            exit_code: ExitCode::ConfigOrSyntaxError,
+            completion: None,
+            counterexample: None,
+            case_path: None,
+            completion_path: None,
+            diagnostic: err.to_string(),
+        };
+    }
+
+    let mut counters = RunCounters::default();
+
+    // Phase 1: strictly load cases.jsonl & decode domain values (Exit 4 on error)
+    let loaded = match load_regression_cases_from_file::<C::WireState, C::WireEvent, C::WireResult, _>(
+        &config.cases_path,
+        &config.required_event_tags,
+        |we| codec.event_tag(we),
+    ) {
+        Ok(items) => items,
+        Err(err) => {
+            return finalize_run(
+                config,
+                started_at,
+                counters,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                err.to_string(),
+            );
+        }
+    };
+
+    let mut prepared = Vec::with_capacity(loaded.len());
+    for item in loaded {
+        let state = match codec.decode_state(&item.case.state) {
+            Ok(s) => s,
+            Err(reason) => {
+                return finalize_run(
+                    config,
+                    started_at,
+                    counters,
+                    ExitCode::ConfigOrSyntaxError,
+                    None,
+                    format!(
+                        "cases.jsonl line {} state decode error: {reason}",
+                        item.line_number
+                    ),
+                );
+            }
+        };
+        let event = match codec.decode_event(&item.case.event) {
+            Ok(e) => e,
+            Err(reason) => {
+                return finalize_run(
+                    config,
+                    started_at,
+                    counters,
+                    ExitCode::ConfigOrSyntaxError,
+                    None,
+                    format!(
+                        "cases.jsonl line {} event decode error: {reason}",
+                        item.line_number
+                    ),
+                );
+            }
+        };
+        prepared.push(PreparedFixture::<C> {
+            loaded: item,
+            state,
+            event,
+        });
+    }
+
+    // Phase 2: validate ALL fixture states against `inv` BEFORE running any transition (Exit 4 beats Exit 3)
+    for fix in &prepared {
+        match oracle.validate(&fix.loaded.case.state) {
+            Ok(true) => {}
+            Ok(false) => {
+                return finalize_run(
+                    config,
+                    started_at,
+                    counters,
+                    ExitCode::ConfigOrSyntaxError,
+                    None,
+                    format!(
+                        "cases.jsonl line {} has invalid state according to oracle `inv`",
+                        fix.loaded.line_number
+                    ),
+                );
+            }
+            Err(err) => {
+                return finalize_run(
+                    config,
+                    started_at,
+                    counters,
+                    err.exit_code(),
+                    None,
+                    err.to_string(),
+                );
+            }
+        }
+    }
+
+    // Phase 3: execute fixtures and compare against both Lean `expected` and fixture `expected`
+    for fix in &prepared {
+        counters.fixture_cases_executed += 1;
+        let tag = codec.event_tag(&fix.loaded.case.event).to_owned();
+        *counters.event_counts.entry(tag).or_insert(0) += 1;
+
+        let s_clone = fix.state.clone();
+        let e_clone = fix.event.clone();
+        let fixture_can = fix.loaded.case.expected.to_canonical_result();
+        let input_json = make_case_input(&fix.loaded.case.state, &fix.loaded.case.event);
+
+        match catch_unwind(AssertUnwindSafe(|| step_fn(s_clone, e_clone))) {
+            Err(payload) => {
+                counters.result_counts.panic += 1;
+                let msg = extract_panic_message(payload);
+                let rec = build_counterexample(
+                    config,
+                    CaseStage::Fixtures,
+                    FailureSnapshot {
+                        input: input_json.clone(),
+                        expected: None,
+                        fixture_expected: Some(fixture_can.to_json_value()),
+                        actual: RecordedActual::panic(msg),
+                        failure_code: HarnessFailureCode::RustPanic,
+                    },
+                    input_json,
+                    0,
+                );
+                return finalize_run(
+                    config,
+                    started_at,
+                    counters,
+                    ExitCode::ConformanceFailure,
+                    Some(rec),
+                    format!("fixture line {} panicked", fix.loaded.line_number),
+                );
+            }
+            Ok(output) => {
+                let rust_wire = codec.encode_output(&output);
+                let rust_can = rust_wire.to_canonical_result();
+                match rust_can {
+                    CanonicalResult::Ok(_) => counters.result_counts.ok += 1,
+                    CanonicalResult::Err(_) => counters.result_counts.err += 1,
+                }
+                let outcome = match oracle.check(
+                    &fix.loaded.case.state,
+                    &fix.loaded.case.event,
+                    &rust_wire,
+                ) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        return finalize_run(
+                            config,
+                            started_at,
+                            counters,
+                            err.exit_code(),
+                            None,
+                            err.to_string(),
+                        );
+                    }
+                };
+                let lean_can = outcome.expected.to_canonical_result();
+                if lean_can != fixture_can {
+                    let rec = build_counterexample(
+                        config,
+                        CaseStage::Fixtures,
+                        FailureSnapshot {
+                            input: input_json.clone(),
+                            expected: Some(lean_can.to_json_value()),
+                            fixture_expected: Some(fixture_can.to_json_value()),
+                            actual: RecordedActual::from_canonical_result(&rust_can),
+                            failure_code: HarnessFailureCode::FixtureModelMismatch,
+                        },
+                        input_json,
+                        0,
+                    );
+                    return finalize_run(
+                        config,
+                        started_at,
+                        counters,
+                        ExitCode::ConformanceFailure,
+                        Some(rec),
+                        format!(
+                            "fixture line {} independent expected disagrees with Lean model",
+                            fix.loaded.line_number
+                        ),
+                    );
+                }
+
+                if let ConformanceComparison::Mismatch(m) =
+                    compare_outcome(&lean_can, &rust_can, outcome.actual_valid, outcome.post)
+                {
+                    let code: HarnessFailureCode = m.code.into();
+                    let rec = build_counterexample(
+                        config,
+                        CaseStage::Fixtures,
+                        FailureSnapshot {
+                            input: input_json.clone(),
+                            expected: Some(lean_can.to_json_value()),
+                            fixture_expected: Some(fixture_can.to_json_value()),
+                            actual: RecordedActual::from_canonical_result(&rust_can),
+                            failure_code: code,
+                        },
+                        input_json,
+                        0,
+                    );
+                    return finalize_run(
+                        config,
+                        started_at,
+                        counters,
+                        ExitCode::ConformanceFailure,
+                        Some(rec),
+                        format!(
+                            "fixture line {} conformance mismatch: {code}",
+                            fix.loaded.line_number
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    // Phase 4: Proptest deterministic execution & classification-preserving shrink
+    if config.proptest_cases == 0 {
+        return finalize_run(
+            config,
+            started_at,
+            counters,
+            ExitCode::InsufficientCases,
+            None,
+            "proptest_cases must be > 0".to_owned(),
+        );
+    }
+
+    let mut pt_cfg = ProptestConfig {
+        cases: config.proptest_cases,
+        max_local_rejects: config.max_rejects,
+        max_global_rejects: config.max_rejects,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+        rng_algorithm: RngAlgorithm::ChaCha,
+        fork: false,
+        timeout: 0,
+        verbose: 0,
+        max_shrink_time: 0,
+        max_shrink_iters: config.max_shrink_iters,
+        ..ProptestConfig::default()
+    };
+    pt_cfg.source_file = None;
+
+    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &chacha_seed_bytes(config.seed));
+    let mut runner = TestRunner::new_with_rng(pt_cfg, rng);
+
+    let loop_state = RefCell::new(ProptestLoopState {
+        oracle,
+        counters: &mut counters,
+        first_failure: None,
+        best_shrunk: None,
+        fatal_error: None,
+        shrink_steps: 0,
+    });
+
+    let proptest_res = runner.run(&strategy, |(state, event)| {
+        let (is_shrinking, aborted_fatal) = {
+            let guard = loop_state.borrow();
+            (guard.first_failure.is_some(), guard.fatal_error.is_some())
+        };
+        if aborted_fatal {
+            return Ok(());
+        }
+
+        let wire_state = codec.encode_state(&state);
+        let wire_event = codec.encode_event(&event);
+        let input_json = make_case_input(&wire_state, &wire_event);
+
+        // Validate input state via oracle (release RefCell borrow before user catch_unwind!)
+        {
+            let mut guard = loop_state.borrow_mut();
+            match guard.oracle.validate(&wire_state) {
+                Ok(true) => {
+                    if !is_shrinking {
+                        guard.counters.random_valid_cases_executed += 1;
+                        let tag = codec.event_tag(&wire_event).to_owned();
+                        *guard.counters.event_counts.entry(tag).or_insert(0) += 1;
+                    }
+                }
+                Ok(false) => {
+                    if !is_shrinking {
+                        guard.counters.random_rejected_cases += 1;
+                        return Err(TestCaseError::reject("inv false"));
+                    }
+                    // Invalid shrink candidate: discard without changing reject/valid counters
+                    return Ok(());
+                }
+                Err(err) => {
+                    guard.fatal_error = Some(err);
+                    return if is_shrinking {
+                        Ok(())
+                    } else {
+                        Err(TestCaseError::fail("fatal oracle IPC error"))
+                    };
+                }
+            }
+        }
+
+        // Run Rust transition under catch_unwind with NO RefCell borrows held
+        let s_clone = state.clone();
+        let e_clone = event.clone();
+        let exec_res = catch_unwind(AssertUnwindSafe(|| step_fn(s_clone, e_clone)));
+
+        match exec_res {
+            Err(payload) => {
+                let msg = extract_panic_message(payload);
+                let snap = FailureSnapshot {
+                    input: input_json,
+                    expected: None,
+                    fixture_expected: None,
+                    actual: RecordedActual::panic(msg),
+                    failure_code: HarnessFailureCode::RustPanic,
+                };
+                let mut guard = loop_state.borrow_mut();
+                if !is_shrinking {
+                    guard.counters.result_counts.panic += 1;
+                    guard.first_failure = Some(snap.clone());
+                    guard.best_shrunk = Some(snap);
+                    Err(TestCaseError::fail("rust panic"))
+                } else if guard
+                    .first_failure
+                    .as_ref()
+                    .is_some_and(|f| f.failure_code == snap.failure_code)
+                {
+                    guard.best_shrunk = Some(snap);
+                    guard.shrink_steps += 1;
+                    Err(TestCaseError::fail("shrunk rust panic"))
+                } else {
+                    Ok(())
+                }
+            }
+            Ok(output) => {
+                let rust_wire = codec.encode_output(&output);
+                let rust_can = rust_wire.to_canonical_result();
+                let mut guard = loop_state.borrow_mut();
+                if !is_shrinking {
+                    match rust_can {
+                        CanonicalResult::Ok(_) => guard.counters.result_counts.ok += 1,
+                        CanonicalResult::Err(_) => guard.counters.result_counts.err += 1,
+                    }
+                }
+                let outcome = match guard.oracle.check(&wire_state, &wire_event, &rust_wire) {
+                    Ok(out) => out,
+                    Err(err) => {
+                        guard.fatal_error = Some(err);
+                        return if is_shrinking {
+                            Ok(())
+                        } else {
+                            Err(TestCaseError::fail("fatal oracle IPC error"))
+                        };
+                    }
+                };
+
+                let lean_can = outcome.expected.to_canonical_result();
+                match compare_outcome(&lean_can, &rust_can, outcome.actual_valid, outcome.post) {
+                    ConformanceComparison::Match => Ok(()),
+                    ConformanceComparison::Mismatch(m) => {
+                        let code: HarnessFailureCode = m.code.into();
+                        let snap = FailureSnapshot {
+                            input: input_json,
+                            expected: Some(lean_can.to_json_value()),
+                            fixture_expected: None,
+                            actual: RecordedActual::from_canonical_result(&rust_can),
+                            failure_code: code,
+                        };
+                        if !is_shrinking {
+                            guard.first_failure = Some(snap.clone());
+                            guard.best_shrunk = Some(snap);
+                            Err(TestCaseError::fail("conformance mismatch"))
+                        } else if guard
+                            .first_failure
+                            .as_ref()
+                            .is_some_and(|f| f.failure_code == code)
+                        {
+                            guard.best_shrunk = Some(snap);
+                            guard.shrink_steps += 1;
+                            Err(TestCaseError::fail("shrunk conformance mismatch"))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let finished = loop_state.into_inner();
+    if let Some(err) = finished.fatal_error {
+        return finalize_run(
+            config,
+            started_at,
+            counters,
+            err.exit_code(),
+            None,
+            err.to_string(),
+        );
+    }
+
+    if let Some(orig) = finished.first_failure {
+        let orig_input = orig.input.clone();
+        let shrunk = finished.best_shrunk.unwrap_or(orig);
+        let code = shrunk.failure_code;
+        let rec = build_counterexample(
+            config,
+            CaseStage::Proptest,
+            shrunk,
+            orig_input,
+            finished.shrink_steps,
+        );
+        return finalize_run(
+            config,
+            started_at,
+            counters,
+            ExitCode::ConformanceFailure,
+            Some(rec),
+            format!("proptest conformance failure: {code}"),
+        );
+    }
+
+    if proptest_res.is_err()
+        || counters.random_valid_cases_executed < config.proptest_cases as usize
+    {
+        let diag = format!(
+            "insufficient valid test cases: {} < {}",
+            counters.random_valid_cases_executed, config.proptest_cases
+        );
+        return finalize_run(
+            config,
+            started_at,
+            counters,
+            ExitCode::InsufficientCases,
+            None,
+            diag,
+        );
+    }
+
+    finalize_run(
+        config,
+        started_at,
+        counters,
+        ExitCode::Success,
+        None,
+        "all regression fixtures and proptest cases passed".to_owned(),
+    )
+}
+
+fn build_counterexample(
+    config: &HarnessConfig,
+    stage: CaseStage,
+    snapshot: FailureSnapshot,
+    original_input: CaseInput,
+    shrink_steps: usize,
+) -> CounterexampleRecord {
+    CounterexampleRecord {
+        schema_version: RECORD_SCHEMA_VERSION,
+        target_id: config.target_id.clone(),
+        run_id: config.run_id.clone(),
+        ir_digest: config.ir_digest.clone(),
+        stage,
+        failure_code: snapshot.failure_code,
+        original_input,
+        shrunk_input: snapshot.input,
+        shrink_steps,
+        expected: snapshot.expected,
+        fixture_expected: snapshot.fixture_expected,
+        actual: snapshot.actual,
+        seed: config.seed,
+        rng_algorithm: "ChaCha".to_owned(),
+        dependency_versions: build_dependency_versions(&config.dependency_versions),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{WireResult, WireUnitEnum};
+    use crate::record::verify_completion_record;
+    use crate::strict_json::{parse_strict, u8_str};
+    use crate::test_support::TestTempDir;
+    use proptest::prelude::*;
+    use std::fs;
+
+    // Deliberately does NOT implement Serialize, Deserialize, or PartialEq (orphan rule check).
+    #[derive(Clone, Debug)]
+    struct DomainState {
+        count: u8,
+    }
+
+    #[derive(Clone, Debug)]
+    enum DomainEvent {
+        Inc,
+        Dec,
+    }
+
+    #[derive(Clone, Debug)]
+    enum DomainError {
+        Full,
+        Empty,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WireState {
+        #[serde(with = "u8_str")]
+        count: u8,
+    }
+
+    impl ToCanonicalValue for WireState {
+        fn to_canonical_value(&self) -> crate::value::CanonicalValue {
+            let mut m = BTreeMap::new();
+            m.insert(
+                "count".to_owned(),
+                crate::value::CanonicalValue::U8(self.count),
+            );
+            crate::value::CanonicalValue::Struct(m)
+        }
+    }
+
+    struct CounterCodec;
+
+    impl BridgeCodec for CounterCodec {
+        type State = DomainState;
+        type Event = DomainEvent;
+        type Output = Result<DomainState, DomainError>;
+        type WireState = WireState;
+        type WireEvent = WireUnitEnum;
+        type WireResult = WireResult<WireState, WireUnitEnum>;
+
+        fn encode_state(&self, state: &Self::State) -> Self::WireState {
+            WireState { count: state.count }
+        }
+
+        fn decode_state(&self, wire: &Self::WireState) -> Result<Self::State, String> {
+            Ok(DomainState { count: wire.count })
+        }
+
+        fn encode_event(&self, event: &Self::Event) -> Self::WireEvent {
+            let tag = match event {
+                DomainEvent::Inc => "Inc",
+                DomainEvent::Dec => "Dec",
+            };
+            WireUnitEnum {
+                tag: tag.to_owned(),
+            }
+        }
+
+        fn decode_event(&self, wire: &Self::WireEvent) -> Result<Self::Event, String> {
+            match wire.tag.as_str() {
+                "Inc" => Ok(DomainEvent::Inc),
+                "Dec" => Ok(DomainEvent::Dec),
+                other => Err(format!("unknown event {other}")),
+            }
+        }
+
+        fn encode_output(&self, output: &Self::Output) -> Self::WireResult {
+            match output {
+                Ok(s) => WireResult::Ok(self.encode_state(s)),
+                Err(DomainError::Full) => WireResult::Err(WireUnitEnum {
+                    tag: "Full".to_owned(),
+                }),
+                Err(DomainError::Empty) => WireResult::Err(WireUnitEnum {
+                    tag: "Empty".to_owned(),
+                }),
+            }
+        }
+
+        fn event_tag<'a>(&self, wire: &'a Self::WireEvent) -> &'a str {
+            &wire.tag
+        }
+    }
+
+    struct MockOracle {
+        max_valid: u8,
+        invalid_specific: Option<u8>,
+        fail_validate_at: Option<usize>,
+        fail_check_at: Option<usize>,
+        validate_calls: usize,
+        check_calls: usize,
+    }
+
+    impl MockOracle {
+        fn healthy(max_valid: u8) -> Self {
+            Self {
+                max_valid,
+                invalid_specific: None,
+                fail_validate_at: None,
+                fail_check_at: None,
+                validate_calls: 0,
+                check_calls: 0,
+            }
+        }
+    }
+
+    impl OracleSession for MockOracle {
+        fn validate<S: Serialize>(&mut self, state: &S) -> Result<bool, OracleError> {
+            self.validate_calls += 1;
+            if self.fail_validate_at == Some(self.validate_calls) {
+                return Err(OracleError::UnexpectedEof {
+                    stderr: "mock validate crash".to_owned(),
+                });
+            }
+            let ws: WireState =
+                serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+            let valid = ws.count <= self.max_valid && self.invalid_specific != Some(ws.count);
+            Ok(valid)
+        }
+
+        fn check<S: Serialize, E: Serialize, R: Serialize + DeserializeOwned>(
+            &mut self,
+            state: &S,
+            event: &E,
+            actual: &R,
+        ) -> Result<CheckOutcome<R>, OracleError> {
+            self.check_calls += 1;
+            if self.fail_check_at == Some(self.check_calls) {
+                return Err(OracleError::Timeout {
+                    timeout: std::time::Duration::from_millis(50),
+                    stderr: "mock timeout".to_owned(),
+                });
+            }
+            let ws: WireState =
+                serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+            let we: WireUnitEnum =
+                serde_json::from_value(serde_json::to_value(event).unwrap()).unwrap();
+            let act: WireResult<WireState, WireUnitEnum> =
+                serde_json::from_value(serde_json::to_value(actual).unwrap()).unwrap();
+
+            let expected_wire = match we.tag.as_str() {
+                "Inc" if ws.count < self.max_valid => WireResult::Ok(WireState {
+                    count: ws.count + 1,
+                }),
+                "Inc" => WireResult::Err(WireUnitEnum {
+                    tag: "Full".to_owned(),
+                }),
+                "Dec" if ws.count > 0 => WireResult::Ok(WireState {
+                    count: ws.count - 1,
+                }),
+                "Dec" => WireResult::Err(WireUnitEnum {
+                    tag: "Empty".to_owned(),
+                }),
+                _ => unreachable!(),
+            };
+            let actual_valid = match &act {
+                WireResult::Ok(s) => {
+                    s.count <= self.max_valid && self.invalid_specific != Some(s.count)
+                }
+                WireResult::Err(_) => true,
+            };
+            let post = act == expected_wire;
+            let exp_json = serde_json::to_value(&expected_wire).unwrap();
+            Ok(CheckOutcome {
+                expected: serde_json::from_value(exp_json).unwrap(),
+                actual_valid,
+                post,
+            })
+        }
+    }
+
+    fn healthy_step(s: DomainState, e: DomainEvent) -> Result<DomainState, DomainError> {
+        match e {
+            DomainEvent::Inc if s.count < 3 => Ok(DomainState { count: s.count + 1 }),
+            DomainEvent::Dec if s.count > 0 => Ok(DomainState { count: s.count - 1 }),
+            DomainEvent::Inc => Err(DomainError::Full),
+            DomainEvent::Dec => Err(DomainError::Empty),
+        }
+    }
+
+    fn write_cases(dir: &std::path::Path, content: &str) -> PathBuf {
+        let p = dir.join("cases.jsonl");
+        fs::write(&p, content).unwrap();
+        p
+    }
+
+    fn base_config(tmp: &TestTempDir, run_id: &str, cases_path: PathBuf) -> HarnessConfig {
+        let mut cfg = HarnessConfig::new("Counter", run_id, "digest-v1", cases_path);
+        cfg.required_event_tags = vec!["Inc".to_owned(), "Dec".to_owned()];
+        cfg.proptest_cases = 20;
+        cfg.max_rejects = 200;
+        cfg.seed = 42;
+        cfg.artifact_dir = tmp.path().join("artifacts");
+        cfg.dependency_versions
+            .insert("proptest".to_owned(), "1.12.0".to_owned());
+        cfg
+    }
+
+    const VALID_FIXTURES: &str = concat!(
+        r#"{"state":{"count":"0"},"event":{"tag":"Inc"},"expected":{"ok":{"count":"1"}}}"#,
+        "\n",
+        r#"{"state":{"count":"0"},"event":{"tag":"Dec"},"expected":{"err":{"tag":"Empty"}}}"#,
+        "\n"
+    );
+
+    #[test]
+    fn happy_path_runs_fixtures_and_proptest_and_writes_verified_completion_without_regressions_dir(
+    ) {
+        let tmp = TestTempDir::new("p1-5a-happy");
+        let cases_path = write_cases(tmp.path(), VALID_FIXTURES);
+        let cfg = base_config(&tmp, "run-ok", cases_path);
+        let mut oracle = MockOracle::healthy(3);
+
+        let report = run_harness(
+            &cfg,
+            &CounterCodec,
+            &mut oracle,
+            (
+                0u8..=5u8,
+                prop_oneof![Just(DomainEvent::Inc), Just(DomainEvent::Dec)],
+            )
+                .prop_map(|(c, e)| (DomainState { count: c }, e)),
+            healthy_step,
+        );
+
+        assert_eq!(report.exit_code, ExitCode::Success);
+        assert!(report.case_path.is_none());
+        assert!(report.counterexample.is_none());
+        let comp_path = report.completion_path.as_ref().unwrap();
+        let verified = verify_completion_record(comp_path, "Counter", "run-ok", "digest-v1")
+            .expect("fresh completion record must verify");
+        assert!(verified.passed);
+        assert_eq!(verified.fixture_cases_executed, 2);
+        assert_eq!(verified.random_valid_cases_executed, 20);
+        assert!(verified.random_rejected_cases > 0);
+        assert!(!tmp.path().join("proptest-regressions").exists());
+        assert!(!std::path::Path::new("proptest-regressions").exists());
+    }
+
+    #[test]
+    fn fixture_phase_ordering_model_mismatch_impl_mismatch_and_clean_exit4_completion() {
+        let tmp = TestTempDir::new("p1-5a-fixtures");
+
+        // 1. Line 1 fails conformance vs healthy_step, but Line 2 has invalid state (count=9):
+        // Phase 2 `inv` validation of ALL fixtures must return Exit 4 (not Exit 3!) + completion.json.
+        let invalid_line2 = concat!(
+            r#"{"state":{"count":"0"},"event":{"tag":"Inc"},"expected":{"ok":{"count":"1"}}}"#,
+            "\n",
+            r#"{"state":{"count":"0"},"event":{"tag":"Dec"},"expected":{"err":{"tag":"Empty"}}}"#,
+            "\n",
+            r#"{"state":{"count":"9"},"event":{"tag":"Inc"},"expected":{"ok":{"count":"1"}}}"#,
+            "\n"
+        );
+        let cfg_exit4 = base_config(&tmp, "run-exit4", write_cases(tmp.path(), invalid_line2));
+        let mut oracle = MockOracle::healthy(3);
+        let rep4 = run_harness(
+            &cfg_exit4,
+            &CounterCodec,
+            &mut oracle,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            |_s, _e| Err(DomainError::Full),
+        );
+        assert_eq!(rep4.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert!(rep4.case_path.is_none());
+        let comp4 = verify_completion_record(
+            rep4.completion_path.as_ref().unwrap(),
+            "Counter",
+            "run-exit4",
+            "digest-v1",
+        )
+        .unwrap();
+        assert_eq!(comp4.exit_code, 4);
+        assert!(!comp4.passed);
+
+        // 2. Fixture independent `expected` disagrees with Lean model (`FIXTURE_MODEL_MISMATCH`)
+        let bad_fixture_exp = concat!(
+            r#"{"state":{"count":"0"},"event":{"tag":"Inc"},"expected":{"ok":{"count":"2"}}}"#,
+            "\n",
+            r#"{"state":{"count":"0"},"event":{"tag":"Dec"},"expected":{"err":{"tag":"Empty"}}}"#,
+            "\n"
+        );
+        let cfg_model = base_config(&tmp, "run-model", write_cases(tmp.path(), bad_fixture_exp));
+        let rep_model = run_harness(
+            &cfg_model,
+            &CounterCodec,
+            &mut oracle,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            healthy_step,
+        );
+        assert_eq!(rep_model.exit_code, ExitCode::ConformanceFailure);
+        let rec_model = rep_model.counterexample.as_ref().unwrap();
+        assert_eq!(rec_model.stage, CaseStage::Fixtures);
+        assert_eq!(
+            rec_model.failure_code,
+            HarnessFailureCode::FixtureModelMismatch
+        );
+        assert_eq!(
+            rec_model.expected,
+            Some(serde_json::json!({"ok":{"count":"1"}}))
+        );
+        assert_eq!(
+            rec_model.fixture_expected,
+            Some(serde_json::json!({"ok":{"count":"2"}}))
+        );
+
+        // 3. Fixture matches Lean model, buggy Rust differs -> RESULT_VALUE_MISMATCH
+        let cfg_rust = base_config(&tmp, "run-rust", write_cases(tmp.path(), VALID_FIXTURES));
+        let rep_rust = run_harness(
+            &cfg_rust,
+            &CounterCodec,
+            &mut oracle,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            |_s, _e| Ok(DomainState { count: 3 }),
+        );
+        assert_eq!(rep_rust.exit_code, ExitCode::ConformanceFailure);
+        assert_eq!(
+            rep_rust.counterexample.as_ref().unwrap().failure_code,
+            HarnessFailureCode::ResultValueMismatch
+        );
+
+        // 4. Unsafe run_id fails Exit 4 before touching disk
+        let bad_id_cfg = base_config(&tmp, "../bad", cfg_rust.cases_path);
+        let rep_bad_id = run_harness(
+            &bad_id_cfg,
+            &CounterCodec,
+            &mut oracle,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            healthy_step,
+        );
+        assert_eq!(rep_bad_id.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert!(rep_bad_id.completion_path.is_none());
+    }
+
+    #[test]
+    fn rejection_excess_and_zero_cases_map_to_exit_7_with_completion_record() {
+        let tmp = TestTempDir::new("p1-5a-exit7");
+        let cases_path = write_cases(tmp.path(), VALID_FIXTURES);
+
+        // Excess rejects -> Exit 7
+        let mut cfg_rej = base_config(&tmp, "run-rej", cases_path.clone());
+        cfg_rej.max_rejects = 2;
+        let mut oracle = MockOracle::healthy(3);
+        let rep_rej = run_harness(
+            &cfg_rej,
+            &CounterCodec,
+            &mut oracle,
+            Just((DomainState { count: 9 }, DomainEvent::Inc)),
+            healthy_step,
+        );
+        assert_eq!(rep_rej.exit_code, ExitCode::InsufficientCases);
+        assert!(rep_rej.case_path.is_none());
+        let comp_rej = verify_completion_record(
+            rep_rej.completion_path.as_ref().unwrap(),
+            "Counter",
+            "run-rej",
+            "digest-v1",
+        )
+        .unwrap();
+        assert_eq!(comp_rej.exit_code, 7);
+        assert_eq!(comp_rej.random_valid_cases_executed, 0);
+
+        // Explicit 0 cases -> Exit 7
+        let mut cfg_zero = base_config(&tmp, "run-zero", cases_path);
+        cfg_zero.proptest_cases = 0;
+        let rep_zero = run_harness(
+            &cfg_zero,
+            &CounterCodec,
+            &mut oracle,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            healthy_step,
+        );
+        assert_eq!(rep_zero.exit_code, ExitCode::InsufficientCases);
+        assert_eq!(rep_zero.completion.as_ref().unwrap().exit_code, 7);
+    }
+
+    #[test]
+    fn catches_rust_panic_via_catch_unwind_recording_null_expected_and_strict_case_json() {
+        let tmp = TestTempDir::new("p1-5a-panic");
+        let cases_path = write_cases(tmp.path(), VALID_FIXTURES);
+        let mut cfg = base_config(&tmp, "run-panic", cases_path);
+        cfg.proptest_cases = 40;
+        let mut oracle = MockOracle::healthy(3);
+
+        let report = run_harness(
+            &cfg,
+            &CounterCodec,
+            &mut oracle,
+            (2u8..=3u8, Just(DomainEvent::Inc)).prop_map(|(c, e)| (DomainState { count: c }, e)),
+            |s, e| {
+                if matches!(e, DomainEvent::Inc) && s.count >= 2 {
+                    panic!("overflow panic at {}", s.count);
+                }
+                healthy_step(s, e)
+            },
+        );
+
+        assert_eq!(report.exit_code, ExitCode::ConformanceFailure);
+        let case_path = report.case_path.as_ref().unwrap();
+        let case_raw = fs::read_to_string(case_path).unwrap();
+        let parsed: CounterexampleRecord = parse_strict(&case_raw).unwrap();
+        assert_eq!(parsed.failure_code, HarnessFailureCode::RustPanic);
+        assert_eq!(parsed.stage, CaseStage::Proptest);
+        assert_eq!(parsed.expected, None);
+        assert_eq!(parsed.shrunk_input.state, serde_json::json!({"count":"2"}));
+        assert_eq!(parsed.actual, RecordedActual::panic("overflow panic at 2"));
+        assert_eq!(
+            parsed.dependency_versions["lean-bridge-runtime"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert_eq!(parsed.dependency_versions["proptest"], "1.12.0");
+
+        let comp = verify_completion_record(
+            report.completion_path.as_ref().unwrap(),
+            "Counter",
+            "run-panic",
+            "digest-v1",
+        )
+        .unwrap();
+        assert_eq!(comp.exit_code, 3);
+        assert_eq!(comp.result_counts.panic, 1);
+    }
+
+    #[test]
+    fn shrink_preserves_validity_and_failure_classification_and_updates_expected_actual() {
+        let tmp = TestTempDir::new("p1-5a-shrink");
+        let cases_path = write_cases(tmp.path(), VALID_FIXTURES);
+
+        // Exercise all 3 shrink-discard rules independently:
+        // (1) invalid pre-state (`inv=false`), (2) classification switch to `RUST_PANIC`,
+        // (3) classification switch to `RESULT_TAG_MISMATCH`.
+        for (run_id, inv_bad_at, tag_switch_at, panic_at) in [
+            ("run-shrink-inv", Some(4u8), None, None),
+            ("run-shrink-panic", None, None, Some(4u8)),
+            ("run-shrink-tag", None, Some(4u8), None),
+        ] {
+            let mut cfg = base_config(&tmp, run_id, cases_path.clone());
+            cfg.proptest_cases = 40;
+            cfg.seed = 42;
+
+            let mut oracle = MockOracle::healthy(20);
+            oracle.invalid_specific = inv_bad_at;
+
+            let report = run_harness(
+                &cfg,
+                &CounterCodec,
+                &mut oracle,
+                (1u8..=10u8, Just(DomainEvent::Inc))
+                    .prop_map(|(c, e)| (DomainState { count: c }, e)),
+                move |s, e| match e {
+                    DomainEvent::Inc if s.count == 0 => Ok(DomainState { count: 1 }),
+                    DomainEvent::Inc if panic_at == Some(s.count) => {
+                        panic!("class switch panic on {}", s.count)
+                    }
+                    DomainEvent::Inc if tag_switch_at == Some(s.count) => Err(DomainError::Empty),
+                    DomainEvent::Inc => Ok(DomainState { count: s.count + 2 }),
+                    DomainEvent::Dec => Err(DomainError::Empty),
+                },
+            );
+
+            assert_eq!(report.exit_code, ExitCode::ConformanceFailure);
+            let rec = report.counterexample.as_ref().unwrap();
+            assert_eq!(rec.failure_code, HarnessFailureCode::ResultValueMismatch);
+            let orig_count: u8 = rec.original_input.state["count"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let shrunk_count: u8 = rec.shrunk_input.state["count"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                orig_count > shrunk_count,
+                "{run_id}: expected orig_count ({orig_count}) > shrunk_count ({shrunk_count})"
+            );
+            assert_eq!(
+                shrunk_count, 5,
+                "{run_id}: expected shrink boundary at 5 skipping 4"
+            );
+            // `expected` and `actual` MUST correspond to `shrunk_input` (`count=5 -> expected 6, actual 7`)
+            assert_eq!(rec.expected, Some(serde_json::json!({"ok":{"count":"6"}})));
+            assert_eq!(
+                rec.actual,
+                RecordedActual::Ok(serde_json::json!({"count":"7"}))
+            );
+            assert!(rec.shrink_steps >= 1);
+
+            // Shrink trials MUST NOT inflate random_valid_cases_executed
+            let comp = report.completion.as_ref().unwrap();
+            assert_eq!(comp.random_valid_cases_executed, 1);
+            assert_eq!(comp.random_rejected_cases, 0);
+            assert_eq!(rec.seed, 42);
+            assert_eq!(rec.rng_algorithm, "ChaCha");
+        }
+    }
+
+    #[test]
+    fn fatal_ipc_error_during_search_or_shrink_maps_to_exit_6_without_case_json() {
+        let tmp = TestTempDir::new("p1-5a-ipc");
+        let cases_path = write_cases(tmp.path(), VALID_FIXTURES);
+
+        // 1. Fatal error during search (check fails right after fixtures: 2 fixtures -> fail on call 3)
+        let cfg_search = base_config(&tmp, "run-ipc-search", cases_path.clone());
+        let mut oracle_search = MockOracle::healthy(10);
+        oracle_search.fail_check_at = Some(3);
+        let rep_search = run_harness(
+            &cfg_search,
+            &CounterCodec,
+            &mut oracle_search,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            |s, e| match e {
+                DomainEvent::Inc => Ok(DomainState { count: s.count + 1 }),
+                DomainEvent::Dec => Err(DomainError::Empty),
+            },
+        );
+        assert_eq!(rep_search.exit_code, ExitCode::RuntimeOrIpcError);
+        assert!(rep_search.case_path.is_none());
+        let comp_search = verify_completion_record(
+            rep_search.completion_path.as_ref().unwrap(),
+            "Counter",
+            "run-ipc-search",
+            "digest-v1",
+        )
+        .unwrap();
+        assert_eq!(comp_search.exit_code, 6);
+
+        // 2. Fatal error during shrink: 2 fixtures (2 validate calls) + 1 search fail (1 validate call = call 3),
+        // then fail on call 4 (first shrink candidate)! Must return Exit 6 and NOT write case.json!
+        let cfg_shrink = base_config(&tmp, "run-ipc-shrink", cases_path);
+        let mut oracle_shrink = MockOracle::healthy(10);
+        oracle_shrink.fail_validate_at = Some(4);
+        let rep_shrink = run_harness(
+            &cfg_shrink,
+            &CounterCodec,
+            &mut oracle_shrink,
+            (5u8..=8u8, Just(DomainEvent::Inc)).prop_map(|(c, e)| (DomainState { count: c }, e)),
+            |s, e| match e {
+                DomainEvent::Inc if s.count == 0 => Ok(DomainState { count: 1 }),
+                DomainEvent::Inc => Ok(DomainState { count: s.count + 2 }),
+                DomainEvent::Dec => Err(DomainError::Empty),
+            },
+        );
+        assert_eq!(rep_shrink.exit_code, ExitCode::RuntimeOrIpcError);
+        assert!(rep_shrink.case_path.is_none());
+        let comp_shrink = verify_completion_record(
+            rep_shrink.completion_path.as_ref().unwrap(),
+            "Counter",
+            "run-ipc-shrink",
+            "digest-v1",
+        )
+        .unwrap();
+        assert_eq!(comp_shrink.exit_code, 6);
+    }
+
+    #[test]
+    fn covers_fixture_panic_decode_errors_and_phase_ipc_failures() {
+        let tmp = TestTempDir::new("p1-5a-edges");
+        let missing_cases = tmp.path().join("missing.jsonl");
+
+        // 1. Missing cases.jsonl in Phase 1 -> Exit 4 + completion.json
+        let cfg_missing = base_config(&tmp, "run-missing-cases", missing_cases);
+        let mut oracle = MockOracle::healthy(3);
+        let rep_missing = run_harness(
+            &cfg_missing,
+            &CounterCodec,
+            &mut &mut oracle,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            healthy_step,
+        );
+        assert_eq!(rep_missing.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert_eq!(
+            verify_completion_record(
+                rep_missing.completion_path.as_ref().unwrap(),
+                "Counter",
+                "run-missing-cases",
+                "digest-v1",
+            )
+            .unwrap()
+            .exit_code,
+            4
+        );
+
+        // 2. Unknown event tag during domain decode (when required_event_tags is empty) -> Exit 4
+        let bad_ev_cases = write_cases(
+            tmp.path(),
+            r#"{"state":{"count":"0"},"event":{"tag":"Nope"},"expected":{"ok":{"count":"1"}}}"#,
+        );
+        let mut cfg_decode = base_config(&tmp, "run-bad-decode", bad_ev_cases);
+        cfg_decode.required_event_tags.clear();
+        let rep_decode = run_harness(
+            &cfg_decode,
+            &CounterCodec,
+            &mut oracle,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            healthy_step,
+        );
+        assert_eq!(rep_decode.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert!(rep_decode.diagnostic.contains("event decode error"));
+
+        // 3. Fixture panic (non-string panic payload) -> Exit 3, expected=null, fixture_expected=Some
+        let valid_cases = write_cases(tmp.path(), VALID_FIXTURES);
+        let cfg_fix_panic = base_config(&tmp, "run-fix-panic", valid_cases.clone());
+        let rep_fix_panic = run_harness(
+            &cfg_fix_panic,
+            &CounterCodec,
+            &mut oracle,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            |_s, _e| std::panic::panic_any(99u32),
+        );
+        assert_eq!(rep_fix_panic.exit_code, ExitCode::ConformanceFailure);
+        let rec = rep_fix_panic.counterexample.as_ref().unwrap();
+        assert_eq!(rec.stage, CaseStage::Fixtures);
+        assert_eq!(rec.failure_code, HarnessFailureCode::RustPanic);
+        assert_eq!(rec.expected, None);
+        assert!(rec.fixture_expected.is_some());
+        assert_eq!(
+            rec.actual,
+            RecordedActual::panic("<non-string panic payload>")
+        );
+
+        // 4. Fixture Phase 2 validate IPC error & Phase 3 check IPC error -> Exit 6 + completion.json
+        let mut oracle_p2 = MockOracle::healthy(3);
+        oracle_p2.fail_validate_at = Some(1);
+        let rep_p2 = run_harness(
+            &base_config(&tmp, "run-fix-val-ipc", valid_cases.clone()),
+            &CounterCodec,
+            &mut oracle_p2,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            healthy_step,
+        );
+        assert_eq!(rep_p2.exit_code, ExitCode::RuntimeOrIpcError);
+        assert!(rep_p2.completion_path.is_some());
+
+        let mut oracle_p3 = MockOracle::healthy(3);
+        oracle_p3.fail_check_at = Some(1);
+        let rep_p3 = run_harness(
+            &base_config(&tmp, "run-fix-chk-ipc", valid_cases),
+            &CounterCodec,
+            &mut oracle_p3,
+            Just((DomainState { count: 0 }, DomainEvent::Inc)),
+            healthy_step,
+        );
+        assert_eq!(rep_p3.exit_code, ExitCode::RuntimeOrIpcError);
+        assert!(rep_p3.completion_path.is_some());
+    }
+}
