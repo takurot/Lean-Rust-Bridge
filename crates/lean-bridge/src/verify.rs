@@ -1,9 +1,13 @@
 //! End-to-end `lean-bridge verify` 5-stage pipeline, exit codes (0-7),
 //! execution-record hashing, and human/JSON reporting.
 
-use crate::cargo_meta::{normalize_path_for_match, resolve_cargo_bin, resolve_cargo_lib};
+use crate::cargo_meta::{
+    normalize_path_for_match, resolve_cargo_bin, resolve_cargo_lib, CargoLibInfo,
+};
 use crate::config::{ConfigError, LoadedConfig};
-use crate::extract::{extract_from_file, validate_config_against_ir, ExtractContext, ExtractError};
+use crate::extract::{
+    extract_from_file, validate_config_against_ir, ExtractContext, ExtractError, ExtractedTarget,
+};
 use crate::gen_tests::{run_gen_tests_loaded, GenTestsError};
 use crate::ir::normalize_source_rel_path;
 use crate::sync::{run_sync_loaded, SyncError};
@@ -363,11 +367,539 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
     run_verify_with_runner(opts, &SystemVerifyRunner)
 }
 
+pub(crate) struct StageConfigOk {
+    pub(crate) loaded: LoadedConfig,
+    pub(crate) artifact_dir: PathBuf,
+    pub(crate) cargo: CargoLibInfo,
+    pub(crate) cargo_lock_path: PathBuf,
+    pub(crate) extracted: ExtractedTarget,
+}
+
+pub(crate) struct StageAuditOk {
+    pub(crate) oracle_bin: PathBuf,
+    pub(crate) audit_report: AuditReport,
+}
+
+pub(crate) fn init_execution_record<R: VerifyRunner>(runner: &R) -> ExecutionRecord {
+    let cargo_bin = resolve_cargo_bin().to_string_lossy().into_owned();
+    ExecutionRecord {
+        hashes: ExecutionHashes::default(),
+        tool_versions: ToolVersions {
+            lean_bridge: env!("CARGO_PKG_VERSION").to_owned(),
+            rustc: runner.probe_version("rustc", &["--version"], None),
+            cargo: runner.probe_version(&cargo_bin, &["--version"], None),
+            lake: None,
+            lean: None,
+        },
+        build_profile: "debug".to_owned(),
+        cargo_locked: true,
+    }
+}
+
+pub(crate) fn stage_config(
+    config_path: &Path,
+    report_target: &mut Option<String>,
+    report_ir_digest: &mut Option<String>,
+    hashes: &mut ExecutionHashes,
+    diagnostics: &mut Vec<VerifyDiagnostic>,
+) -> Result<StageConfigOk, (ExitCode, Option<PathBuf>)> {
+    let loaded = match LoadedConfig::load_from_file(config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            push_config_diagnostics("config", &err, diagnostics);
+            return Err((err.exit_code(), None));
+        }
+    };
+
+    *report_target = Some(loaded.config.target.id.clone());
+    hashes.config = hash_optional_file(&loaded.config_path);
+    hashes.target_source = hash_optional_file(&loaded.resolved.target_source);
+    hashes.cases_file = hash_optional_file(&loaded.resolved.cases_file);
+
+    let artifact_dir = loaded.base_dir.join("target/lean-bridge");
+    let cargo = match resolve_cargo_lib(&loaded.resolved.rust_manifest) {
+        Ok(c) => c,
+        Err(err) => {
+            diagnostics.push(VerifyDiagnostic {
+                stage: "config".to_owned(),
+                path: Some(loaded.config.project.rust_manifest.clone()),
+                line: None,
+                column: None,
+                code: "CARGO_METADATA_ERROR".to_owned(),
+                reason: err.to_string(),
+                hint: Some("verify `[project].rust_manifest` points to a library crate".to_owned()),
+            });
+            return Err((err.exit_code(), Some(artifact_dir)));
+        }
+    };
+
+    let cargo_lock_path = cargo.workspace_root.join("Cargo.lock");
+    hashes.cargo_lock = hash_optional_file(&cargo_lock_path);
+
+    let ctx = ExtractContext {
+        target_id: loaded.config.target.id.clone(),
+        crate_name: cargo.lib_name.clone(),
+        module: loaded.config.target.module.clone(),
+        source_rel_path: loaded.config.target.source.clone(),
+    };
+    let extracted = match extract_from_file(&loaded.resolved.target_source, &ctx) {
+        Ok(e) => e,
+        Err(err) => {
+            push_extract_diagnostics("config", &err, diagnostics);
+            return Err((err.exit_code(), Some(artifact_dir)));
+        }
+    };
+    if let Err(err) = validate_config_against_ir(&loaded, &extracted) {
+        push_extract_diagnostics("config", &err, diagnostics);
+        return Err((err.exit_code(), Some(artifact_dir)));
+    }
+
+    *report_ir_digest = Some(extracted.ir_digest.clone());
+    hashes.ir = Some(extracted.ir_digest.clone());
+    populate_optional_lean_hashes(&loaded, hashes);
+
+    Ok(StageConfigOk {
+        loaded,
+        artifact_dir,
+        cargo,
+        cargo_lock_path,
+        extracted,
+    })
+}
+
+pub(crate) fn stage_drift(
+    stage_cfg: &StageConfigOk,
+    hashes: &mut ExecutionHashes,
+    diagnostics: &mut Vec<VerifyDiagnostic>,
+) -> Result<(), ExitCode> {
+    let loaded = &stage_cfg.loaded;
+    let extracted = &stage_cfg.extracted;
+    let sync_res = run_sync_loaded(loaded, extracted, true);
+    let gen_res = run_gen_tests_loaded(loaded, extracted, true);
+
+    let mut stage2_exit: Option<ExitCode> = None;
+    let mut promote_exit = |code: ExitCode| {
+        stage2_exit = Some(match stage2_exit {
+            None => code,
+            Some(prev) => pick_higher_stage2_exit(prev, code),
+        });
+    };
+
+    let mut managed_paths = BTreeSet::new();
+    match sync_res {
+        Ok(out) => {
+            for p in &out.report.unchanged {
+                managed_paths.insert(p.clone());
+            }
+        }
+        Err(err) => {
+            promote_exit(err.exit_code());
+            push_sync_diagnostics("drift", &err, diagnostics);
+        }
+    }
+    match gen_res {
+        Ok(out) => {
+            for p in &out.report.unchanged {
+                managed_paths.insert(p.clone());
+            }
+        }
+        Err(err) => {
+            promote_exit(err.exit_code());
+            push_gen_tests_diagnostics("drift", &err, diagnostics);
+        }
+    }
+
+    if let Some(exit) = stage2_exit {
+        for rel in expected_managed_rel_paths(loaded, &extracted.ir.target_id) {
+            let abs = loaded.base_dir.join(&rel);
+            hashes.generated_files.insert(rel, hash_optional_file(&abs));
+        }
+        return Err(exit);
+    }
+
+    for rel in managed_paths {
+        let abs = loaded.base_dir.join(&rel);
+        hashes.generated_files.insert(rel, hash_optional_file(&abs));
+    }
+    Ok(())
+}
+
+pub(crate) fn stage_audit<R: VerifyRunner>(
+    runner: &R,
+    stage_cfg: &StageConfigOk,
+    run_id: &str,
+    hashes: &mut ExecutionHashes,
+    tool_versions: &mut ToolVersions,
+    audit_out: &mut Option<AuditSummary>,
+    diagnostics: &mut Vec<VerifyDiagnostic>,
+) -> Result<StageAuditOk, ExitCode> {
+    let loaded = &stage_cfg.loaded;
+    let lean_dir = &loaded.resolved.lean_dir;
+    tool_versions.lake = runner.probe_version("lake", &["--version"], Some(lean_dir));
+    tool_versions.lean = runner.probe_version("lean", &["--version"], Some(lean_dir));
+
+    let build_res = runner.lake_build_audit_oracle(lean_dir);
+    hashes.lake_manifest = hash_optional_file(&lean_dir.join("lake-manifest.json"));
+
+    if let Some(err) = build_res.spawn_error {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "audit".to_owned(),
+            path: Some(loaded.config.project.lean_dir.clone()),
+            line: None,
+            column: None,
+            code: "LAKE_SPAWN_FAILED".to_owned(),
+            reason: format!("failed to invoke `lake build audit oracle`: {err}"),
+            hint: Some("ensure `elan`/`lake` is installed and on PATH".to_owned()),
+        });
+        return Err(ExitCode::RuntimeOrIpcError);
+    }
+    if build_res.timed_out || build_res.status_code.is_none() {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "audit".to_owned(),
+            path: Some(loaded.config.project.lean_dir.clone()),
+            line: None,
+            column: None,
+            code: "LAKE_BUILD_ABNORMAL_EXIT".to_owned(),
+            reason: format!(
+                "`lake build audit oracle` terminated abnormally: {}",
+                compact_stderr(&build_res.stderr)
+            ),
+            hint: None,
+        });
+        return Err(ExitCode::RuntimeOrIpcError);
+    }
+    if build_res.status_code != Some(0) {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "audit".to_owned(),
+            path: Some(format!(
+                "{}/Proofs/{}.lean",
+                loaded.config.project.lean_dir.trim_end_matches('/'),
+                loaded.config.target.id
+            )),
+            line: None,
+            column: None,
+            code: "LAKE_BUILD_FAILED".to_owned(),
+            reason: format!(
+                "`lake build audit oracle` failed (exit {:?}): {}",
+                build_res.status_code,
+                compact_stderr(&build_res.stderr)
+            ),
+            hint: Some("fix Lean specification or proof compilation errors".to_owned()),
+        });
+        return Err(ExitCode::ProofAuditFailure);
+    }
+
+    let suffix = env::consts::EXE_SUFFIX;
+    let audit_bin = abs_path(&lean_dir.join(format!(".lake/build/bin/audit{suffix}")));
+    let oracle_bin = abs_path(&lean_dir.join(format!(".lake/build/bin/oracle{suffix}")));
+    for (label, bin_path) in [("audit", &audit_bin), ("oracle", &oracle_bin)] {
+        if !bin_path.is_file() {
+            diagnostics.push(VerifyDiagnostic {
+                stage: "audit".to_owned(),
+                path: Some(bin_path.display().to_string()),
+                line: None,
+                column: None,
+                code: "MISSING_LEAN_BINARY".to_owned(),
+                reason: format!(
+                    "expected Lean `{label}` binary was not produced at {}",
+                    bin_path.display()
+                ),
+                hint: Some(
+                    "ensure `spec/lakefile.toml` defines `audit` and `oracle` executables"
+                        .to_owned(),
+                ),
+            });
+            return Err(ExitCode::RuntimeOrIpcError);
+        }
+    }
+
+    let audit_res = runner.run_lake_audit_bin(lean_dir, &audit_bin);
+    if let Some(err) = audit_res.spawn_error {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "audit".to_owned(),
+            path: Some(audit_bin.display().to_string()),
+            line: None,
+            column: None,
+            code: "AUDIT_EXEC_FAILED".to_owned(),
+            reason: format!("failed to run `lake env audit`: {err}"),
+            hint: None,
+        });
+        return Err(ExitCode::RuntimeOrIpcError);
+    }
+    let verdict =
+        match classify_audit_execution(audit_res.status_code, &audit_res.stdout, &audit_res.stderr)
+        {
+            Ok(v) => v,
+            Err(err) => {
+                diagnostics.push(VerifyDiagnostic {
+                    stage: "audit".to_owned(),
+                    path: Some(audit_bin.display().to_string()),
+                    line: None,
+                    column: None,
+                    code: audit_error_code(&err).to_owned(),
+                    reason: err.to_string(),
+                    hint: None,
+                });
+                return Err(err.exit_code());
+            }
+        };
+
+    let (audit_report, audit_passed) = match verdict {
+        AuditVerdict::Passed(r) => (r, true),
+        AuditVerdict::Failed(r) => (r, false),
+    };
+
+    if audit_report.target != loaded.config.target.id {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "audit".to_owned(),
+            path: Some(audit_bin.display().to_string()),
+            line: None,
+            column: None,
+            code: "AUDIT_TARGET_MISMATCH".to_owned(),
+            reason: format!(
+                "audit report target '{}' does not match config target '{}'",
+                audit_report.target, loaded.config.target.id
+            ),
+            hint: Some("rebuild `audit` binary from updated `spec/`".to_owned()),
+        });
+        return Err(ExitCode::RuntimeOrIpcError);
+    }
+
+    *audit_out = Some(build_audit_summary(&audit_report));
+    let audit_json_path = stage_cfg
+        .artifact_dir
+        .join(format!("run-{run_id}/audit.json"));
+    if let Err(err) = write_json_atomic(&audit_json_path, &audit_report) {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "audit".to_owned(),
+            path: Some(audit_json_path.display().to_string()),
+            line: None,
+            column: None,
+            code: "AUDIT_PERSIST_FAILED".to_owned(),
+            reason: err.to_string(),
+            hint: None,
+        });
+        return Err(ExitCode::RuntimeOrIpcError);
+    }
+
+    if !audit_passed {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "audit".to_owned(),
+            path: Some(format!(
+                "{}/Proofs/{}.lean",
+                loaded.config.project.lean_dir.trim_end_matches('/'),
+                loaded.config.target.id
+            )),
+            line: None,
+            column: None,
+            code: "PROOF_AUDIT_FAILED".to_owned(),
+            reason: format!(
+                "Lean proof/axiom audit failed: {}",
+                format_audit_failures(&audit_report)
+            ),
+            hint: Some(
+                "remove `sorry`, disallowed axioms, or compiler-override attributes".to_owned(),
+            ),
+        });
+        return Err(ExitCode::ProofAuditFailure);
+    }
+
+    if let Err(reason) = verify_audit_integrity(&audit_report) {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "audit".to_owned(),
+            path: Some(audit_json_path.display().to_string()),
+            line: None,
+            column: None,
+            code: "AUDIT_INTEGRITY_ERROR".to_owned(),
+            reason,
+            hint: Some("ensure `Generated/Audit.lean` emits complete `Spec.init_ok`/`Spec.step_ok` symbols".to_owned()),
+        });
+        return Err(ExitCode::RuntimeOrIpcError);
+    }
+
+    // Bound warmup by session test budget so macOS AMFI first-exec scan of freshly linked Lean binaries succeeds.
+    let warmup_timeout_ms = loaded
+        .config
+        .verification
+        .test_timeout_ms
+        .max(loaded.config.verification.oracle_timeout_ms);
+    if let Err(reason) = runner.warm_oracle_bin(lean_dir, &oracle_bin, warmup_timeout_ms) {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "audit".to_owned(),
+            path: Some(oracle_bin.display().to_string()),
+            line: None,
+            column: None,
+            code: "ORACLE_WARMUP_FAILED".to_owned(),
+            reason,
+            hint: None,
+        });
+        return Err(ExitCode::RuntimeOrIpcError);
+    }
+
+    Ok(StageAuditOk {
+        oracle_bin,
+        audit_report,
+    })
+}
+
+pub(crate) fn stage_rust_build<R: VerifyRunner>(
+    runner: &R,
+    stage_cfg: &StageConfigOk,
+    diagnostics: &mut Vec<VerifyDiagnostic>,
+) -> Result<PathBuf, ExitCode> {
+    let loaded = &stage_cfg.loaded;
+    let gen_test_stem = match extract_test_target_stem(&loaded.config.project.generated_tests_path)
+    {
+        Ok(s) => s,
+        Err(reason) => {
+            diagnostics.push(VerifyDiagnostic {
+                stage: "rust_build".to_owned(),
+                path: Some(loaded.config.project.generated_tests_path.clone()),
+                line: None,
+                column: None,
+                code: "INVALID_TEST_TARGET".to_owned(),
+                reason,
+                hint: None,
+            });
+            return Err(ExitCode::ConfigOrSyntaxError);
+        }
+    };
+
+    let rust_build = runner.cargo_build_test(&loaded.resolved.rust_manifest, &gen_test_stem);
+    if let Some(err) = rust_build.spawn_error {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "rust_build".to_owned(),
+            path: Some(loaded.config.project.rust_manifest.clone()),
+            line: None,
+            column: None,
+            code: "CARGO_SPAWN_FAILED".to_owned(),
+            reason: format!("failed to execute `cargo test --no-run`: {err}"),
+            hint: None,
+        });
+        return Err(ExitCode::RuntimeOrIpcError);
+    }
+    if rust_build.timed_out || rust_build.status_code.is_none() {
+        diagnostics.push(VerifyDiagnostic {
+            stage: "rust_build".to_owned(),
+            path: Some(loaded.config.project.rust_manifest.clone()),
+            line: None,
+            column: None,
+            code: "CARGO_ABNORMAL_EXIT".to_owned(),
+            reason: format!(
+                "`cargo test --no-run` terminated abnormally: {}",
+                compact_stderr(&rust_build.stderr)
+            ),
+            hint: None,
+        });
+        return Err(ExitCode::RuntimeOrIpcError);
+    }
+    if rust_build.status_code != Some(0) {
+        push_cargo_compiler_diagnostics(
+            &rust_build.stdout,
+            &rust_build.stderr,
+            &loaded.config.project.rust_manifest,
+            diagnostics,
+        );
+        return Err(ExitCode::RustCompileError);
+    }
+
+    match extract_test_executable(
+        &rust_build.stdout,
+        &stage_cfg.cargo.manifest_path,
+        &gen_test_stem,
+    ) {
+        Ok(p) if p.is_file() => Ok(p),
+        Ok(p) => {
+            diagnostics.push(VerifyDiagnostic {
+                stage: "rust_build".to_owned(),
+                path: Some(p.display().to_string()),
+                line: None,
+                column: None,
+                code: "MISSING_TEST_EXECUTABLE".to_owned(),
+                reason: format!(
+                    "compiled Cargo test executable does not exist at {}",
+                    p.display()
+                ),
+                hint: None,
+            });
+            Err(ExitCode::RuntimeOrIpcError)
+        }
+        Err(reason) => {
+            diagnostics.push(VerifyDiagnostic {
+                stage: "rust_build".to_owned(),
+                path: Some(loaded.config.project.rust_manifest.clone()),
+                line: None,
+                column: None,
+                code: "TEST_ARTIFACT_RESOLUTION_FAILED".to_owned(),
+                reason,
+                hint: None,
+            });
+            Err(ExitCode::RuntimeOrIpcError)
+        }
+    }
+}
+
+pub(crate) fn build_base_test_envs(
+    stage_cfg: &StageConfigOk,
+    stage_audit: &StageAuditOk,
+    run_id: &str,
+    seed: u64,
+) -> BTreeMap<String, String> {
+    let loaded = &stage_cfg.loaded;
+    let mut envs = BTreeMap::new();
+    envs.insert(
+        "LEAN_BRIDGE_ORACLE_BIN".to_owned(),
+        abs_path_string(&stage_audit.oracle_bin),
+    );
+    envs.insert(
+        "LEAN_BRIDGE_ORACLE_CWD".to_owned(),
+        abs_path_string(&loaded.resolved.lean_dir),
+    );
+    envs.insert("LEAN_BRIDGE_RUN_ID".to_owned(), run_id.to_owned());
+    envs.insert(
+        "LEAN_BRIDGE_BASE_DIR".to_owned(),
+        abs_path_string(&loaded.base_dir),
+    );
+    envs.insert(
+        "LEAN_BRIDGE_CASES_FILE".to_owned(),
+        abs_path_string(&loaded.resolved.cases_file),
+    );
+    envs.insert(
+        "LEAN_BRIDGE_ARTIFACT_DIR".to_owned(),
+        abs_path_string(&stage_cfg.artifact_dir),
+    );
+    envs.insert("LEAN_BRIDGE_SEED".to_owned(), seed.to_string());
+    envs.insert(
+        "LEAN_BRIDGE_PROPTEST_CASES".to_owned(),
+        loaded.config.verification.proptest_cases.to_string(),
+    );
+    envs.insert(
+        "LEAN_BRIDGE_MAX_REJECTS".to_owned(),
+        loaded.config.verification.max_rejects.to_string(),
+    );
+    envs.insert(
+        "LEAN_BRIDGE_ORACLE_TIMEOUT_MS".to_owned(),
+        loaded.config.verification.oracle_timeout_ms.to_string(),
+    );
+    envs.insert(
+        "LEAN_BRIDGE_TEST_TIMEOUT_MS".to_owned(),
+        loaded.config.verification.test_timeout_ms.to_string(),
+    );
+    envs.insert(
+        "LEAN_BRIDGE_LEAN_VERSION".to_owned(),
+        stage_audit.audit_report.lean_version.clone(),
+    );
+    if let Some(pt_ver) = extract_cargo_lock_package_version(&stage_cfg.cargo_lock_path, "proptest")
+    {
+        envs.insert("LEAN_BRIDGE_PROPTEST_VERSION".to_owned(), pt_ver);
+    }
+    envs
+}
+
 /// Runs the 5-stage `lean-bridge verify` pipeline against an arbitrary [`VerifyRunner`].
 pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R) -> VerifyOutcome {
     let started_at = Instant::now();
     let run_id = generate_run_id();
-    let cargo_bin = resolve_cargo_bin().to_string_lossy().into_owned();
 
     let mut report = VerifyReport {
         schema_version: VERIFY_SCHEMA_VERSION,
@@ -386,23 +918,10 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
         failure: None,
         counterexample: None,
         diagnostics: Vec::new(),
-        execution_record: ExecutionRecord {
-            hashes: ExecutionHashes::default(),
-            tool_versions: ToolVersions {
-                lean_bridge: env!("CARGO_PKG_VERSION").to_owned(),
-                rustc: runner.probe_version("rustc", &["--version"], None),
-                cargo: runner.probe_version(&cargo_bin, &["--version"], None),
-                lake: None,
-                lean: None,
-            },
-            build_profile: "debug".to_owned(),
-            cargo_locked: true,
-        },
+        execution_record: init_execution_record(runner),
     };
 
-    // -------------------------------------------------------------------------
     // Stage 1: config / AST / IR validation (Exit 4; I/O -> Exit 6)
-    // -------------------------------------------------------------------------
     report.stages.config = StageStatus::Failed;
     report.failed_stage = Some("config".to_owned());
 
@@ -431,621 +950,100 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
         None => None,
     };
 
-    let loaded = match LoadedConfig::load_from_file(&opts.config_path) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            push_config_diagnostics("config", &err, &mut report.diagnostics);
-            return finalize_verify(opts, started_at, report, None, err.exit_code());
+    let stage_cfg = match stage_config(
+        &opts.config_path,
+        &mut report.target,
+        &mut report.ir_digest,
+        &mut report.execution_record.hashes,
+        &mut report.diagnostics,
+    ) {
+        Ok(ok) => ok,
+        Err((exit, art_dir)) => {
+            return finalize_verify(opts, started_at, report, art_dir.as_deref(), exit);
         }
     };
 
-    let effective_seed = cli_seed.unwrap_or(loaded.config.verification.seed);
-    report.target = Some(loaded.config.target.id.clone());
+    let effective_seed = cli_seed.unwrap_or(stage_cfg.loaded.config.verification.seed);
     report.seed = Some(effective_seed.to_string());
-    report.execution_record.hashes.config = hash_optional_file(&loaded.config_path);
-    report.execution_record.hashes.target_source =
-        hash_optional_file(&loaded.resolved.target_source);
-    report.execution_record.hashes.cases_file = hash_optional_file(&loaded.resolved.cases_file);
+    report.stages.config = StageStatus::Passed;
 
-    let artifact_dir = loaded.base_dir.join("target/lean-bridge");
-    let cargo = match resolve_cargo_lib(&loaded.resolved.rust_manifest) {
-        Ok(c) => c,
-        Err(err) => {
-            report.diagnostics.push(VerifyDiagnostic {
-                stage: "config".to_owned(),
-                path: Some(loaded.config.project.rust_manifest.clone()),
-                line: None,
-                column: None,
-                code: "CARGO_METADATA_ERROR".to_owned(),
-                reason: err.to_string(),
-                hint: Some("verify `[project].rust_manifest` points to a library crate".to_owned()),
-            });
-            return finalize_verify(
-                opts,
-                started_at,
-                report,
-                Some(&artifact_dir),
-                err.exit_code(),
-            );
-        }
-    };
-
-    let cargo_lock_path = cargo.workspace_root.join("Cargo.lock");
-    report.execution_record.hashes.cargo_lock = hash_optional_file(&cargo_lock_path);
-
-    let ctx = ExtractContext {
-        target_id: loaded.config.target.id.clone(),
-        crate_name: cargo.lib_name.clone(),
-        module: loaded.config.target.module.clone(),
-        source_rel_path: loaded.config.target.source.clone(),
-    };
-    let extracted = match extract_from_file(&loaded.resolved.target_source, &ctx) {
-        Ok(e) => e,
-        Err(err) => {
-            push_extract_diagnostics("config", &err, &mut report.diagnostics);
-            return finalize_verify(
-                opts,
-                started_at,
-                report,
-                Some(&artifact_dir),
-                err.exit_code(),
-            );
-        }
-    };
-    if let Err(err) = validate_config_against_ir(&loaded, &extracted) {
-        push_extract_diagnostics("config", &err, &mut report.diagnostics);
+    // Stage 2: drift check (`sync --check` + `gen-tests --check`)
+    report.stages.drift = StageStatus::Failed;
+    report.failed_stage = Some("drift".to_owned());
+    if let Err(exit) = stage_drift(
+        &stage_cfg,
+        &mut report.execution_record.hashes,
+        &mut report.diagnostics,
+    ) {
         return finalize_verify(
             opts,
             started_at,
             report,
-            Some(&artifact_dir),
-            err.exit_code(),
+            Some(&stage_cfg.artifact_dir),
+            exit,
         );
-    }
-
-    report.ir_digest = Some(extracted.ir_digest.clone());
-    report.execution_record.hashes.ir = Some(extracted.ir_digest.clone());
-    populate_optional_lean_hashes(&loaded, &mut report.execution_record.hashes);
-    report.stages.config = StageStatus::Passed;
-
-    // -------------------------------------------------------------------------
-    // Stage 2: drift check (`sync --check` + `gen-tests --check`)
-    // -------------------------------------------------------------------------
-    report.stages.drift = StageStatus::Failed;
-    report.failed_stage = Some("drift".to_owned());
-
-    let sync_res = run_sync_loaded(&loaded, &extracted, true);
-    let gen_res = run_gen_tests_loaded(&loaded, &extracted, true);
-
-    let mut stage2_exit: Option<ExitCode> = None;
-    let mut promote_exit = |code: ExitCode| {
-        stage2_exit = Some(match stage2_exit {
-            None => code,
-            Some(prev) => pick_higher_stage2_exit(prev, code),
-        });
-    };
-
-    let mut managed_paths = BTreeSet::new();
-    match sync_res {
-        Ok(out) => {
-            for p in &out.report.unchanged {
-                managed_paths.insert(p.clone());
-            }
-        }
-        Err(err) => {
-            promote_exit(err.exit_code());
-            push_sync_diagnostics("drift", &err, &mut report.diagnostics);
-        }
-    }
-    match gen_res {
-        Ok(out) => {
-            for p in &out.report.unchanged {
-                managed_paths.insert(p.clone());
-            }
-        }
-        Err(err) => {
-            promote_exit(err.exit_code());
-            push_gen_tests_diagnostics("drift", &err, &mut report.diagnostics);
-        }
-    }
-
-    if let Some(exit) = stage2_exit {
-        for rel in expected_managed_rel_paths(&loaded, &extracted.ir.target_id) {
-            let abs = loaded.base_dir.join(&rel);
-            report
-                .execution_record
-                .hashes
-                .generated_files
-                .insert(rel, hash_optional_file(&abs));
-        }
-        return finalize_verify(opts, started_at, report, Some(&artifact_dir), exit);
-    }
-
-    for rel in managed_paths {
-        let abs = loaded.base_dir.join(&rel);
-        report
-            .execution_record
-            .hashes
-            .generated_files
-            .insert(rel, hash_optional_file(&abs));
     }
     report.stages.drift = StageStatus::Passed;
 
-    // -------------------------------------------------------------------------
     // Stage 3: Lake build (`audit` + `oracle`) & axiom/theorem audit
-    // -------------------------------------------------------------------------
     report.stages.audit = StageStatus::Failed;
     report.failed_stage = Some("audit".to_owned());
-
-    let lean_dir = &loaded.resolved.lean_dir;
-    report.execution_record.tool_versions.lake =
-        runner.probe_version("lake", &["--version"], Some(lean_dir));
-    report.execution_record.tool_versions.lean =
-        runner.probe_version("lean", &["--version"], Some(lean_dir));
-
-    let build_res = runner.lake_build_audit_oracle(lean_dir);
-    report.execution_record.hashes.lake_manifest =
-        hash_optional_file(&lean_dir.join("lake-manifest.json"));
-
-    if let Some(err) = build_res.spawn_error {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "audit".to_owned(),
-            path: Some(loaded.config.project.lean_dir.clone()),
-            line: None,
-            column: None,
-            code: "LAKE_SPAWN_FAILED".to_owned(),
-            reason: format!("failed to invoke `lake build audit oracle`: {err}"),
-            hint: Some("ensure `elan`/`lake` is installed and on PATH".to_owned()),
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RuntimeOrIpcError,
-        );
-    }
-    if build_res.timed_out || build_res.status_code.is_none() {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "audit".to_owned(),
-            path: Some(loaded.config.project.lean_dir.clone()),
-            line: None,
-            column: None,
-            code: "LAKE_BUILD_ABNORMAL_EXIT".to_owned(),
-            reason: format!(
-                "`lake build audit oracle` terminated abnormally: {}",
-                compact_stderr(&build_res.stderr)
-            ),
-            hint: None,
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RuntimeOrIpcError,
-        );
-    }
-    if build_res.status_code != Some(0) {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "audit".to_owned(),
-            path: Some(format!(
-                "{}/Proofs/{}.lean",
-                loaded.config.project.lean_dir.trim_end_matches('/'),
-                loaded.config.target.id
-            )),
-            line: None,
-            column: None,
-            code: "LAKE_BUILD_FAILED".to_owned(),
-            reason: format!(
-                "`lake build audit oracle` failed (exit {:?}): {}",
-                build_res.status_code,
-                compact_stderr(&build_res.stderr)
-            ),
-            hint: Some("fix Lean specification or proof compilation errors".to_owned()),
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::ProofAuditFailure,
-        );
-    }
-
-    let suffix = env::consts::EXE_SUFFIX;
-    let audit_bin = abs_path(&lean_dir.join(format!(".lake/build/bin/audit{suffix}")));
-    let oracle_bin = abs_path(&lean_dir.join(format!(".lake/build/bin/oracle{suffix}")));
-    for (label, bin_path) in [("audit", &audit_bin), ("oracle", &oracle_bin)] {
-        if !bin_path.is_file() {
-            report.diagnostics.push(VerifyDiagnostic {
-                stage: "audit".to_owned(),
-                path: Some(bin_path.display().to_string()),
-                line: None,
-                column: None,
-                code: "MISSING_LEAN_BINARY".to_owned(),
-                reason: format!(
-                    "expected Lean `{label}` binary was not produced at {}",
-                    bin_path.display()
-                ),
-                hint: Some(
-                    "ensure `spec/lakefile.toml` defines `audit` and `oracle` executables"
-                        .to_owned(),
-                ),
-            });
+    let stage_aud = match stage_audit(
+        runner,
+        &stage_cfg,
+        &run_id,
+        &mut report.execution_record.hashes,
+        &mut report.execution_record.tool_versions,
+        &mut report.audit,
+        &mut report.diagnostics,
+    ) {
+        Ok(ok) => ok,
+        Err(exit) => {
             return finalize_verify(
                 opts,
                 started_at,
                 report,
-                Some(&artifact_dir),
-                ExitCode::RuntimeOrIpcError,
+                Some(&stage_cfg.artifact_dir),
+                exit,
             );
         }
-    }
-
-    let audit_res = runner.run_lake_audit_bin(lean_dir, &audit_bin);
-    if let Some(err) = audit_res.spawn_error {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "audit".to_owned(),
-            path: Some(audit_bin.display().to_string()),
-            line: None,
-            column: None,
-            code: "AUDIT_EXEC_FAILED".to_owned(),
-            reason: format!("failed to run `lake env audit`: {err}"),
-            hint: None,
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RuntimeOrIpcError,
-        );
-    }
-    let verdict =
-        match classify_audit_execution(audit_res.status_code, &audit_res.stdout, &audit_res.stderr)
-        {
-            Ok(v) => v,
-            Err(err) => {
-                report.diagnostics.push(VerifyDiagnostic {
-                    stage: "audit".to_owned(),
-                    path: Some(audit_bin.display().to_string()),
-                    line: None,
-                    column: None,
-                    code: audit_error_code(&err).to_owned(),
-                    reason: err.to_string(),
-                    hint: None,
-                });
-                return finalize_verify(
-                    opts,
-                    started_at,
-                    report,
-                    Some(&artifact_dir),
-                    err.exit_code(),
-                );
-            }
-        };
-
-    let (audit_report, mut audit_passed) = match verdict {
-        AuditVerdict::Passed(r) => (r, true),
-        AuditVerdict::Failed(r) => (r, false),
     };
-
-    if audit_report.target != loaded.config.target.id {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "audit".to_owned(),
-            path: Some(audit_bin.display().to_string()),
-            line: None,
-            column: None,
-            code: "AUDIT_TARGET_MISMATCH".to_owned(),
-            reason: format!(
-                "audit report target '{}' does not match config target '{}'",
-                audit_report.target, loaded.config.target.id
-            ),
-            hint: Some("rebuild `audit` binary from updated `spec/`".to_owned()),
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RuntimeOrIpcError,
-        );
-    }
-
-    let audit_summary = build_audit_summary(&audit_report);
-    report.audit = Some(audit_summary);
-    let audit_json_path = artifact_dir.join(format!("run-{run_id}/audit.json"));
-    if let Err(err) = write_json_atomic(&audit_json_path, &audit_report) {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "audit".to_owned(),
-            path: Some(audit_json_path.display().to_string()),
-            line: None,
-            column: None,
-            code: "AUDIT_PERSIST_FAILED".to_owned(),
-            reason: err.to_string(),
-            hint: None,
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RuntimeOrIpcError,
-        );
-    }
-
-    if !audit_passed {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "audit".to_owned(),
-            path: Some(format!(
-                "{}/Proofs/{}.lean",
-                loaded.config.project.lean_dir.trim_end_matches('/'),
-                loaded.config.target.id
-            )),
-            line: None,
-            column: None,
-            code: "PROOF_AUDIT_FAILED".to_owned(),
-            reason: format!(
-                "Lean proof/axiom audit failed: {}",
-                format_audit_failures(&audit_report)
-            ),
-            hint: Some(
-                "remove `sorry`, disallowed axioms, or compiler-override attributes".to_owned(),
-            ),
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::ProofAuditFailure,
-        );
-    }
-
-    if let Err(reason) = verify_audit_integrity(&audit_report) {
-        audit_passed = false;
-        let _ = audit_passed;
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "audit".to_owned(),
-            path: Some(audit_json_path.display().to_string()),
-            line: None,
-            column: None,
-            code: "AUDIT_INTEGRITY_ERROR".to_owned(),
-            reason,
-            hint: Some("ensure `Generated/Audit.lean` emits complete `Spec.init_ok`/`Spec.step_ok` symbols".to_owned()),
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RuntimeOrIpcError,
-        );
-    }
-
-    // Bound warmup by session test budget so macOS AMFI first-exec scan of freshly linked Lean binaries succeeds.
-    let warmup_timeout_ms = loaded
-        .config
-        .verification
-        .test_timeout_ms
-        .max(loaded.config.verification.oracle_timeout_ms);
-    if let Err(reason) = runner.warm_oracle_bin(lean_dir, &oracle_bin, warmup_timeout_ms) {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "audit".to_owned(),
-            path: Some(oracle_bin.display().to_string()),
-            line: None,
-            column: None,
-            code: "ORACLE_WARMUP_FAILED".to_owned(),
-            reason,
-            hint: None,
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RuntimeOrIpcError,
-        );
-    }
     report.stages.audit = StageStatus::Passed;
 
-    // -------------------------------------------------------------------------
     // Stage 4: Rust integration test compilation (`cargo test --no-run`)
-    // -------------------------------------------------------------------------
     report.stages.rust_build = StageStatus::Failed;
     report.failed_stage = Some("rust_build".to_owned());
-
-    let gen_test_stem = match extract_test_target_stem(&loaded.config.project.generated_tests_path)
-    {
-        Ok(s) => s,
-        Err(reason) => {
-            report.diagnostics.push(VerifyDiagnostic {
-                stage: "rust_build".to_owned(),
-                path: Some(loaded.config.project.generated_tests_path.clone()),
-                line: None,
-                column: None,
-                code: "INVALID_TEST_TARGET".to_owned(),
-                reason,
-                hint: None,
-            });
+    let test_exe = match stage_rust_build(runner, &stage_cfg, &mut report.diagnostics) {
+        Ok(exe) => exe,
+        Err(exit) => {
             return finalize_verify(
                 opts,
                 started_at,
                 report,
-                Some(&artifact_dir),
-                ExitCode::ConfigOrSyntaxError,
+                Some(&stage_cfg.artifact_dir),
+                exit,
             );
         }
     };
-
-    let rust_build = runner.cargo_build_test(&loaded.resolved.rust_manifest, &gen_test_stem);
-    if let Some(err) = rust_build.spawn_error {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "rust_build".to_owned(),
-            path: Some(loaded.config.project.rust_manifest.clone()),
-            line: None,
-            column: None,
-            code: "CARGO_SPAWN_FAILED".to_owned(),
-            reason: format!("failed to execute `cargo test --no-run`: {err}"),
-            hint: None,
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RuntimeOrIpcError,
-        );
-    }
-    if rust_build.timed_out || rust_build.status_code.is_none() {
-        report.diagnostics.push(VerifyDiagnostic {
-            stage: "rust_build".to_owned(),
-            path: Some(loaded.config.project.rust_manifest.clone()),
-            line: None,
-            column: None,
-            code: "CARGO_ABNORMAL_EXIT".to_owned(),
-            reason: format!(
-                "`cargo test --no-run` terminated abnormally: {}",
-                compact_stderr(&rust_build.stderr)
-            ),
-            hint: None,
-        });
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RuntimeOrIpcError,
-        );
-    }
-    if rust_build.status_code != Some(0) {
-        push_cargo_compiler_diagnostics(
-            &rust_build.stdout,
-            &rust_build.stderr,
-            &loaded.config.project.rust_manifest,
-            &mut report.diagnostics,
-        );
-        return finalize_verify(
-            opts,
-            started_at,
-            report,
-            Some(&artifact_dir),
-            ExitCode::RustCompileError,
-        );
-    }
-
-    let test_exe =
-        match extract_test_executable(&rust_build.stdout, &cargo.manifest_path, &gen_test_stem) {
-            Ok(p) if p.is_file() => p,
-            Ok(p) => {
-                report.diagnostics.push(VerifyDiagnostic {
-                    stage: "rust_build".to_owned(),
-                    path: Some(p.display().to_string()),
-                    line: None,
-                    column: None,
-                    code: "MISSING_TEST_EXECUTABLE".to_owned(),
-                    reason: format!(
-                        "compiled Cargo test executable does not exist at {}",
-                        p.display()
-                    ),
-                    hint: None,
-                });
-                return finalize_verify(
-                    opts,
-                    started_at,
-                    report,
-                    Some(&artifact_dir),
-                    ExitCode::RuntimeOrIpcError,
-                );
-            }
-            Err(reason) => {
-                report.diagnostics.push(VerifyDiagnostic {
-                    stage: "rust_build".to_owned(),
-                    path: Some(loaded.config.project.rust_manifest.clone()),
-                    line: None,
-                    column: None,
-                    code: "TEST_ARTIFACT_RESOLUTION_FAILED".to_owned(),
-                    reason,
-                    hint: None,
-                });
-                return finalize_verify(
-                    opts,
-                    started_at,
-                    report,
-                    Some(&artifact_dir),
-                    ExitCode::RuntimeOrIpcError,
-                );
-            }
-        };
     report.stages.rust_build = StageStatus::Passed;
 
-    // -------------------------------------------------------------------------
     // Stage 5: Execute compiled conformance binary & reconcile results
-    // -------------------------------------------------------------------------
     report.stages.conformance = StageStatus::Failed;
     report.failed_stage = Some("conformance".to_owned());
-
-    let mut envs = BTreeMap::new();
-    envs.insert(
-        "LEAN_BRIDGE_ORACLE_BIN".to_owned(),
-        abs_path_string(&oracle_bin),
-    );
-    envs.insert(
-        "LEAN_BRIDGE_ORACLE_CWD".to_owned(),
-        abs_path_string(lean_dir),
-    );
-    envs.insert("LEAN_BRIDGE_RUN_ID".to_owned(), run_id.clone());
-    envs.insert(
-        "LEAN_BRIDGE_BASE_DIR".to_owned(),
-        abs_path_string(&loaded.base_dir),
-    );
-    envs.insert(
-        "LEAN_BRIDGE_CASES_FILE".to_owned(),
-        abs_path_string(&loaded.resolved.cases_file),
-    );
-    envs.insert(
-        "LEAN_BRIDGE_ARTIFACT_DIR".to_owned(),
-        abs_path_string(&artifact_dir),
-    );
-    envs.insert("LEAN_BRIDGE_SEED".to_owned(), effective_seed.to_string());
-    envs.insert(
-        "LEAN_BRIDGE_PROPTEST_CASES".to_owned(),
-        loaded.config.verification.proptest_cases.to_string(),
-    );
-    envs.insert(
-        "LEAN_BRIDGE_MAX_REJECTS".to_owned(),
-        loaded.config.verification.max_rejects.to_string(),
-    );
-    envs.insert(
-        "LEAN_BRIDGE_ORACLE_TIMEOUT_MS".to_owned(),
-        loaded.config.verification.oracle_timeout_ms.to_string(),
-    );
-    envs.insert(
-        "LEAN_BRIDGE_TEST_TIMEOUT_MS".to_owned(),
-        loaded.config.verification.test_timeout_ms.to_string(),
-    );
-    envs.insert(
-        "LEAN_BRIDGE_LEAN_VERSION".to_owned(),
-        audit_report.lean_version.clone(),
-    );
-    if let Some(pt_ver) = extract_cargo_lock_package_version(&cargo_lock_path, "proptest") {
-        envs.insert("LEAN_BRIDGE_PROPTEST_VERSION".to_owned(), pt_ver);
-    }
-
+    let envs = build_base_test_envs(&stage_cfg, &stage_aud, &run_id, effective_seed);
     let test_run = runner.run_test_binary(
         &test_exe,
-        &loaded.base_dir,
+        &stage_cfg.loaded.base_dir,
         &envs,
-        loaded.config.verification.test_timeout_ms,
+        stage_cfg.loaded.config.verification.test_timeout_ms,
     );
 
     let final_exit = reconcile_stage5(
         opts,
-        &loaded,
-        &artifact_dir,
+        &stage_cfg.loaded,
+        &stage_cfg.artifact_dir,
         &run_id,
-        &extracted.ir_digest,
+        &stage_cfg.extracted.ir_digest,
         effective_seed,
         &test_run,
         &mut report,
@@ -1056,7 +1054,13 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
         report.failed_stage = None;
     }
 
-    finalize_verify(opts, started_at, report, Some(&artifact_dir), final_exit)
+    finalize_verify(
+        opts,
+        started_at,
+        report,
+        Some(&stage_cfg.artifact_dir),
+        final_exit,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1402,7 +1406,8 @@ fn load_and_attach_counterexample(
         }
     }
 
-    let (replay_file, replay_command) = build_replay_strings(opts, loaded, run_id, case_path);
+    let (replay_file, replay_command) =
+        build_replay_strings(&opts.config_path, loaded, run_id, case_path);
     report.failure = Some(FailureSummary {
         stage: rec.stage,
         code: rec.failure_code,
@@ -1437,13 +1442,13 @@ fn load_and_attach_counterexample(
     Ok(())
 }
 
-fn build_replay_strings(
-    opts: &VerifyOptions,
+pub(crate) fn build_replay_strings(
+    config_path: &Path,
     loaded: &LoadedConfig,
     run_id: &str,
     case_path: &Path,
 ) -> (String, String) {
-    let default_cfg = is_default_config_path(&opts.config_path);
+    let default_cfg = is_default_config_path(config_path);
     let replay_file = if default_cfg {
         format!("target/lean-bridge/run-{run_id}/case.json")
     } else if let Ok(cwd) = env::current_dir() {
@@ -1464,7 +1469,7 @@ fn build_replay_strings(
         format!(
             "lean-bridge replay {} --config {}",
             shell_quote(&replay_file),
-            shell_quote(&opts.config_path.display().to_string())
+            shell_quote(&config_path.display().to_string())
         )
     };
     (replay_file, replay_command)
@@ -1613,7 +1618,12 @@ fn render_human_report(report: &VerifyReport) -> String {
             failure.replay_command
         );
     }
-    for d in &report.diagnostics {
+    render_diagnostics(&mut out, &report.diagnostics);
+    out
+}
+
+pub(crate) fn render_diagnostics(out: &mut String, diagnostics: &[VerifyDiagnostic]) {
+    for d in diagnostics {
         let loc = match (d.path.as_deref(), d.line, d.column) {
             (Some(p), Some(l), Some(c)) => format!("{p}:{l}:{c} "),
             (Some(p), Some(l), None) => format!("{p}:{l} "),
@@ -1625,10 +1635,9 @@ fn render_human_report(report: &VerifyReport) -> String {
             let _ = writeln!(out, "    hint: {hint}");
         }
     }
-    out
 }
 
-fn generate_run_id() -> String {
+pub(crate) fn generate_run_id() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -2115,7 +2124,7 @@ fn push_cargo_compiler_diagnostics(
     }
 }
 
-fn abs_path(path: &Path) -> PathBuf {
+pub(crate) fn abs_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         return path.to_path_buf();
     }
@@ -2124,7 +2133,7 @@ fn abs_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn abs_path_string(path: &Path) -> String {
+pub(crate) fn abs_path_string(path: &Path) -> String {
     abs_path(path).display().to_string()
 }
 
@@ -2148,7 +2157,7 @@ fn extract_cargo_lock_package_version(lock_path: &Path, pkg_name: &str) -> Optio
     None
 }
 
-fn extract_test_failure_detail(run: &CommandCaptureResult) -> String {
+pub(crate) fn extract_test_failure_detail(run: &CommandCaptureResult) -> String {
     let combined = format!("{}\n{}", run.stdout, run.stderr);
     if let Some(line) = combined
         .lines()
@@ -2166,7 +2175,7 @@ fn extract_test_failure_detail(run: &CommandCaptureResult) -> String {
     }
 }
 
-fn compact_stderr(s: &str) -> String {
+pub(crate) fn compact_stderr(s: &str) -> String {
     let trimmed = s.trim();
     if trimmed.len() <= 1024 {
         trimmed.to_owned()

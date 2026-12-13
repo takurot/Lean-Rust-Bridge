@@ -1199,6 +1199,7 @@ fn lean_bridge_conformance() {
         .unwrap_or(__LB_ORACLE_TIMEOUT_MS);
     let test_timeout_ms = __lb_parse_opt_pos_u64("LEAN_BRIDGE_TEST_TIMEOUT_MS")
         .unwrap_or(__LB_TEST_TIMEOUT_MS);
+    let replay_file = __lb_opt_env_path("LEAN_BRIDGE_REPLAY_FILE");
 
     let base_dir = match __lb_opt_env_path("LEAN_BRIDGE_BASE_DIR") {
         ::std::option::Option::Some(v) => v,
@@ -1240,48 +1241,72 @@ fn lean_bridge_conformance() {
         }
     };
 
-    let mut harness_cfg = ::lean_bridge_runtime::harness::HarnessConfig::new(
-        __LB_TARGET_ID,
-        &run_id,
-        __LB_IR_DIGEST,
-        cases_path,
-    );
-"#,
-    );
-    let _ = writeln!(
-        out,
-        "    harness_cfg.required_event_tags = ::std::vec![{}];",
-        tags_literal.join(", ")
-    );
-    out.push_str(
-        r#"    harness_cfg.proptest_cases = proptest_cases;
-    harness_cfg.max_rejects = max_rejects;
-    harness_cfg.max_shrink_iters = max_shrink_iters;
-    harness_cfg.seed = seed;
-    harness_cfg.artifact_dir = artifact_dir.clone();
-    harness_cfg.dependency_versions.insert(
+    let mut dep_versions = ::std::collections::BTreeMap::new();
+    dep_versions.insert(
         env!("CARGO_PKG_NAME").to_owned(),
         env!("CARGO_PKG_VERSION").to_owned(),
     );
     if let ::std::result::Result::Ok(v) = ::std::env::var("LEAN_BRIDGE_PROPTEST_VERSION") {
         if !v.trim().is_empty() {
-            harness_cfg.dependency_versions.insert("proptest".to_owned(), v);
+            dep_versions.insert("proptest".to_owned(), v);
         }
     }
     if let ::std::result::Result::Ok(v) = ::std::env::var("LEAN_BRIDGE_LEAN_VERSION") {
         if !v.trim().is_empty() {
-            harness_cfg.dependency_versions.insert("lean".to_owned(), v);
+            dep_versions.insert("lean".to_owned(), v);
         }
     }
 
-    let strategy = (state_strategy(), event_strategy());
-    let report = ::lean_bridge_runtime::harness::run_harness(
-        &harness_cfg,
-        &__LbCodec,
-        &mut oracle,
-        strategy,
-        __lb_transition,
+    let report = match replay_file {
+        ::std::option::Option::Some(replay_path) => {
+            let mut replay_cfg = ::lean_bridge_runtime::harness::ReplayConfig::new(
+                __LB_TARGET_ID,
+                &run_id,
+                __LB_IR_DIGEST,
+                replay_path,
+            );
+            replay_cfg.fallback_seed = seed;
+            replay_cfg.artifact_dir = artifact_dir.clone();
+            replay_cfg.dependency_versions = dep_versions;
+            ::lean_bridge_runtime::harness::run_replay(
+                &replay_cfg,
+                &__LbCodec,
+                &mut oracle,
+                __lb_transition,
+            )
+        }
+        ::std::option::Option::None => {
+            let mut harness_cfg = ::lean_bridge_runtime::harness::HarnessConfig::new(
+                __LB_TARGET_ID,
+                &run_id,
+                __LB_IR_DIGEST,
+                cases_path,
+            );
+"#,
     );
+    let _ = writeln!(
+        out,
+        "            harness_cfg.required_event_tags = ::std::vec![{}];",
+        tags_literal.join(", ")
+    );
+    out.push_str(
+        r#"            harness_cfg.proptest_cases = proptest_cases;
+            harness_cfg.max_rejects = max_rejects;
+            harness_cfg.max_shrink_iters = max_shrink_iters;
+            harness_cfg.seed = seed;
+            harness_cfg.artifact_dir = artifact_dir.clone();
+            harness_cfg.dependency_versions = dep_versions;
+
+            let strategy = (state_strategy(), event_strategy());
+            ::lean_bridge_runtime::harness::run_harness(
+                &harness_cfg,
+                &__LbCodec,
+                &mut oracle,
+                strategy,
+                __lb_transition,
+            )
+        }
+    };
 
     if report.exit_code != ::lean_bridge_runtime::oracle::ExitCode::Success {
         let _ = oracle.shutdown();
@@ -1417,6 +1442,8 @@ mod tests {
         assert!(src.contains("::proptest::strategy::Union::new(__lb_variants)"));
         assert!(src.contains("0u8..=3u8"));
         assert!(src.contains("::proptest::sample::select(::std::vec![0u8, 1u8, 2u8, 3u8])"));
+        assert!(src.contains("LEAN_BRIDGE_REPLAY_FILE"));
+        assert!(src.contains("::lean_bridge_runtime::harness::run_replay"));
         assert!(!src.contains("/Volumes/"));
     }
 

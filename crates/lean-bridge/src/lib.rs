@@ -8,6 +8,7 @@ pub mod ident;
 pub mod init;
 pub mod ir;
 pub mod lean_gen;
+pub mod replay;
 pub mod sync;
 pub mod sync_engine;
 pub mod test_gen;
@@ -18,6 +19,7 @@ use crate::config::ConfigError;
 use crate::extract::ExtractError;
 use crate::gen_tests::{run_gen_tests, GenTestsError, GenTestsOptions};
 use crate::init::{run_init, InitError, InitOptions};
+use crate::replay::{run_replay, ReplayOptions};
 use crate::sync::{run_sync, SyncError, SyncOptions};
 use crate::verify::{run_verify, VerifyFormat, VerifyOptions};
 use clap::{error::ErrorKind, Parser, Subcommand};
@@ -80,6 +82,18 @@ pub enum Commands {
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
     },
+    /// Replay a saved counterexample `case.json` against the current target & spec.
+    Replay {
+        /// Path to a saved `case.json` artifact produced by `verify` or `replay`.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Output format (`human` or `json`).
+        #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
+        format: VerifyFormat,
+        /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+    },
     /// Print CLI version.
     Version,
     /// Print CLI and phase status information.
@@ -107,6 +121,8 @@ pub enum CliError {
     GenTests(#[from] GenTestsError),
     #[error("{message}")]
     VerifyFailure { code: ExitCode, message: String },
+    #[error("{message}")]
+    ReplayFailure { code: ExitCode, message: String },
 }
 
 /// Complete CLI invocation response preserving exact stdout, stderr, and exit code.
@@ -128,7 +144,7 @@ impl CliError {
             Self::Extract(e) => e.exit_code(),
             Self::Sync(e) => e.exit_code(),
             Self::GenTests(e) => e.exit_code(),
-            Self::VerifyFailure { code, .. } => *code,
+            Self::VerifyFailure { code, .. } | Self::ReplayFailure { code, .. } => *code,
         }
     }
 }
@@ -197,6 +213,24 @@ where
         };
     }
 
+    if let Commands::Replay {
+        file,
+        format,
+        config,
+    } = cli.command
+    {
+        let out = run_replay(&ReplayOptions {
+            case_file: file,
+            config_path: config,
+            format,
+        });
+        return CliResponse {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        };
+    }
+
     match run_parsed_non_verify(cli.command) {
         Ok(stdout) => CliResponse {
             exit_code: ExitCode::Success,
@@ -251,6 +285,31 @@ where
         };
     }
 
+    if let Commands::Replay {
+        file,
+        format,
+        config,
+    } = cli.command
+    {
+        let out = run_replay(&ReplayOptions {
+            case_file: file,
+            config_path: config,
+            format,
+        });
+        return if out.exit_code == ExitCode::Success {
+            Ok(out.stdout)
+        } else {
+            Err(CliError::ReplayFailure {
+                code: out.exit_code,
+                message: if out.stdout.is_empty() {
+                    out.stderr
+                } else {
+                    out.stdout
+                },
+            })
+        };
+    }
+
     run_parsed_non_verify(cli.command)
 }
 
@@ -258,7 +317,7 @@ fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
     match command {
         Commands::Version => Ok(format!("lean-bridge {}", env!("CARGO_PKG_VERSION"))),
         Commands::Info => Ok(format!(
-            "lean-bridge {} (Phase 1 P1-1..P1-6a: config, cargo metadata, init, AST extractor, IR, sync, oracle/codecs, harness, gen-tests, verify)",
+            "lean-bridge {} (Phase 1 P1-1..P1-6b: config, cargo metadata, init, AST extractor, IR, sync, oracle/codecs, harness, gen-tests, verify, replay)",
             env!("CARGO_PKG_VERSION")
         )),
         Commands::Init { lean_version, dir } => {
@@ -282,7 +341,7 @@ fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
             })?;
             Ok(outcome.summary)
         }
-        Commands::Verify { .. } => unreachable!("handled by caller"),
+        Commands::Verify { .. } | Commands::Replay { .. } => unreachable!("handled by caller"),
     }
 }
 

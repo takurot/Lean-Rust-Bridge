@@ -3,10 +3,12 @@
 use crate::cases::{load_regression_cases_from_file, LoadedRegressionCase};
 use crate::oracle::{CheckOutcome, ExitCode, OracleClient, OracleError};
 use crate::record::{
-    build_dependency_versions, case_json_path, completion_json_path, validate_non_empty_digest,
-    validate_safe_artifact_id, write_json_atomic, CaseInput, CaseStage, CompletionRecord,
-    CounterexampleRecord, HarnessFailureCode, RecordedActual, ResultCounts, RECORD_SCHEMA_VERSION,
+    build_dependency_versions, case_json_path, completion_json_path, load_counterexample_record,
+    validate_non_empty_digest, validate_safe_artifact_id, write_json_atomic, CaseInput, CaseStage,
+    CompletionRecord, CounterexampleRecord, HarnessFailureCode, RecordedActual, ResultCounts,
+    RECORD_SCHEMA_VERSION,
 };
+use crate::strict_json::parse_strict;
 use crate::value::{
     compare_outcome, CanonicalResult, ConformanceComparison, ToCanonicalResult, ToCanonicalValue,
 };
@@ -122,7 +124,39 @@ impl HarnessConfig {
     }
 }
 
-/// Final outcome and written artifact paths returned by [`run_harness`].
+/// Configuration for single-case [`run_replay`].
+#[derive(Debug, Clone)]
+pub struct ReplayConfig {
+    pub target_id: String,
+    pub run_id: String,
+    pub ir_digest: String,
+    pub case_path: PathBuf,
+    pub fallback_seed: u64,
+    pub artifact_dir: PathBuf,
+    pub dependency_versions: BTreeMap<String, String>,
+}
+
+impl ReplayConfig {
+    /// Creates a replay config targeting `case_path`.
+    pub fn new(
+        target_id: impl Into<String>,
+        run_id: impl Into<String>,
+        ir_digest: impl Into<String>,
+        case_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            target_id: target_id.into(),
+            run_id: run_id.into(),
+            ir_digest: ir_digest.into(),
+            case_path: case_path.into(),
+            fallback_seed: 0,
+            artifact_dir: PathBuf::from("target/lean-bridge"),
+            dependency_versions: BTreeMap::new(),
+        }
+    }
+}
+
+/// Final outcome and written artifact paths returned by [`run_harness`] and [`run_replay`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HarnessReport {
     pub exit_code: ExitCode,
@@ -198,12 +232,41 @@ fn finalize_run(
     config: &HarnessConfig,
     started_at: Instant,
     counters: RunCounters,
+    exit_code: ExitCode,
+    counterexample: Option<CounterexampleRecord>,
+    diagnostic: String,
+) -> HarnessReport {
+    finalize_run_inner(
+        &config.target_id,
+        &config.run_id,
+        &config.ir_digest,
+        &config.artifact_dir,
+        config.seed,
+        "ChaCha".to_owned(),
+        started_at,
+        counters,
+        exit_code,
+        counterexample,
+        diagnostic,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_run_inner(
+    target_id: &str,
+    run_id: &str,
+    ir_digest: &str,
+    artifact_dir: &std::path::Path,
+    seed: u64,
+    rng_algorithm: String,
+    started_at: Instant,
+    counters: RunCounters,
     mut exit_code: ExitCode,
     counterexample: Option<CounterexampleRecord>,
     mut diagnostic: String,
 ) -> HarnessReport {
     let case_path_target = match counterexample {
-        Some(ref record) => match case_json_path(&config.artifact_dir, &config.run_id) {
+        Some(ref record) => match case_json_path(artifact_dir, run_id) {
             Ok(p) => {
                 if let Err(err) = write_json_atomic(&p, record) {
                     exit_code = ExitCode::RuntimeOrIpcError;
@@ -225,9 +288,9 @@ fn finalize_run(
     let failure_code = counterexample.as_ref().map(|c| c.failure_code);
     let completion = CompletionRecord {
         schema_version: RECORD_SCHEMA_VERSION,
-        target_id: config.target_id.clone(),
-        run_id: config.run_id.clone(),
-        ir_digest: config.ir_digest.clone(),
+        target_id: target_id.to_owned(),
+        run_id: run_id.to_owned(),
+        ir_digest: ir_digest.to_owned(),
         exit_code: exit_code.as_i32(),
         passed: exit_code == ExitCode::Success,
         fixture_cases_executed: counters.fixture_cases_executed,
@@ -236,15 +299,15 @@ fn finalize_run(
         event_counts: counters.event_counts,
         result_counts: counters.result_counts,
         duration_ms: started_at.elapsed().as_millis() as u64,
-        seed: config.seed,
-        rng_algorithm: "ChaCha".to_owned(),
+        seed,
+        rng_algorithm,
         failure_code,
         case_file: case_path_target
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
     };
 
-    let completion_path = match completion_json_path(&config.artifact_dir, &config.run_id) {
+    let completion_path = match completion_json_path(artifact_dir, run_id) {
         Ok(p) => match write_json_atomic(&p, &completion) {
             Ok(()) => Some(p),
             Err(err) => {
@@ -752,6 +815,307 @@ where
         None,
         "all regression fixtures and proptest cases passed".to_owned(),
     )
+}
+
+/// Replays a single saved counterexample (`case.json`) without implicit IR conversion.
+pub fn run_replay<C, O, F>(
+    config: &ReplayConfig,
+    codec: &C,
+    oracle: &mut O,
+    step_fn: F,
+) -> HarnessReport
+where
+    C: BridgeCodec,
+    O: OracleSession,
+    F: Fn(C::State, C::Event) -> C::Output,
+{
+    let started_at = Instant::now();
+    if let Err(err) = validate_safe_artifact_id("target_id", &config.target_id)
+        .and_then(|()| validate_safe_artifact_id("run_id", &config.run_id))
+        .and_then(|()| validate_non_empty_digest(&config.ir_digest))
+    {
+        return HarnessReport {
+            exit_code: ExitCode::ConfigOrSyntaxError,
+            completion: None,
+            counterexample: None,
+            case_path: None,
+            completion_path: None,
+            diagnostic: err.to_string(),
+        };
+    }
+
+    let counters = RunCounters::default();
+    let saved = match load_counterexample_record(&config.case_path) {
+        Ok(rec) => rec,
+        Err(err) => {
+            return finalize_run_inner(
+                &config.target_id,
+                &config.run_id,
+                &config.ir_digest,
+                &config.artifact_dir,
+                config.fallback_seed,
+                "ChaCha".to_owned(),
+                started_at,
+                counters,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                format!("failed to load saved counterexample: {err}"),
+            );
+        }
+    };
+
+    let mut counters = counters;
+    let seed = saved.seed;
+    let rng_algorithm = saved.rng_algorithm.clone();
+
+    let finalize_with_saved = |counters: RunCounters,
+                               exit_code: ExitCode,
+                               counterexample: Option<CounterexampleRecord>,
+                               diagnostic: String| {
+        finalize_run_inner(
+            &config.target_id,
+            &config.run_id,
+            &config.ir_digest,
+            &config.artifact_dir,
+            seed,
+            rng_algorithm.clone(),
+            started_at,
+            counters,
+            exit_code,
+            counterexample,
+            diagnostic,
+        )
+    };
+
+    if saved.target_id != config.target_id {
+        return finalize_with_saved(
+            counters,
+            ExitCode::ConfigOrSyntaxError,
+            None,
+            format!(
+                "counterexample target_id '{}' does not match configured target '{}'",
+                saved.target_id, config.target_id
+            ),
+        );
+    }
+    if saved.ir_digest != config.ir_digest {
+        return finalize_with_saved(
+            counters,
+            ExitCode::ConfigOrSyntaxError,
+            None,
+            format!(
+                "counterexample ir_digest '{}' does not match current '{}'; implicit conversion is disabled",
+                saved.ir_digest, config.ir_digest
+            ),
+        );
+    }
+    if (saved.stage == CaseStage::Fixtures
+        || saved.failure_code == HarnessFailureCode::FixtureModelMismatch)
+        && saved.fixture_expected.is_none()
+    {
+        return finalize_with_saved(
+            counters,
+            ExitCode::ConfigOrSyntaxError,
+            None,
+            "fixture counterexample missing required `fixture_expected` field".to_owned(),
+        );
+    }
+
+    let wire_state: C::WireState = match decode_strict_json_value(&saved.shrunk_input.state) {
+        Ok(w) => w,
+        Err(reason) => {
+            return finalize_with_saved(
+                counters,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                format!("saved input state schema mismatch: {reason}"),
+            );
+        }
+    };
+    let wire_event: C::WireEvent = match decode_strict_json_value(&saved.shrunk_input.event) {
+        Ok(w) => w,
+        Err(reason) => {
+            return finalize_with_saved(
+                counters,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                format!("saved input event schema mismatch: {reason}"),
+            );
+        }
+    };
+    let fix_can: Option<CanonicalResult> = match &saved.fixture_expected {
+        Some(val) => match decode_strict_json_value::<C::WireResult>(val) {
+            Ok(w) => Some(w.to_canonical_result()),
+            Err(reason) => {
+                return finalize_with_saved(
+                    counters,
+                    ExitCode::ConfigOrSyntaxError,
+                    None,
+                    format!("saved fixture_expected schema mismatch: {reason}"),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let state = match codec.decode_state(&wire_state) {
+        Ok(s) => s,
+        Err(reason) => {
+            return finalize_with_saved(
+                counters,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                format!("saved state decode error: {reason}"),
+            );
+        }
+    };
+    let event = match codec.decode_event(&wire_event) {
+        Ok(e) => e,
+        Err(reason) => {
+            return finalize_with_saved(
+                counters,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                format!("saved event decode error: {reason}"),
+            );
+        }
+    };
+
+    match oracle.validate(&wire_state) {
+        Ok(true) => {}
+        Ok(false) => {
+            return finalize_with_saved(
+                counters,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                "saved counterexample state fails oracle invariant `inv`".to_owned(),
+            );
+        }
+        Err(err) => {
+            return finalize_with_saved(counters, err.exit_code(), None, err.to_string());
+        }
+    }
+
+    match saved.stage {
+        CaseStage::Fixtures => counters.fixture_cases_executed = 1,
+        CaseStage::Proptest => counters.random_valid_cases_executed = 1,
+    }
+    let tag = codec.event_tag(&wire_event).to_owned();
+    *counters.event_counts.entry(tag).or_insert(0) += 1;
+
+    let canonical_shrunk = make_case_input(&wire_state, &wire_event);
+    let fix_can_json = fix_can.as_ref().map(CanonicalResult::to_json_value);
+
+    let build_replay_case = |failure_code: HarnessFailureCode,
+                             expected: Option<serde_json::Value>,
+                             actual: RecordedActual,
+                             invariant_passed: bool,
+                             postcondition_passed: bool| {
+        CounterexampleRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            target_id: config.target_id.clone(),
+            run_id: config.run_id.clone(),
+            ir_digest: config.ir_digest.clone(),
+            stage: saved.stage,
+            failure_code,
+            original_input: saved.original_input.clone(),
+            shrunk_input: canonical_shrunk.clone(),
+            shrink_steps: saved.shrink_steps,
+            expected,
+            fixture_expected: fix_can_json.clone(),
+            actual,
+            invariant_passed,
+            postcondition_passed,
+            seed: saved.seed,
+            rng_algorithm: saved.rng_algorithm.clone(),
+            dependency_versions: build_dependency_versions(&config.dependency_versions),
+        }
+    };
+
+    match catch_unwind(AssertUnwindSafe(|| step_fn(state, event))) {
+        Err(payload) => {
+            counters.result_counts.panic += 1;
+            let msg = extract_panic_message(payload);
+            let rec = build_replay_case(
+                HarnessFailureCode::RustPanic,
+                None,
+                RecordedActual::panic(msg),
+                false,
+                false,
+            );
+            finalize_with_saved(
+                counters,
+                ExitCode::ConformanceFailure,
+                Some(rec),
+                "replayed counterexample panicked".to_owned(),
+            )
+        }
+        Ok(output) => {
+            let rust_wire = codec.encode_output(&output);
+            let rust_can = rust_wire.to_canonical_result();
+            match rust_can {
+                CanonicalResult::Ok(_) => counters.result_counts.ok += 1,
+                CanonicalResult::Err(_) => counters.result_counts.err += 1,
+            }
+
+            let outcome = match oracle.check(&wire_state, &wire_event, &rust_wire) {
+                Ok(out) => out,
+                Err(err) => {
+                    return finalize_with_saved(counters, err.exit_code(), None, err.to_string());
+                }
+            };
+            let lean_can = outcome.expected.to_canonical_result();
+
+            if let Some(ref fc) = fix_can {
+                if lean_can != *fc {
+                    let rec = build_replay_case(
+                        HarnessFailureCode::FixtureModelMismatch,
+                        Some(lean_can.to_json_value()),
+                        RecordedActual::from_canonical_result(&rust_can),
+                        outcome.actual_valid,
+                        outcome.post,
+                    );
+                    return finalize_with_saved(
+                        counters,
+                        ExitCode::ConformanceFailure,
+                        Some(rec),
+                        "replayed fixture independent expected disagrees with Lean model"
+                            .to_owned(),
+                    );
+                }
+            }
+
+            match compare_outcome(&lean_can, &rust_can, outcome.actual_valid, outcome.post) {
+                ConformanceComparison::Mismatch(m) => {
+                    let code: HarnessFailureCode = m.code.into();
+                    let rec = build_replay_case(
+                        code,
+                        Some(lean_can.to_json_value()),
+                        RecordedActual::from_canonical_result(&rust_can),
+                        outcome.actual_valid,
+                        outcome.post,
+                    );
+                    finalize_with_saved(
+                        counters,
+                        ExitCode::ConformanceFailure,
+                        Some(rec),
+                        format!("replayed counterexample failed conformance: {code}"),
+                    )
+                }
+                ConformanceComparison::Match => finalize_with_saved(
+                    counters,
+                    ExitCode::Success,
+                    None,
+                    "replayed counterexample passed conformance".to_owned(),
+                ),
+            }
+        }
+    }
+}
+
+fn decode_strict_json_value<T: DeserializeOwned>(val: &serde_json::Value) -> Result<T, String> {
+    let serialized = serde_json::to_string(val).map_err(|e| e.to_string())?;
+    parse_strict::<T>(&serialized).map_err(|e| e.to_string())
 }
 
 fn build_counterexample(
@@ -1449,5 +1813,199 @@ mod tests {
         );
         assert_eq!(rep_p3.exit_code, ExitCode::RuntimeOrIpcError);
         assert!(rep_p3.completion_path.is_some());
+    }
+
+    #[test]
+    fn run_replay_covers_reproduction_resolution_exit4_validation_and_ipc_errors() {
+        let tmp = TestTempDir::new("p1-6b-run-replay");
+        let base_case = CounterexampleRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            target_id: "Counter".to_owned(),
+            run_id: "orig-1".to_owned(),
+            ir_digest: "digest-v1".to_owned(),
+            stage: CaseStage::Proptest,
+            failure_code: HarnessFailureCode::ResultTagMismatch,
+            original_input: CaseInput {
+                state: serde_json::json!({"count":"3"}),
+                event: serde_json::json!({"tag":"Inc"}),
+            },
+            shrunk_input: CaseInput {
+                state: serde_json::json!({"count":"3"}),
+                event: serde_json::json!({"tag":"Inc"}),
+            },
+            shrink_steps: 2,
+            expected: Some(serde_json::json!({"err":{"tag":"Full"}})),
+            fixture_expected: None,
+            actual: RecordedActual::Ok(serde_json::json!({"count":"0"})),
+            invariant_passed: true,
+            postcondition_passed: false,
+            seed: 777,
+            rng_algorithm: "ChaCha".to_owned(),
+            dependency_versions: build_dependency_versions(&BTreeMap::new()),
+        };
+
+        let case_path = tmp.path().join("saved_case.json");
+        write_json_atomic(&case_path, &base_case).unwrap();
+
+        let make_cfg = |run_id: &str, ir: &str, path: &PathBuf| {
+            let mut c = ReplayConfig::new("Counter", run_id, ir, path);
+            c.fallback_seed = 99;
+            c.artifact_dir = tmp.path().join("artifacts");
+            c
+        };
+
+        // 1. Same failure classification reproduced (Exit 3, preserves seed/stage/shrink_steps)
+        let mut oracle = MockOracle::healthy(3);
+        let rep_tag = run_replay(
+            &make_cfg("replay-tag", "digest-v1", &case_path),
+            &CounterCodec,
+            &mut oracle,
+            |s, e| match e {
+                DomainEvent::Inc if s.count < 3 => Ok(DomainState { count: s.count + 1 }),
+                DomainEvent::Inc => Ok(DomainState { count: 0 }),
+                DomainEvent::Dec if s.count > 0 => Ok(DomainState { count: s.count - 1 }),
+                DomainEvent::Dec => Err(DomainError::Empty),
+            },
+        );
+        assert_eq!(rep_tag.exit_code, ExitCode::ConformanceFailure);
+        let rec_tag = rep_tag.counterexample.as_ref().unwrap();
+        assert_eq!(rec_tag.failure_code, HarnessFailureCode::ResultTagMismatch);
+        assert_eq!(rec_tag.seed, 777);
+        assert_eq!(rec_tag.stage, CaseStage::Proptest);
+        assert_eq!(rec_tag.shrink_steps, 2);
+
+        // 2. Resolved -> Exit 0, no case.json, completion preserves seed=777 & random_valid=1
+        let rep_ok = run_replay(
+            &make_cfg("replay-ok", "digest-v1", &case_path),
+            &CounterCodec,
+            &mut oracle,
+            healthy_step,
+        );
+        assert_eq!(rep_ok.exit_code, ExitCode::Success);
+        assert!(rep_ok.case_path.is_none());
+        let comp_ok = verify_completion_record(
+            rep_ok.completion_path.as_ref().unwrap(),
+            "Counter",
+            "replay-ok",
+            "digest-v1",
+        )
+        .unwrap();
+        assert_eq!(comp_ok.seed, 777);
+        assert_eq!(comp_ok.random_valid_cases_executed, 1);
+        assert_eq!(comp_ok.fixture_cases_executed, 0);
+
+        // 3. Panic reproduction -> Exit 3 with expected=None
+        let rep_panic = run_replay(
+            &make_cfg("replay-panic", "digest-v1", &case_path),
+            &CounterCodec,
+            &mut oracle,
+            |_s, _e| panic!("boom"),
+        );
+        assert_eq!(rep_panic.exit_code, ExitCode::ConformanceFailure);
+        let rec_panic = rep_panic.counterexample.as_ref().unwrap();
+        assert_eq!(rec_panic.failure_code, HarnessFailureCode::RustPanic);
+        assert_eq!(rec_panic.expected, None);
+        assert!(!rec_panic.invariant_passed);
+
+        // 4. FixtureModelMismatch reproduced & tampered missing fixture_expected -> Exit 4
+        let mut fix_case = base_case.clone();
+        fix_case.stage = CaseStage::Fixtures;
+        fix_case.failure_code = HarnessFailureCode::FixtureModelMismatch;
+        fix_case.shrunk_input.state = serde_json::json!({"count":"0"});
+        fix_case.fixture_expected = Some(serde_json::json!({"ok":{"count":"2"}}));
+        let fix_path = tmp.path().join("fix_case.json");
+        write_json_atomic(&fix_path, &fix_case).unwrap();
+        let rep_fix = run_replay(
+            &make_cfg("replay-fix", "digest-v1", &fix_path),
+            &CounterCodec,
+            &mut oracle,
+            healthy_step,
+        );
+        assert_eq!(rep_fix.exit_code, ExitCode::ConformanceFailure);
+        assert_eq!(
+            rep_fix.counterexample.as_ref().unwrap().failure_code,
+            HarnessFailureCode::FixtureModelMismatch
+        );
+        assert_eq!(
+            rep_fix.completion.as_ref().unwrap().fixture_cases_executed,
+            1
+        );
+
+        fix_case.fixture_expected = None;
+        write_json_atomic(&fix_path, &fix_case).unwrap();
+        assert_eq!(
+            run_replay(
+                &make_cfg("replay-tampered", "digest-v1", &fix_path),
+                &CounterCodec,
+                &mut oracle,
+                healthy_step,
+            )
+            .exit_code,
+            ExitCode::ConfigOrSyntaxError
+        );
+
+        // 5. IR digest mismatch, target mismatch, missing file, inv=false -> Exit 4; unsafe run_id -> Exit 4 no disk
+        assert_eq!(
+            run_replay(
+                &make_cfg("replay-ir", "digest-v2", &case_path),
+                &CounterCodec,
+                &mut oracle,
+                healthy_step,
+            )
+            .exit_code,
+            ExitCode::ConfigOrSyntaxError
+        );
+        let mut bad_target_cfg = make_cfg("replay-tgt", "digest-v1", &case_path);
+        bad_target_cfg.target_id = "Other".to_owned();
+        assert_eq!(
+            run_replay(&bad_target_cfg, &CounterCodec, &mut oracle, healthy_step).exit_code,
+            ExitCode::ConfigOrSyntaxError
+        );
+        let rep_missing = run_replay(
+            &make_cfg("replay-missing", "digest-v1", &tmp.path().join("nope.json")),
+            &CounterCodec,
+            &mut oracle,
+            healthy_step,
+        );
+        assert_eq!(rep_missing.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert_eq!(rep_missing.completion.as_ref().unwrap().seed, 99);
+
+        let mut inv_bad_case = base_case;
+        inv_bad_case.shrunk_input.state = serde_json::json!({"count":"9"});
+        let inv_bad_path = tmp.path().join("inv_bad.json");
+        write_json_atomic(&inv_bad_path, &inv_bad_case).unwrap();
+        assert_eq!(
+            run_replay(
+                &make_cfg("replay-inv", "digest-v1", &inv_bad_path),
+                &CounterCodec,
+                &mut oracle,
+                healthy_step,
+            )
+            .exit_code,
+            ExitCode::ConfigOrSyntaxError
+        );
+
+        let unsafe_rep = run_replay(
+            &make_cfg("../bad", "digest-v1", &case_path),
+            &CounterCodec,
+            &mut oracle,
+            healthy_step,
+        );
+        assert_eq!(unsafe_rep.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert!(unsafe_rep.completion_path.is_none());
+
+        // 6. Oracle IPC failure -> Exit 6
+        let mut fail_oracle = MockOracle::healthy(3);
+        fail_oracle.fail_check_at = Some(1);
+        assert_eq!(
+            run_replay(
+                &make_cfg("replay-ipc", "digest-v1", &case_path),
+                &CounterCodec,
+                &mut fail_oracle,
+                healthy_step,
+            )
+            .exit_code,
+            ExitCode::RuntimeOrIpcError
+        );
     }
 }
