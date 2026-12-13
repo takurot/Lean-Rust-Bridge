@@ -266,31 +266,8 @@ CI note: Running plain `cargo test` without an oracle configured will fail `lean
 mod tests {
     use super::*;
     use crate::config::LoadedConfig;
+    use lean_bridge_runtime::test_support::TestTempDir;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static SEQ: AtomicUsize = AtomicUsize::new(1);
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let root = PathBuf::from("/Volumes/Storage/private/lean-rust-bridge-tmp");
-            fs::create_dir_all(&root).unwrap();
-            let dir = root.join(format!(
-                "p1-1-init-{name}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn normalizes_exact_lean_versions_and_rejects_floating_or_whitespace() {
@@ -321,13 +298,13 @@ mod tests {
 
     #[test]
     fn init_creates_valid_starter_files_protects_cargo_toml_and_reports_guidance() {
-        let tmp = TempDir::new("happy");
-        let cargo_toml = tmp.0.join("Cargo.toml");
+        let tmp = TestTempDir::new("p1-1-init-happy");
+        let cargo_toml = tmp.path().join("Cargo.toml");
         let original_cargo = "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n";
         fs::write(&cargo_toml, original_cargo).unwrap();
 
         let out = run_init(&InitOptions {
-            project_dir: tmp.0.clone(),
+            project_dir: tmp.path().to_path_buf(),
             lean_version: "4.34.1".to_owned(),
         })
         .unwrap();
@@ -336,14 +313,14 @@ mod tests {
         assert_eq!(out.created_files.len(), 3);
         assert_eq!(fs::read_to_string(&cargo_toml).unwrap(), original_cargo);
         assert_eq!(
-            fs::read_to_string(tmp.0.join("spec/lean-toolchain")).unwrap(),
+            fs::read_to_string(tmp.path().join("spec/lean-toolchain")).unwrap(),
             "leanprover/lean4:v4.34.1\n"
         );
-        let lakefile = fs::read_to_string(tmp.0.join("spec/lakefile.toml")).unwrap();
+        let lakefile = fs::read_to_string(tmp.path().join("spec/lakefile.toml")).unwrap();
         assert!(lakefile.contains("supportInterpreter = true"));
         assert!(lakefile.contains("Generated.Audit"));
 
-        let loaded = LoadedConfig::load_from_file(&tmp.0.join("lean-bridge.toml")).unwrap();
+        let loaded = LoadedConfig::load_from_file(&tmp.path().join("lean-bridge.toml")).unwrap();
         assert_eq!(loaded.config.target.id, "Counter");
 
         assert!(out.guidance.contains("[dev-dependencies]"));
@@ -358,7 +335,8 @@ mod tests {
     #[test]
     fn init_aborts_on_existing_files_broken_symlinks_or_file_at_spec_without_partial_writes() {
         // Missing project dir -> InvalidProjectDir
-        let missing = TempDir::new("missing-base").0.join("does-not-exist");
+        let missing_base = TestTempDir::new("p1-1-init-missing-base");
+        let missing = missing_base.path().join("does-not-exist");
         let err = run_init(&InitOptions {
             project_dir: missing,
             lean_version: "4.34.1".into(),
@@ -367,57 +345,57 @@ mod tests {
         assert!(matches!(err, InitError::InvalidProjectDir(_)));
 
         // Pre-existing lean-bridge.toml -> AlreadyExists
-        let t1 = TempDir::new("exists-cfg");
-        fs::write(t1.0.join("lean-bridge.toml"), "existing").unwrap();
+        let t1 = TestTempDir::new("p1-1-init-exists-cfg");
+        fs::write(t1.path().join("lean-bridge.toml"), "existing").unwrap();
         let err = run_init(&InitOptions {
-            project_dir: t1.0.clone(),
+            project_dir: t1.path().to_path_buf(),
             lean_version: "4.34.1".into(),
         })
         .unwrap_err();
         assert!(matches!(err, InitError::AlreadyExists(_)));
         assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
-        assert!(!t1.0.join("spec").exists());
+        assert!(!t1.path().join("spec").exists());
 
         // File at `spec` -> InvalidProjectDir
-        let t2 = TempDir::new("spec-is-file");
-        fs::write(t2.0.join("spec"), "not a dir").unwrap();
+        let t2 = TestTempDir::new("p1-1-init-spec-is-file");
+        fs::write(t2.path().join("spec"), "not a dir").unwrap();
         let err = run_init(&InitOptions {
-            project_dir: t2.0.clone(),
+            project_dir: t2.path().to_path_buf(),
             lean_version: "4.34.1".into(),
         })
         .unwrap_err();
         assert!(matches!(err, InitError::InvalidProjectDir(_)));
         assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
-        assert!(!t2.0.join("lean-bridge.toml").exists());
+        assert!(!t2.path().join("lean-bridge.toml").exists());
 
         // Pre-existing spec/lakefile.toml -> AlreadyExists
-        let t3 = TempDir::new("exists-lakefile");
-        fs::create_dir_all(t3.0.join("spec")).unwrap();
-        fs::write(t3.0.join("spec/lakefile.toml"), "existing").unwrap();
+        let t3 = TestTempDir::new("p1-1-init-exists-lakefile");
+        fs::create_dir_all(t3.path().join("spec")).unwrap();
+        fs::write(t3.path().join("spec/lakefile.toml"), "existing").unwrap();
         let err = run_init(&InitOptions {
-            project_dir: t3.0.clone(),
+            project_dir: t3.path().to_path_buf(),
             lean_version: "4.34.1".into(),
         })
         .unwrap_err();
         assert!(matches!(err, InitError::AlreadyExists(_)));
         assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
-        assert!(!t3.0.join("lean-bridge.toml").exists());
-        assert!(!t3.0.join("spec/lean-toolchain").exists());
+        assert!(!t3.path().join("lean-bridge.toml").exists());
+        assert!(!t3.path().join("spec/lean-toolchain").exists());
 
         // Broken symlink at lean-bridge.toml -> AlreadyExists
         #[cfg(unix)]
         {
-            let t4 = TempDir::new("broken-symlink");
-            std::os::unix::fs::symlink("/nonexistent/target", t4.0.join("lean-bridge.toml"))
+            let t4 = TestTempDir::new("p1-1-init-broken-symlink");
+            std::os::unix::fs::symlink("/nonexistent/target", t4.path().join("lean-bridge.toml"))
                 .unwrap();
             let err = run_init(&InitOptions {
-                project_dir: t4.0.clone(),
+                project_dir: t4.path().to_path_buf(),
                 lean_version: "4.34.1".into(),
             })
             .unwrap_err();
             assert!(matches!(err, InitError::AlreadyExists(_)));
             assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
-            assert!(!t4.0.join("spec").exists());
+            assert!(!t4.path().join("spec").exists());
         }
     }
 }

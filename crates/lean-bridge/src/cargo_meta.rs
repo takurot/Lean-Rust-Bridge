@@ -164,31 +164,8 @@ fn normalize_path_for_match(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lean_bridge_runtime::test_support::TestTempDir;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    static SEQ: AtomicUsize = AtomicUsize::new(1);
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let root = PathBuf::from("/Volumes/Storage/private/lean-rust-bridge-tmp");
-            fs::create_dir_all(&root).unwrap();
-            let dir = root.join(format!(
-                "p1-1-meta-{name}-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
 
     #[test]
     fn parses_standard_hyphenated_custom_rlib_and_rejects_non_lib_or_virtual() {
@@ -273,24 +250,24 @@ mod tests {
         assert_eq!(info.package_name, "counter-poc");
         assert_eq!(info.lib_name, "counter_poc");
 
-        let tmp = TempDir::new("errors");
-        let miss = resolve_cargo_lib(&tmp.0.join("Cargo.toml")).unwrap_err();
+        let tmp = TestTempDir::new("p1-1-meta-errors");
+        let miss = resolve_cargo_lib(&tmp.path().join("Cargo.toml")).unwrap_err();
         assert_eq!(miss.exit_code(), ExitCode::ConfigOrSyntaxError);
 
-        let broken = tmp.0.join("Cargo.toml");
+        let broken = tmp.path().join("Cargo.toml");
         fs::write(&broken, "not valid toml [[[").unwrap();
         let broken_err = resolve_cargo_lib(&broken).unwrap_err();
         assert_eq!(broken_err.exit_code(), ExitCode::ConfigOrSyntaxError);
         assert!(matches!(broken_err, CargoMetaError::InvalidManifest { .. }));
 
-        let valid_toml = tmp.0.join("OkCargo.toml");
+        let valid_toml = tmp.path().join("OkCargo.toml");
         fs::write(&valid_toml, "[package]\nname=\"x\"\nversion=\"0.1.0\"\n").unwrap();
         let spawn_err =
             resolve_cargo_lib_with(OsStr::new("/nonexistent/cargo-bin-xyz"), &valid_toml)
                 .unwrap_err();
         assert_eq!(spawn_err.exit_code(), ExitCode::RuntimeOrIpcError);
 
-        let stub = tmp.0.join("stub-cargo.sh");
+        let stub = tmp.path().join("stub-cargo.sh");
         fs::write(&stub, "#!/bin/sh\necho 'not-json'\n").unwrap();
         #[cfg(unix)]
         {

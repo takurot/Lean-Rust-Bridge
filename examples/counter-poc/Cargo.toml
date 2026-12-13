@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Phase 0 bounded counter (0..3) proof-of-concept for Lean-Rust-Bridge"
 
 [dev-dependencies]
-lean-bridge-runtime = { workspace = true }
+lean-bridge-runtime = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

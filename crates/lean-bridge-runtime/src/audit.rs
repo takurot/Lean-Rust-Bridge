@@ -252,10 +252,8 @@ mod tests {
             .exit_code(),
             ExitCode::ProofAuditFailure
         );
-        let missing = run_lake_audit(
-            Path::new("/Volumes/Storage/private/lean-rust-bridge-tmp/definitely-missing-dir"),
-            None,
-        );
+        let missing_base = crate::test_support::TestTempDir::new("audit-missing");
+        let missing = run_lake_audit(&missing_base.path().join("definitely-missing-dir"), None);
         assert_eq!(missing.exit_code(), ExitCode::RuntimeOrIpcError);
     }
 }
