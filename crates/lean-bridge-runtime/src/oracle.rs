@@ -2,9 +2,11 @@
 
 use crate::protocol::{
     CheckRequest, CheckResponse, HandshakeRequest, HandshakeResponse, ValidateRequest,
-    ValidateResponse, MAX_LINE_BYTES, PROTOCOL_VERSION,
+    ValidateResponse, DEFAULT_ORACLE_TIMEOUT_MS, DEFAULT_TEST_TIMEOUT_MS, MAX_LINE_BYTES,
+    PROTOCOL_VERSION,
 };
 use crate::strict_json::{parse_strict, StrictJsonError};
+use crate::value::{compare_outcome, ConformanceComparison, ToCanonicalResult};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
@@ -13,7 +15,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 const MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -48,11 +50,12 @@ pub struct OracleConfig {
     pub target: String,
     pub ir_digest: String,
     pub timeout: Duration,
+    pub test_timeout: Duration,
     pub max_line_bytes: usize,
 }
 
 impl OracleConfig {
-    /// Builds a config with spec defaults (`5s` timeout, `1 MiB` max line).
+    /// Builds a config with spec defaults (`5s` per-request timeout, `120s` session budget, `1 MiB` max line).
     pub fn new(
         binary: impl Into<PathBuf>,
         target: impl Into<String>,
@@ -64,7 +67,8 @@ impl OracleConfig {
             cwd: None,
             target: target.into(),
             ir_digest: ir_digest.into(),
-            timeout: Duration::from_secs(5),
+            timeout: Duration::from_millis(DEFAULT_ORACLE_TIMEOUT_MS),
+            test_timeout: Duration::from_millis(DEFAULT_TEST_TIMEOUT_MS),
             max_line_bytes: MAX_LINE_BYTES,
         }
     }
@@ -87,6 +91,10 @@ pub enum OracleError {
     Handshake { reason: String },
     #[error("oracle response timed out after {timeout:?}; stderr={stderr}")]
     Timeout { timeout: Duration, stderr: String },
+    #[error("oracle test budget timed out after {timeout:?}; stderr={stderr}")]
+    TestTimeout { timeout: Duration, stderr: String },
+    #[error("failed to write to oracle stdin: {reason}; stderr={stderr}")]
+    WriteFailed { reason: String, stderr: String },
     #[error("oracle closed stdout unexpectedly (EOF); stderr={stderr}")]
     UnexpectedEof { stderr: String },
     #[error("oracle response exceeded max line size ({limit} bytes)")]
@@ -127,6 +135,8 @@ pub struct OracleClient {
     stderr_handle: Option<JoinHandle<()>>,
     stderr_buf: Arc<Mutex<Vec<u8>>>,
     next_id: u64,
+    started_at: Instant,
+    poisoned: bool,
 }
 
 impl OracleClient {
@@ -176,28 +186,57 @@ impl OracleClient {
             stderr_handle: Some(stderr_handle),
             stderr_buf,
             next_id: 1,
+            started_at: Instant::now(),
+            poisoned: false,
         };
 
         client.perform_handshake()?;
         Ok(client)
     }
 
+    /// Returns the OS process ID of the active oracle child, or `None` after reaping/shutdown.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child.as_ref().map(Child::id)
+    }
+
+    fn fail_fatal<T>(&mut self, err: OracleError) -> Result<T, OracleError> {
+        self.poison_and_reap();
+        Err(err)
+    }
+
+    fn next_request_id(&mut self) -> Result<u64, OracleError> {
+        if self.poisoned {
+            return Err(OracleError::Channel(
+                "oracle client is poisoned after a prior fatal error".to_owned(),
+            ));
+        }
+        let req_id = self.next_id;
+        self.next_id = self.next_id.checked_add(1).ok_or_else(|| {
+            self.poison_and_reap();
+            OracleError::Channel("request id overflow".to_owned())
+        })?;
+        Ok(req_id)
+    }
+
     fn perform_handshake(&mut self) -> Result<(), OracleError> {
         let req = HandshakeRequest::new(self.config.target.clone(), self.config.ir_digest.clone());
         let line = self.send_and_recv(&req)?;
-        let resp: HandshakeResponse = parse_strict(&line)?;
+        let resp: HandshakeResponse = match parse_strict(&line) {
+            Ok(resp) => resp,
+            Err(e) => return self.fail_fatal(e.into()),
+        };
         if resp.v != PROTOCOL_VERSION {
-            return Err(OracleError::VersionMismatch { actual: resp.v });
+            return self.fail_fatal(OracleError::VersionMismatch { actual: resp.v });
         }
         if resp.id != 0 {
-            return Err(OracleError::IdMismatch {
+            return self.fail_fatal(OracleError::IdMismatch {
                 expected: 0,
                 actual: resp.id,
             });
         }
         if !resp.ok || resp.target != self.config.target || resp.ir_digest != self.config.ir_digest
         {
-            return Err(OracleError::Handshake {
+            return self.fail_fatal(OracleError::Handshake {
                 reason: format!(
                     "ok={}, target={} (expected {}), ir_digest={} (expected {})",
                     resp.ok, resp.target, self.config.target, resp.ir_digest, self.config.ir_digest
@@ -209,8 +248,7 @@ impl OracleClient {
 
     /// Evaluates `inv` on `state` (`validate` op).
     pub fn validate<S: Serialize>(&mut self, state: &S) -> Result<bool, OracleError> {
-        let req_id = self.next_id;
-        self.next_id += 1;
+        let req_id = self.next_request_id()?;
         let req = ValidateRequest {
             v: PROTOCOL_VERSION,
             id: req_id,
@@ -218,12 +256,15 @@ impl OracleClient {
             state,
         };
         let line = self.send_and_recv(&req)?;
-        let resp: ValidateResponse = parse_strict(&line)?;
+        let resp: ValidateResponse = match parse_strict(&line) {
+            Ok(resp) => resp,
+            Err(e) => return self.fail_fatal(e.into()),
+        };
         if resp.v != PROTOCOL_VERSION {
-            return Err(OracleError::VersionMismatch { actual: resp.v });
+            return self.fail_fatal(OracleError::VersionMismatch { actual: resp.v });
         }
         if resp.id != req_id {
-            return Err(OracleError::IdMismatch {
+            return self.fail_fatal(OracleError::IdMismatch {
                 expected: req_id,
                 actual: resp.id,
             });
@@ -238,8 +279,7 @@ impl OracleClient {
         event: &E,
         actual: &R,
     ) -> Result<CheckOutcome<R>, OracleError> {
-        let req_id = self.next_id;
-        self.next_id += 1;
+        let req_id = self.next_request_id()?;
         let req = CheckRequest {
             v: PROTOCOL_VERSION,
             id: req_id,
@@ -249,21 +289,24 @@ impl OracleClient {
             actual,
         };
         let line = self.send_and_recv(&req)?;
-        let resp: CheckResponse<R> = parse_strict(&line)?;
+        let resp: CheckResponse<R> = match parse_strict(&line) {
+            Ok(resp) => resp,
+            Err(e) => return self.fail_fatal(e.into()),
+        };
         if resp.v != PROTOCOL_VERSION {
-            return Err(OracleError::VersionMismatch { actual: resp.v });
+            return self.fail_fatal(OracleError::VersionMismatch { actual: resp.v });
         }
         if resp.id != req_id {
-            return Err(OracleError::IdMismatch {
+            return self.fail_fatal(OracleError::IdMismatch {
                 expected: req_id,
                 actual: resp.id,
             });
         }
         if !resp.valid {
-            return Err(OracleError::InvalidStateOnCheck);
+            return self.fail_fatal(OracleError::InvalidStateOnCheck);
         }
         if !resp.expected_valid || !resp.expected_post {
-            return Err(OracleError::ExpectedModelInconsistency {
+            return self.fail_fatal(OracleError::ExpectedModelInconsistency {
                 expected_valid: resp.expected_valid,
                 expected_post: resp.expected_post,
             });
@@ -275,46 +318,104 @@ impl OracleClient {
         })
     }
 
+    /// Evaluates `check` and classifies conformance using canonical value comparison.
+    pub fn check_canonical<S: Serialize, E: Serialize, R>(
+        &mut self,
+        state: &S,
+        event: &E,
+        actual: &R,
+    ) -> Result<(CheckOutcome<R>, ConformanceComparison), OracleError>
+    where
+        R: Serialize + DeserializeOwned + ToCanonicalResult,
+    {
+        let outcome = self.check(state, event, actual)?;
+        let comparison = compare_outcome(
+            &outcome.expected.to_canonical_result(),
+            &actual.to_canonical_result(),
+            outcome.actual_valid,
+            outcome.post,
+        );
+        Ok((outcome, comparison))
+    }
+
     fn send_and_recv<T: Serialize>(&mut self, payload: &T) -> Result<String, OracleError> {
-        let encoded = serde_json::to_string(payload)
-            .map_err(|e| OracleError::Channel(format!("failed to serialize request: {e}")))?;
+        if self.poisoned {
+            return Err(OracleError::Channel(
+                "oracle client is poisoned after a prior fatal error".to_owned(),
+            ));
+        }
+        let encoded = match serde_json::to_string(payload) {
+            Ok(s) => s,
+            Err(e) => {
+                return self.fail_fatal(OracleError::Channel(format!(
+                    "failed to serialize request: {e}"
+                )));
+            }
+        };
         if encoded.len() > self.config.max_line_bytes {
-            return Err(OracleError::LineTooLong {
+            return self.fail_fatal(OracleError::LineTooLong {
                 limit: self.config.max_line_bytes,
             });
         }
-        let writer = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| OracleError::Channel("oracle stdin already closed".to_owned()))?;
-        writer.write_all(encoded.as_bytes())?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
 
-        match self.line_rx.recv_timeout(self.config.timeout) {
+        let elapsed = self.started_at.elapsed();
+        let remaining = self.config.test_timeout.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            self.poison_and_reap();
+            return Err(OracleError::TestTimeout {
+                timeout: self.config.test_timeout,
+                stderr: self.stderr_snapshot(),
+            });
+        }
+        let op_timeout = self.config.timeout.min(remaining);
+
+        let write_res = match self.stdin.as_mut() {
+            Some(writer) => writer
+                .write_all(encoded.as_bytes())
+                .and_then(|()| writer.write_all(b"\n"))
+                .and_then(|()| writer.flush()),
+            None => {
+                return self.fail_fatal(OracleError::Channel(
+                    "oracle stdin already closed".to_owned(),
+                ));
+            }
+        };
+        if let Err(e) = write_res {
+            self.poison_and_reap();
+            return Err(OracleError::WriteFailed {
+                reason: e.to_string(),
+                stderr: self.stderr_snapshot(),
+            });
+        }
+
+        match self.line_rx.recv_timeout(op_timeout) {
             Ok(Ok(Some(line))) => Ok(line),
-            Ok(Ok(None)) => {
-                self.force_kill_and_reap();
+            Ok(Ok(None)) | Err(RecvTimeoutError::Disconnected) => {
+                self.poison_and_reap();
                 Err(OracleError::UnexpectedEof {
                     stderr: self.stderr_snapshot(),
                 })
             }
             Ok(Err(err)) => {
-                self.force_kill_and_reap();
+                self.poison_and_reap();
                 Err(err)
             }
             Err(RecvTimeoutError::Timeout) => {
-                self.force_kill_and_reap();
-                Err(OracleError::Timeout {
-                    timeout: self.config.timeout,
-                    stderr: self.stderr_snapshot(),
-                })
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                self.force_kill_and_reap();
-                Err(OracleError::UnexpectedEof {
-                    stderr: self.stderr_snapshot(),
-                })
+                self.poison_and_reap();
+                let stderr = self.stderr_snapshot();
+                if remaining < self.config.timeout
+                    || self.started_at.elapsed() >= self.config.test_timeout
+                {
+                    Err(OracleError::TestTimeout {
+                        timeout: self.config.test_timeout,
+                        stderr,
+                    })
+                } else {
+                    Err(OracleError::Timeout {
+                        timeout: self.config.timeout,
+                        stderr,
+                    })
+                }
             }
         }
     }
@@ -323,6 +424,11 @@ impl OracleClient {
     pub fn stderr_snapshot(&self) -> String {
         let guard = self.stderr_buf.lock().unwrap_or_else(|e| e.into_inner());
         String::from_utf8_lossy(&guard).into_owned()
+    }
+
+    fn poison_and_reap(&mut self) {
+        self.poisoned = true;
+        self.force_kill_and_reap();
     }
 
     fn force_kill_and_reap(&mut self) {
@@ -341,17 +447,51 @@ impl OracleClient {
         }
     }
 
-    /// Cleanly shuts down and reaps the child oracle process.
+    /// Cleanly shuts down and reaps the child oracle process within a bounded grace period.
     pub fn shutdown(mut self) -> std::io::Result<()> {
+        self.poisoned = true;
         self.stdin.take();
+        let mut timed_out_grace = None;
         if let Some(mut child) = self.child.take() {
-            let _ = child.wait()?;
+            let grace = self.config.timeout.min(Duration::from_secs(2));
+            let deadline = Instant::now() + grace;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            timed_out_grace = Some(grace);
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = self.reader_handle.take() {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = self.stderr_handle.take() {
+                            let _ = h.join();
+                        }
+                        return Err(err);
+                    }
+                }
+            }
         }
         if let Some(h) = self.reader_handle.take() {
             let _ = h.join();
         }
         if let Some(h) = self.stderr_handle.take() {
             let _ = h.join();
+        }
+        if let Some(grace) = timed_out_grace {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("oracle did not exit within {grace:?} during shutdown; killed"),
+            ));
         }
         Ok(())
     }
@@ -593,5 +733,180 @@ printf '{"v":1,"id":1,"valid":false,"expected":{"ok":{"count":"1"}},"expectedVal
             )
             .unwrap_err();
         assert!(matches!(err, OracleError::InvalidStateOnCheck));
+        assert!(client.child_pid().is_none());
+    }
+
+    #[test]
+    fn check_canonical_classifies_match_and_mismatch() {
+        use crate::strict_json::u8_str;
+        use crate::value::{CanonicalValue, ConformanceFailureCode, ToCanonicalValue};
+        use std::collections::BTreeMap;
+
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        struct U8State {
+            #[serde(with = "u8_str")]
+            count: u8,
+        }
+
+        impl ToCanonicalValue for U8State {
+            fn to_canonical_value(&self) -> CanonicalValue {
+                let mut m = BTreeMap::new();
+                m.insert("count".to_owned(), CanonicalValue::U8(self.count));
+                CanonicalValue::Struct(m)
+            }
+        }
+
+        let script = r#"
+read -r _
+printf '{"v":1,"id":0,"ok":true,"target":"Counter","ir_digest":"phase0-counter-v1"}\n'
+read -r _
+printf '{"v":1,"id":1,"valid":true,"expected":{"ok":{"count":"1"}},"expectedValid":true,"expectedPost":true,"actualValid":true,"post":true}\n'
+read -r _
+printf '{"v":1,"id":2,"valid":true,"expected":{"ok":{"count":"1"}},"expectedValid":true,"expectedPost":true,"actualValid":true,"post":false}\n'
+"#;
+        let mut cfg = OracleConfig::new("sh", "Counter", "phase0-counter-v1");
+        cfg.args = vec!["-c".into(), script.into()];
+        let mut client = OracleClient::spawn(cfg).unwrap();
+
+        let (out1, cmp1) = client
+            .check_canonical(
+                &U8State { count: 0 },
+                &WireUnitEnum { tag: "Inc".into() },
+                &WireResult::<U8State, WireUnitEnum>::Ok(U8State { count: 1 }),
+            )
+            .unwrap();
+        assert!(out1.post);
+        assert!(cmp1.is_match());
+
+        let (out2, cmp2) = client
+            .check_canonical(
+                &U8State { count: 0 },
+                &WireUnitEnum { tag: "Inc".into() },
+                &WireResult::<U8State, WireUnitEnum>::Ok(U8State { count: 1 }),
+            )
+            .unwrap();
+        assert!(!out2.post);
+        assert_eq!(
+            cmp2.failure_code(),
+            Some(ConformanceFailureCode::PostconditionViolation)
+        );
+        client.shutdown().unwrap();
+    }
+
+    #[test]
+    fn hardens_test_timeout_fatal_poison_write_failed_and_shutdown_grace() {
+        use std::io::ErrorKind;
+
+        // 1) test_timeout fires when total budget < op timeout
+        let script_budget = r#"
+read -r _
+printf '{"v":1,"id":0,"ok":true,"target":"Counter","ir_digest":"phase0-counter-v1"}\n'
+exec sleep 2
+"#;
+        let mut cfg = OracleConfig::new("sh", "Counter", "phase0-counter-v1");
+        cfg.args = vec!["-c".into(), script_budget.into()];
+        cfg.timeout = Duration::from_secs(2);
+        cfg.test_timeout = Duration::from_millis(80);
+        let mut client = OracleClient::spawn(cfg).unwrap();
+        let pid = client.child_pid().expect("active child pid");
+        let err = client
+            .validate(&DummyState { count: "0".into() })
+            .unwrap_err();
+        assert!(matches!(err, OracleError::TestTimeout { .. }));
+        assert_eq!(err.exit_code(), ExitCode::RuntimeOrIpcError);
+        assert!(client.child_pid().is_none());
+        let after_poison = client
+            .validate(&DummyState { count: "0".into() })
+            .unwrap_err();
+        assert!(matches!(after_poison, OracleError::Channel(_)));
+        #[cfg(unix)]
+        {
+            let status = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "timed-out child {pid} must be reaped");
+        }
+
+        // 2) fatal protocol error poisons client and reaps child
+        let script_proto = r#"
+read -r _
+printf '{"v":1,"id":0,"ok":true,"target":"Counter","ir_digest":"phase0-counter-v1"}\n'
+read -r _
+printf '{"v":1,"id":999,"valid":true}\n'
+exec sleep 2
+"#;
+        let mut cfg = OracleConfig::new("sh", "Counter", "phase0-counter-v1");
+        cfg.args = vec!["-c".into(), script_proto.into()];
+        let mut client = OracleClient::spawn(cfg).unwrap();
+        let pid = client.child_pid().unwrap();
+        let err = client
+            .validate(&DummyState { count: "0".into() })
+            .unwrap_err();
+        assert!(matches!(err, OracleError::IdMismatch { .. }));
+        assert!(client.child_pid().is_none());
+        assert!(matches!(
+            client.validate(&DummyState { count: "0".into() }),
+            Err(OracleError::Channel(_))
+        ));
+        #[cfg(unix)]
+        {
+            let status = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "poisoned child {pid} must be reaped");
+        }
+
+        // 3) shutdown kills hung child ignoring EOF after grace period and reaps PID
+        let script_hang_eof = r#"
+read -r _
+printf '{"v":1,"id":0,"ok":true,"target":"Counter","ir_digest":"phase0-counter-v1"}\n'
+exec sleep 5
+"#;
+        let mut cfg = OracleConfig::new("sh", "Counter", "phase0-counter-v1");
+        cfg.args = vec!["-c".into(), script_hang_eof.into()];
+        cfg.timeout = Duration::from_millis(80);
+        let client = OracleClient::spawn(cfg).unwrap();
+        let pid = client.child_pid().unwrap();
+        let shutdown_err = client.shutdown().unwrap_err();
+        assert_eq!(shutdown_err.kind(), ErrorKind::TimedOut);
+        #[cfg(unix)]
+        {
+            let status = Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(
+                !status.success(),
+                "hung shutdown child {pid} must be reaped"
+            );
+        }
+
+        // 4) WriteFailed when child closes stdin / exits before second write
+        let script_broken_pipe = r#"
+read -r _
+printf '{"v":1,"id":0,"ok":true,"target":"Counter","ir_digest":"phase0-counter-v1"}\n'
+exit 0
+"#;
+        let mut cfg = OracleConfig::new("sh", "Counter", "phase0-counter-v1");
+        cfg.args = vec!["-c".into(), script_broken_pipe.into()];
+        let mut client = OracleClient::spawn(cfg).unwrap();
+        // Wait briefly so child exits cleanly before we write a large payload exceeding pipe buffer
+        thread::sleep(Duration::from_millis(50));
+        let large_state = DummyState {
+            count: "x".repeat(4096),
+        };
+        let err = client.validate(&large_state).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                OracleError::WriteFailed { .. } | OracleError::UnexpectedEof { .. }
+            ),
+            "unexpected error variant: {err:?}"
+        );
     }
 }
