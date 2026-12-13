@@ -15,6 +15,7 @@ pub struct CargoLibInfo {
     pub lib_name: String,
     pub lib_src_path: PathBuf,
     pub manifest_path: PathBuf,
+    pub workspace_root: PathBuf,
 }
 
 /// Errors raised while resolving Cargo library metadata.
@@ -53,6 +54,7 @@ impl CargoMetaError {
 #[derive(Debug, Deserialize)]
 struct MetadataOutput {
     packages: Vec<MetadataPackage>,
+    workspace_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,11 +134,17 @@ pub fn parse_cargo_metadata_json(
         .find(|t| t.kind.iter().any(|k| k == "lib" || k == "rlib"))
         .ok_or_else(|| CargoMetaError::NoLibraryTarget(manifest_path.to_path_buf()))?;
 
+    let fallback_root = pkg
+        .manifest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     Ok(CargoLibInfo {
         package_name: pkg.name,
         lib_name: lib_target.name.replace('-', "_"),
         lib_src_path: lib_target.src_path,
         manifest_path: pkg.manifest_path,
+        workspace_root: parsed.workspace_root.unwrap_or(fallback_root),
     })
 }
 
@@ -170,6 +178,7 @@ mod tests {
     #[test]
     fn parses_standard_hyphenated_custom_rlib_and_rejects_non_lib_or_virtual() {
         let fixture = r#"{
+  "workspace_root": "/repo",
   "packages": [
     {
       "name": "my-crate",
@@ -184,6 +193,7 @@ mod tests {
         let info = parse_cargo_metadata_json(fixture, Path::new("/repo/./Cargo.toml")).unwrap();
         assert_eq!(info.package_name, "my-crate");
         assert_eq!(info.lib_name, "custom_lib_name");
+        assert_eq!(info.workspace_root, PathBuf::from("/repo"));
 
         let hyphen = r#"{
   "packages": [

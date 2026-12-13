@@ -2,7 +2,9 @@
 
 use crate::cargo_meta::{resolve_cargo_lib, CargoMetaError};
 use crate::config::{ConfigError, LoadedConfig};
-use crate::extract::{extract_from_file, validate_config_against_ir, ExtractContext, ExtractError};
+use crate::extract::{
+    extract_from_file, validate_config_against_ir, ExtractContext, ExtractError, ExtractedTarget,
+};
 use crate::ir::normalize_source_rel_path;
 use crate::sync_engine::{
     execute_sync, ManagedDirScan, MarkerKind, SyncEngineError, SyncPlan, SyncReport,
@@ -74,7 +76,15 @@ pub fn run_gen_tests(opts: &GenTestsOptions) -> Result<GenTestsOutcome, GenTests
     };
     let extracted = extract_from_file(&loaded.resolved.target_source, &ctx)?;
     validate_config_against_ir(&loaded, &extracted)?;
+    run_gen_tests_loaded(&loaded, &extracted, opts.check)
+}
 
+/// Generates or checks `project.generated_tests_path` using an already-loaded config and extracted IR.
+pub(crate) fn run_gen_tests_loaded(
+    loaded: &LoadedConfig,
+    extracted: &ExtractedTarget,
+    check: bool,
+) -> Result<GenTestsOutcome, GenTestsError> {
     let gen_path_norm = normalize_source_rel_path(&loaded.config.project.generated_tests_path)
         .map_err(|_| {
             GenTestsError::InvalidGeneratedTestsPath(
@@ -97,20 +107,20 @@ pub fn run_gen_tests(opts: &GenTestsOptions) -> Result<GenTestsOutcome, GenTests
     let managed_dirs = build_managed_dirs(&gen_path_norm);
 
     let plan = SyncPlan {
-        base_dir: loaded.base_dir,
+        base_dir: loaded.base_dir.clone(),
         managed_files,
         scaffold_files: BTreeMap::new(),
         managed_dirs,
     };
 
-    let report = execute_sync(&plan, opts.check)?;
+    let report = execute_sync(&plan, check)?;
     let summary = format!(
         "ir_digest={}\n{}",
         extracted.ir_digest,
-        report.format_summary(opts.check)
+        report.format_summary(check)
     );
     Ok(GenTestsOutcome {
-        ir_digest: extracted.ir_digest,
+        ir_digest: extracted.ir_digest.clone(),
         report,
         summary,
     })

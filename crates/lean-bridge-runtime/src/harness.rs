@@ -139,6 +139,8 @@ struct FailureSnapshot {
     expected: Option<serde_json::Value>,
     fixture_expected: Option<serde_json::Value>,
     actual: RecordedActual,
+    invariant_passed: bool,
+    postcondition_passed: bool,
     failure_code: HarnessFailureCode,
 }
 
@@ -413,6 +415,8 @@ where
                         expected: None,
                         fixture_expected: Some(fixture_can.to_json_value()),
                         actual: RecordedActual::panic(msg),
+                        invariant_passed: false,
+                        postcondition_passed: false,
                         failure_code: HarnessFailureCode::RustPanic,
                     },
                     input_json,
@@ -461,6 +465,8 @@ where
                             expected: Some(lean_can.to_json_value()),
                             fixture_expected: Some(fixture_can.to_json_value()),
                             actual: RecordedActual::from_canonical_result(&rust_can),
+                            invariant_passed: outcome.actual_valid,
+                            postcondition_passed: outcome.post,
                             failure_code: HarnessFailureCode::FixtureModelMismatch,
                         },
                         input_json,
@@ -491,6 +497,8 @@ where
                             expected: Some(lean_can.to_json_value()),
                             fixture_expected: Some(fixture_can.to_json_value()),
                             actual: RecordedActual::from_canonical_result(&rust_can),
+                            invariant_passed: outcome.actual_valid,
+                            postcondition_passed: outcome.post,
                             failure_code: code,
                         },
                         input_json,
@@ -607,6 +615,8 @@ where
                     expected: None,
                     fixture_expected: None,
                     actual: RecordedActual::panic(msg),
+                    invariant_passed: false,
+                    postcondition_passed: false,
                     failure_code: HarnessFailureCode::RustPanic,
                 };
                 let mut guard = loop_state.borrow_mut();
@@ -659,6 +669,8 @@ where
                             expected: Some(lean_can.to_json_value()),
                             fixture_expected: None,
                             actual: RecordedActual::from_canonical_result(&rust_can),
+                            invariant_passed: outcome.actual_valid,
+                            postcondition_passed: outcome.post,
                             failure_code: code,
                         };
                         if !is_shrinking {
@@ -762,6 +774,8 @@ fn build_counterexample(
         expected: snapshot.expected,
         fixture_expected: snapshot.fixture_expected,
         actual: snapshot.actual,
+        invariant_passed: snapshot.invariant_passed,
+        postcondition_passed: snapshot.postcondition_passed,
         seed: config.seed,
         rng_algorithm: "ChaCha".to_owned(),
         dependency_versions: build_dependency_versions(&config.dependency_versions),
@@ -1079,6 +1093,8 @@ mod tests {
             rec_model.failure_code,
             HarnessFailureCode::FixtureModelMismatch
         );
+        assert!(rec_model.invariant_passed);
+        assert!(rec_model.postcondition_passed);
         assert_eq!(
             rec_model.expected,
             Some(serde_json::json!({"ok":{"count":"1"}}))
@@ -1098,10 +1114,13 @@ mod tests {
             |_s, _e| Ok(DomainState { count: 3 }),
         );
         assert_eq!(rep_rust.exit_code, ExitCode::ConformanceFailure);
+        let rec_rust = rep_rust.counterexample.as_ref().unwrap();
         assert_eq!(
-            rep_rust.counterexample.as_ref().unwrap().failure_code,
+            rec_rust.failure_code,
             HarnessFailureCode::ResultValueMismatch
         );
+        assert!(rec_rust.invariant_passed);
+        assert!(!rec_rust.postcondition_passed);
 
         // 4. Unsafe run_id fails Exit 4 before touching disk
         let bad_id_cfg = base_config(&tmp, "../bad", cfg_rust.cases_path);
@@ -1186,6 +1205,8 @@ mod tests {
         assert_eq!(parsed.failure_code, HarnessFailureCode::RustPanic);
         assert_eq!(parsed.stage, CaseStage::Proptest);
         assert_eq!(parsed.expected, None);
+        assert!(!parsed.invariant_passed);
+        assert!(!parsed.postcondition_passed);
         assert_eq!(parsed.shrunk_input.state, serde_json::json!({"count":"2"}));
         assert_eq!(parsed.actual, RecordedActual::panic("overflow panic at 2"));
         assert_eq!(
