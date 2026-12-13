@@ -2,7 +2,7 @@
 
 use lean_bridge_runtime::oracle::ExitCode;
 use serde::Deserialize;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -71,9 +71,16 @@ struct MetadataTarget {
     src_path: PathBuf,
 }
 
+/// Resolves the `cargo` executable path, ignoring an empty `CARGO` env var.
+pub(crate) fn resolve_cargo_bin() -> OsString {
+    std::env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "cargo".into())
+}
+
 /// Resolves library metadata using `CARGO` env var or `"cargo"`.
 pub fn resolve_cargo_lib(manifest_path: &Path) -> Result<CargoLibInfo, CargoMetaError> {
-    let bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let bin = resolve_cargo_bin();
     resolve_cargo_lib_with(&bin, manifest_path)
 }
 
@@ -148,7 +155,7 @@ pub fn parse_cargo_metadata_json(
     })
 }
 
-fn normalize_path_for_match(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path_for_match(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }

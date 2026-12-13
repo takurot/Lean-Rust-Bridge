@@ -355,6 +355,25 @@ fn cli_verify_end_to_end_covers_exit_codes_0_to_7_and_json_contract() {
         assert_eq!(&sha256_file(p), before, "file modified by verify: {p:?}");
     }
 
+    // Default relative `--config lean-bridge.toml` invocation from project directory (ensures relative `lean_dir` works)
+    let default_rel_out = Command::new(bin)
+        .current_dir(root)
+        .env("CARGO_TARGET_DIR", target_cache.path())
+        .args(["verify", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        default_rel_out.status.code(),
+        Some(0),
+        "default relative verify failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&default_rel_out.stdout),
+        String::from_utf8_lossy(&default_rel_out.stderr)
+    );
+    let j_rel: serde_json::Value =
+        parse_strict(&String::from_utf8_lossy(&default_rel_out.stdout)).unwrap();
+    assert_eq!(j_rel["exit_code"], 0);
+    assert_eq!(j_rel["passed"], true);
+
     // Human mode also exits 0
     let human_out = Command::new(bin)
         .env("CARGO_TARGET_DIR", target_cache.path())

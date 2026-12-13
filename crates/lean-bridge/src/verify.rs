@@ -1,7 +1,7 @@
 //! End-to-end `lean-bridge verify` 5-stage pipeline, exit codes (0-7),
 //! execution-record hashing, and human/JSON reporting.
 
-use crate::cargo_meta::resolve_cargo_lib;
+use crate::cargo_meta::{normalize_path_for_match, resolve_cargo_bin, resolve_cargo_lib};
 use crate::config::{ConfigError, LoadedConfig};
 use crate::extract::{extract_from_file, validate_config_against_ir, ExtractContext, ExtractError};
 use crate::gen_tests::{run_gen_tests_loaded, GenTestsError};
@@ -26,7 +26,7 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -263,9 +263,10 @@ impl VerifyRunner for SystemVerifyRunner {
     }
 
     fn run_lake_audit_bin(&self, lean_dir: &Path, audit_bin: &Path) -> CommandCaptureResult {
+        let abs_audit = abs_path(audit_bin);
         let mut cmd = Command::new("lake");
         cmd.arg("env")
-            .arg(audit_bin)
+            .arg(&abs_audit)
             .current_dir(lean_dir)
             .stdin(Stdio::null());
         run_command_captured(cmd, None, MAX_JSON_STDOUT_BYTES)
@@ -277,7 +278,8 @@ impl VerifyRunner for SystemVerifyRunner {
         oracle_bin: &Path,
         timeout_ms: u64,
     ) -> Result<(), String> {
-        let mut cmd = Command::new(oracle_bin);
+        let abs_oracle = abs_path(oracle_bin);
+        let mut cmd = Command::new(&abs_oracle);
         cmd.current_dir(lean_dir).stdin(Stdio::null());
         let res = run_command_captured(
             cmd,
@@ -302,7 +304,7 @@ impl VerifyRunner for SystemVerifyRunner {
     }
 
     fn cargo_build_test(&self, rust_manifest: &Path, test_target: &str) -> CommandCaptureResult {
-        let cargo_bin = env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+        let cargo_bin = resolve_cargo_bin();
         let mut cmd = Command::new(cargo_bin);
         cmd.args(["test", "--locked", "--manifest-path"])
             .arg(rust_manifest)
@@ -365,7 +367,7 @@ pub fn run_verify(opts: &VerifyOptions) -> VerifyOutcome {
 pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R) -> VerifyOutcome {
     let started_at = Instant::now();
     let run_id = generate_run_id();
-    let cargo_bin = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
+    let cargo_bin = resolve_cargo_bin().to_string_lossy().into_owned();
 
     let mut report = VerifyReport {
         schema_version: VERIFY_SCHEMA_VERSION,
@@ -652,8 +654,8 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
     }
 
     let suffix = env::consts::EXE_SUFFIX;
-    let audit_bin = lean_dir.join(format!(".lake/build/bin/audit{suffix}"));
-    let oracle_bin = lean_dir.join(format!(".lake/build/bin/oracle{suffix}"));
+    let audit_bin = abs_path(&lean_dir.join(format!(".lake/build/bin/audit{suffix}")));
+    let oracle_bin = abs_path(&lean_dir.join(format!(".lake/build/bin/oracle{suffix}")));
     for (label, bin_path) in [("audit", &audit_bin), ("oracle", &oracle_bin)] {
         if !bin_path.is_file() {
             report.diagnostics.push(VerifyDiagnostic {
@@ -1245,6 +1247,19 @@ fn reconcile_stage5(
             }
         }
         4 => {
+            if test_run.status_code == Some(0) {
+                report.diagnostics.push(VerifyDiagnostic {
+                    stage: "conformance".to_owned(),
+                    path: Some(comp_path.display().to_string()),
+                    line: None,
+                    column: None,
+                    code: "COMPLETION_CONTRADICTION".to_owned(),
+                    reason: "completion.exit_code=4 cannot pair with test process exit 0"
+                        .to_owned(),
+                    hint: None,
+                });
+                return ExitCode::RuntimeOrIpcError;
+            }
             let detail = extract_test_failure_detail(test_run);
             report.diagnostics.push(VerifyDiagnostic {
                 stage: "conformance".to_owned(),
@@ -1261,6 +1276,19 @@ fn reconcile_stage5(
             ExitCode::ConfigOrSyntaxError
         }
         6 => {
+            if test_run.status_code == Some(0) {
+                report.diagnostics.push(VerifyDiagnostic {
+                    stage: "conformance".to_owned(),
+                    path: Some(comp_path.display().to_string()),
+                    line: None,
+                    column: None,
+                    code: "COMPLETION_CONTRADICTION".to_owned(),
+                    reason: "completion.exit_code=6 cannot pair with test process exit 0"
+                        .to_owned(),
+                    hint: None,
+                });
+                return ExitCode::RuntimeOrIpcError;
+            }
             let detail = extract_test_failure_detail(test_run);
             report.diagnostics.push(VerifyDiagnostic {
                 stage: "conformance".to_owned(),
@@ -1274,6 +1302,19 @@ fn reconcile_stage5(
             ExitCode::RuntimeOrIpcError
         }
         7 => {
+            if test_run.status_code == Some(0) {
+                report.diagnostics.push(VerifyDiagnostic {
+                    stage: "conformance".to_owned(),
+                    path: Some(comp_path.display().to_string()),
+                    line: None,
+                    column: None,
+                    code: "COMPLETION_CONTRADICTION".to_owned(),
+                    reason: "completion.exit_code=7 cannot pair with test process exit 0"
+                        .to_owned(),
+                    hint: None,
+                });
+                return ExitCode::RuntimeOrIpcError;
+            }
             // Explicit counterexample takes precedence over insufficient-case counts (SPEC §8).
             if case_path.is_file() {
                 match load_and_attach_counterexample(
@@ -1484,6 +1525,7 @@ fn finalize_verify(
                 exit_code = ExitCode::RuntimeOrIpcError;
                 report.exit_code = exit_code.as_i32();
                 report.passed = false;
+                report.stages.conformance = StageStatus::Failed;
                 report.failed_stage = Some("conformance".to_owned());
             }
         }
@@ -1965,7 +2007,7 @@ fn extract_test_executable(
     expected_manifest_path: &Path,
     expected_stem: &str,
 ) -> Result<PathBuf, String> {
-    let expected_norm = normalize_path(expected_manifest_path);
+    let expected_norm = normalize_path_for_match(expected_manifest_path);
     let mut matches = BTreeSet::new();
     for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let Ok(msg) = serde_json::from_str::<CargoMessageHeader>(line) else {
@@ -1981,7 +2023,7 @@ fn extract_test_executable(
             continue;
         }
         if let Some(mpath) = &msg.manifest_path {
-            if normalize_path(mpath) != expected_norm {
+            if normalize_path_for_match(mpath) != expected_norm {
                 continue;
             }
         }
@@ -2073,34 +2115,17 @@ fn push_cargo_compiler_diagnostics(
     }
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    if let Ok(canon) = fs::canonicalize(path) {
-        return canon;
+fn abs_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
     }
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => match out.components().next_back() {
-                Some(Component::Normal(_)) => {
-                    out.pop();
-                }
-                Some(Component::RootDir | Component::Prefix(_)) => {}
-                _ => out.push(comp.as_os_str()),
-            },
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
+    env::current_dir()
+        .map(|cwd| cwd.join(path))
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn abs_path_string(path: &Path) -> String {
-    if path.is_absolute() {
-        return path.display().to_string();
-    }
-    env::current_dir()
-        .map(|cwd| cwd.join(path).display().to_string())
-        .unwrap_or_else(|_| path.display().to_string())
+    abs_path(path).display().to_string()
 }
 
 fn extract_cargo_lock_package_version(lock_path: &Path, pkg_name: &str) -> Option<String> {
@@ -2382,7 +2407,7 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             let exe = base.join(format!("target/mock_test_bin{}", env::consts::EXE_SUFFIX));
             fs::create_dir_all(exe.parent().unwrap()).unwrap();
             fs::write(&exe, b"exe").unwrap();
-            let mpath = normalize_path(rust_manifest);
+            let mpath = normalize_path_for_match(rust_manifest);
             let line = serde_json::json!({
                 "reason": "compiler-artifact",
                 "manifest_path": mpath,
@@ -3271,43 +3296,45 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             );
         }
 
-        // Contradiction: exit_code=0 when process exited 101
-        let dc = d.clone();
-        *s5.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
-            write_comp(
-                art_dir,
-                CompSpec {
-                    run_id: &envs["LEAN_BRIDGE_RUN_ID"],
-                    ir_digest: &dc,
-                    exit_code: 0,
-                    passed: true,
-                    seed: 42,
-                    fixtures: 1,
-                    random_valid: 10,
-                    failure_code: None,
-                    case_file: None,
-                },
+        // Contradiction: exit_code=0 when process exited 101, AND exit_code=4/7 when process exited 0
+        for (c_code, c_passed, p_code) in [(0, true, 101), (4, false, 0), (7, false, 0)] {
+            let dc = d.clone();
+            *s5.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+                write_comp(
+                    art_dir,
+                    CompSpec {
+                        run_id: &envs["LEAN_BRIDGE_RUN_ID"],
+                        ir_digest: &dc,
+                        exit_code: c_code,
+                        passed: c_passed,
+                        seed: 42,
+                        fixtures: 1,
+                        random_valid: 10,
+                        failure_code: None,
+                        case_file: None,
+                    },
+                );
+                CommandCaptureResult {
+                    status_code: Some(p_code),
+                    timed_out: false,
+                    spawn_error: None,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            }));
+            assert_eq!(
+                run_verify_with_runner(
+                    &VerifyOptions {
+                        config_path: cfg_path.clone(),
+                        format: VerifyFormat::Json,
+                        seed_override: None,
+                    },
+                    &s5,
+                )
+                .exit_code,
+                ExitCode::RuntimeOrIpcError
             );
-            CommandCaptureResult {
-                status_code: Some(101),
-                timed_out: false,
-                spawn_error: None,
-                stdout: String::new(),
-                stderr: String::new(),
-            }
-        }));
-        assert_eq!(
-            run_verify_with_runner(
-                &VerifyOptions {
-                    config_path: cfg_path.clone(),
-                    format: VerifyFormat::Json,
-                    seed_override: None,
-                },
-                &s5,
-            )
-            .exit_code,
-            ExitCode::RuntimeOrIpcError
-        );
+        }
 
         // Drift variants: missing scaffold & extra managed file -> Exit 1 with distinct diagnostics
         fs::remove_file(tmp.path().join("spec/Models/Counter.lean")).unwrap();
