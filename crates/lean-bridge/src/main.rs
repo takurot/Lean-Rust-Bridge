@@ -1,21 +1,22 @@
+use lean_bridge_runtime::oracle::ExitCode;
+
 fn main() {
-    match lean_bridge::run_cli(std::env::args_os()) {
-        Ok(msg) => {
-            if msg.ends_with('\n') {
-                print!("{msg}");
-            } else {
-                println!("{msg}");
-            }
+    let resp = lean_bridge::run_cli_with_exit(std::env::args_os());
+    if !resp.stdout.is_empty() {
+        if resp.stdout.ends_with('\n') {
+            print!("{}", resp.stdout);
+        } else {
+            println!("{}", resp.stdout);
         }
-        Err(err) => {
-            let code = err.exit_code().as_i32();
-            let text = err.to_string();
-            if text.ends_with('\n') {
-                eprint!("{text}");
-            } else {
-                eprintln!("{text}");
-            }
-            std::process::exit(code);
+    }
+    if !resp.stderr.is_empty() {
+        if resp.stderr.ends_with('\n') {
+            eprint!("{}", resp.stderr);
+        } else {
+            eprintln!("{}", resp.stderr);
         }
+    }
+    if resp.exit_code != ExitCode::Success {
+        std::process::exit(resp.exit_code.as_i32());
     }
 }

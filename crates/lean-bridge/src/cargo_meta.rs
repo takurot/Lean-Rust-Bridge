@@ -2,7 +2,7 @@
 
 use lean_bridge_runtime::oracle::ExitCode;
 use serde::Deserialize;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -15,6 +15,7 @@ pub struct CargoLibInfo {
     pub lib_name: String,
     pub lib_src_path: PathBuf,
     pub manifest_path: PathBuf,
+    pub workspace_root: PathBuf,
 }
 
 /// Errors raised while resolving Cargo library metadata.
@@ -53,6 +54,7 @@ impl CargoMetaError {
 #[derive(Debug, Deserialize)]
 struct MetadataOutput {
     packages: Vec<MetadataPackage>,
+    workspace_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,9 +71,16 @@ struct MetadataTarget {
     src_path: PathBuf,
 }
 
+/// Resolves the `cargo` executable path, ignoring an empty `CARGO` env var.
+pub(crate) fn resolve_cargo_bin() -> OsString {
+    std::env::var_os("CARGO")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "cargo".into())
+}
+
 /// Resolves library metadata using `CARGO` env var or `"cargo"`.
 pub fn resolve_cargo_lib(manifest_path: &Path) -> Result<CargoLibInfo, CargoMetaError> {
-    let bin = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let bin = resolve_cargo_bin();
     resolve_cargo_lib_with(&bin, manifest_path)
 }
 
@@ -132,15 +141,21 @@ pub fn parse_cargo_metadata_json(
         .find(|t| t.kind.iter().any(|k| k == "lib" || k == "rlib"))
         .ok_or_else(|| CargoMetaError::NoLibraryTarget(manifest_path.to_path_buf()))?;
 
+    let fallback_root = pkg
+        .manifest_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
     Ok(CargoLibInfo {
         package_name: pkg.name,
         lib_name: lib_target.name.replace('-', "_"),
         lib_src_path: lib_target.src_path,
         manifest_path: pkg.manifest_path,
+        workspace_root: parsed.workspace_root.unwrap_or(fallback_root),
     })
 }
 
-fn normalize_path_for_match(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path_for_match(path: &Path) -> PathBuf {
     if let Ok(canon) = fs::canonicalize(path) {
         return canon;
     }
@@ -170,6 +185,7 @@ mod tests {
     #[test]
     fn parses_standard_hyphenated_custom_rlib_and_rejects_non_lib_or_virtual() {
         let fixture = r#"{
+  "workspace_root": "/repo",
   "packages": [
     {
       "name": "my-crate",
@@ -184,6 +200,7 @@ mod tests {
         let info = parse_cargo_metadata_json(fixture, Path::new("/repo/./Cargo.toml")).unwrap();
         assert_eq!(info.package_name, "my-crate");
         assert_eq!(info.lib_name, "custom_lib_name");
+        assert_eq!(info.workspace_root, PathBuf::from("/repo"));
 
         let hyphen = r#"{
   "packages": [

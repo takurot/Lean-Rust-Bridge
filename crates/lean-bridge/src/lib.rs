@@ -11,6 +11,7 @@ pub mod lean_gen;
 pub mod sync;
 pub mod sync_engine;
 pub mod test_gen;
+pub mod verify;
 
 use crate::cargo_meta::CargoMetaError;
 use crate::config::ConfigError;
@@ -18,6 +19,7 @@ use crate::extract::ExtractError;
 use crate::gen_tests::{run_gen_tests, GenTestsError, GenTestsOptions};
 use crate::init::{run_init, InitError, InitOptions};
 use crate::sync::{run_sync, SyncError, SyncOptions};
+use crate::verify::{run_verify, VerifyFormat, VerifyOptions};
 use clap::{error::ErrorKind, Parser, Subcommand};
 use lean_bridge_runtime::oracle::ExitCode;
 use std::ffi::OsString;
@@ -66,6 +68,18 @@ pub enum Commands {
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
     },
+    /// Run all 5 verification gates sequentially and emit human or single-JSON output.
+    Verify {
+        /// Output format (`human` or `json`).
+        #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
+        format: VerifyFormat,
+        /// Override `[verification].seed` for conformance testing without causing drift.
+        #[arg(long, value_name = "U64")]
+        seed: Option<String>,
+        /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+    },
     /// Print CLI version.
     Version,
     /// Print CLI and phase status information.
@@ -91,10 +105,20 @@ pub enum CliError {
     Sync(#[from] SyncError),
     #[error(transparent)]
     GenTests(#[from] GenTestsError),
+    #[error("{message}")]
+    VerifyFailure { code: ExitCode, message: String },
+}
+
+/// Complete CLI invocation response preserving exact stdout, stderr, and exit code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliResponse {
+    pub exit_code: ExitCode,
+    pub stdout: String,
+    pub stderr: String,
 }
 
 impl CliError {
-    /// Maps CLI and subcommand errors to `docs/SPEC.md` §8 exit codes (`1`, `4`, or `6`).
+    /// Maps CLI and subcommand errors to `docs/SPEC.md` §8 exit codes (`1`..=`7`).
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::Syntax(_) | Self::Usage(_) => ExitCode::ConfigOrSyntaxError,
@@ -104,6 +128,7 @@ impl CliError {
             Self::Extract(e) => e.exit_code(),
             Self::Sync(e) => e.exit_code(),
             Self::GenTests(e) => e.exit_code(),
+            Self::VerifyFailure { code, .. } => *code,
         }
     }
 }
@@ -127,6 +152,65 @@ pub fn count_annotated_items(rust_source: &str) -> Result<usize, CliError> {
     Ok(count)
 }
 
+/// Parses arguments with `clap` (mapping usage errors to Exit 4 instead of Exit 2) and returns [`CliResponse`].
+pub fn run_cli_with_exit<I, S>(args: I) -> CliResponse
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    let cli = match Cli::try_parse_from(raw) {
+        Ok(cli) => cli,
+        Err(err) => match err.kind() {
+            ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => {
+                return CliResponse {
+                    exit_code: ExitCode::Success,
+                    stdout: err.to_string(),
+                    stderr: String::new(),
+                };
+            }
+            _ => {
+                return CliResponse {
+                    exit_code: ExitCode::ConfigOrSyntaxError,
+                    stdout: String::new(),
+                    stderr: err.to_string(),
+                };
+            }
+        },
+    };
+
+    if let Commands::Verify {
+        format,
+        seed,
+        config,
+    } = cli.command
+    {
+        let out = run_verify(&VerifyOptions {
+            config_path: config,
+            format,
+            seed_override: seed,
+        });
+        return CliResponse {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        };
+    }
+
+    match run_parsed_non_verify(cli.command) {
+        Ok(stdout) => CliResponse {
+            exit_code: ExitCode::Success,
+            stdout,
+            stderr: String::new(),
+        },
+        Err(err) => CliResponse {
+            exit_code: err.exit_code(),
+            stdout: String::new(),
+            stderr: err.to_string(),
+        },
+    }
+}
+
 /// Parses arguments with `clap` (mapping usage errors to Exit 4 instead of Exit 2) and runs command.
 pub fn run_cli<I, S>(args: I) -> Result<String, CliError>
 where
@@ -142,10 +226,39 @@ where
         },
     };
 
-    match cli.command {
+    if let Commands::Verify {
+        format,
+        seed,
+        config,
+    } = cli.command
+    {
+        let out = run_verify(&VerifyOptions {
+            config_path: config,
+            format,
+            seed_override: seed,
+        });
+        return if out.exit_code == ExitCode::Success {
+            Ok(out.stdout)
+        } else {
+            Err(CliError::VerifyFailure {
+                code: out.exit_code,
+                message: if out.stdout.is_empty() {
+                    out.stderr
+                } else {
+                    out.stdout
+                },
+            })
+        };
+    }
+
+    run_parsed_non_verify(cli.command)
+}
+
+fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
+    match command {
         Commands::Version => Ok(format!("lean-bridge {}", env!("CARGO_PKG_VERSION"))),
         Commands::Info => Ok(format!(
-            "lean-bridge {} (Phase 1 P1-1/P1-2/P1-3/P1-4/P1-5: config, cargo metadata, init, AST extractor, IR, sync, oracle/codecs, harness, gen-tests)",
+            "lean-bridge {} (Phase 1 P1-1..P1-6a: config, cargo metadata, init, AST extractor, IR, sync, oracle/codecs, harness, gen-tests, verify)",
             env!("CARGO_PKG_VERSION")
         )),
         Commands::Init { lean_version, dir } => {
@@ -169,6 +282,7 @@ where
             })?;
             Ok(outcome.summary)
         }
+        Commands::Verify { .. } => unreachable!("handled by caller"),
     }
 }
 

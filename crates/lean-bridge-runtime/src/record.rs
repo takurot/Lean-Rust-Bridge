@@ -140,6 +140,8 @@ pub struct CounterexampleRecord {
     pub expected: Option<serde_json::Value>,
     pub fixture_expected: Option<serde_json::Value>,
     pub actual: RecordedActual,
+    pub invariant_passed: bool,
+    pub postcondition_passed: bool,
     #[serde(with = "u64_str")]
     pub seed: u64,
     pub rng_algorithm: String,
@@ -180,6 +182,8 @@ pub enum RecordError {
     },
     #[error("missing completion record at {0}")]
     MissingCompletionRecord(PathBuf),
+    #[error("missing counterexample record at {0}")]
+    MissingCounterexampleRecord(PathBuf),
     #[error("failed reading or writing artifact {path}: {reason}")]
     Io { path: PathBuf, reason: String },
     #[error("failed to serialize record JSON: {0}")]
@@ -188,6 +192,8 @@ pub enum RecordError {
     Json(#[from] StrictJsonError),
     #[error("completion record verification mismatch: {0}")]
     CompletionMismatch(String),
+    #[error("counterexample record verification mismatch: {0}")]
+    CounterexampleMismatch(String),
 }
 
 impl RecordError {
@@ -196,10 +202,12 @@ impl RecordError {
         match self {
             Self::InvalidArtifactId { .. } => ExitCode::ConfigOrSyntaxError,
             Self::MissingCompletionRecord(_)
+            | Self::MissingCounterexampleRecord(_)
             | Self::Io { .. }
             | Self::Serialize(_)
             | Self::Json(_)
-            | Self::CompletionMismatch(_) => ExitCode::RuntimeOrIpcError,
+            | Self::CompletionMismatch(_)
+            | Self::CounterexampleMismatch(_) => ExitCode::RuntimeOrIpcError,
         }
     }
 }
@@ -376,6 +384,59 @@ pub fn verify_completion_record(
     Ok(record)
 }
 
+/// Loads and validates a `case.json` counterexample record using strict JSON rules.
+pub fn load_counterexample_record(path: &Path) -> Result<CounterexampleRecord, RecordError> {
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Err(RecordError::MissingCounterexampleRecord(path.to_path_buf()));
+        }
+        Err(e) => {
+            return Err(RecordError::Io {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            });
+        }
+    };
+    let record: CounterexampleRecord = parse_strict(&raw)?;
+    if record.schema_version != RECORD_SCHEMA_VERSION {
+        return Err(RecordError::CounterexampleMismatch(format!(
+            "unsupported schema_version {} (expected {RECORD_SCHEMA_VERSION})",
+            record.schema_version
+        )));
+    }
+    Ok(record)
+}
+
+/// Loads and verifies that `case.json` matches `target_id`, `run_id`, and `ir_digest`.
+pub fn verify_counterexample_record(
+    path: &Path,
+    expected_target_id: &str,
+    expected_run_id: &str,
+    expected_ir_digest: &str,
+) -> Result<CounterexampleRecord, RecordError> {
+    let record = load_counterexample_record(path)?;
+    if record.target_id != expected_target_id {
+        return Err(RecordError::CounterexampleMismatch(format!(
+            "target_id '{}' does not match expected '{}'",
+            record.target_id, expected_target_id
+        )));
+    }
+    if record.run_id != expected_run_id {
+        return Err(RecordError::CounterexampleMismatch(format!(
+            "run_id '{}' does not match expected '{}'",
+            record.run_id, expected_run_id
+        )));
+    }
+    if record.ir_digest != expected_ir_digest {
+        return Err(RecordError::CounterexampleMismatch(format!(
+            "ir_digest '{}' does not match expected '{}'",
+            record.ir_digest, expected_ir_digest
+        )));
+    }
+    Ok(record)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +490,8 @@ mod tests {
             expected: None,
             fixture_expected: None,
             actual: RecordedActual::panic("index out of bounds"),
+            invariant_passed: false,
+            postcondition_passed: false,
             seed: 18_446_744_073_709_551_615,
             rng_algorithm: "ChaCha".to_owned(),
             dependency_versions: build_dependency_versions(&deps),
@@ -461,6 +524,32 @@ mod tests {
 
         let roundtrip: CounterexampleRecord = parse_strict(&json_str).unwrap();
         assert_eq!(roundtrip, record);
+
+        let tmp_case = TestTempDir::new("p1-6a-case-verify");
+        let cpath = case_json_path(tmp_case.path(), "17").unwrap();
+        let missing_case =
+            verify_counterexample_record(&cpath, "Counter", "17", "deadbeef").unwrap_err();
+        assert_eq!(missing_case.exit_code(), ExitCode::RuntimeOrIpcError);
+        assert!(matches!(
+            missing_case,
+            RecordError::MissingCounterexampleRecord(_)
+        ));
+
+        write_json_atomic(&cpath, &record).unwrap();
+        assert_eq!(load_counterexample_record(&cpath).unwrap(), record);
+        assert_eq!(
+            verify_counterexample_record(&cpath, "Counter", "17", "deadbeef").unwrap(),
+            record
+        );
+        for (target, run, digest) in [
+            ("Other", "17", "deadbeef"),
+            ("Counter", "18", "deadbeef"),
+            ("Counter", "17", "wrong"),
+        ] {
+            let mm = verify_counterexample_record(&cpath, target, run, digest).unwrap_err();
+            assert_eq!(mm.exit_code(), ExitCode::RuntimeOrIpcError);
+            assert!(matches!(mm, RecordError::CounterexampleMismatch(_)));
+        }
 
         // Reject unknown keys inside `panic` object and invalid `seed` numbers
         let mut bad_panic = val.clone();

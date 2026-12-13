@@ -2,7 +2,9 @@
 
 use crate::cargo_meta::{resolve_cargo_lib, CargoMetaError};
 use crate::config::{ConfigError, LoadedConfig};
-use crate::extract::{extract_from_file, validate_config_against_ir, ExtractContext, ExtractError};
+use crate::extract::{
+    extract_from_file, validate_config_against_ir, ExtractContext, ExtractError, ExtractedTarget,
+};
 use crate::ir::normalize_source_rel_path;
 use crate::lean_gen::{generate_lean_bundle, LeanGenError};
 use crate::sync_engine::{
@@ -72,7 +74,15 @@ pub fn run_sync(opts: &SyncOptions) -> Result<SyncOutcome, SyncError> {
     };
     let extracted = extract_from_file(&loaded.resolved.target_source, &ctx)?;
     validate_config_against_ir(&loaded, &extracted)?;
+    run_sync_loaded(&loaded, &extracted, opts.check)
+}
 
+/// Runs Lean generation and deterministic sync using an already-loaded config and extracted IR.
+pub(crate) fn run_sync_loaded(
+    loaded: &LoadedConfig,
+    extracted: &ExtractedTarget,
+    check: bool,
+) -> Result<SyncOutcome, SyncError> {
     let bundle = generate_lean_bundle(&extracted.ir, &extracted.ir_digest)?;
     let lean_dir_norm = if loaded.config.project.lean_dir.trim() == "." {
         ".".to_owned()
@@ -93,7 +103,7 @@ pub fn run_sync(opts: &SyncOptions) -> Result<SyncOutcome, SyncError> {
         .collect::<BTreeMap<_, _>>();
 
     let plan = SyncPlan {
-        base_dir: loaded.base_dir,
+        base_dir: loaded.base_dir.clone(),
         managed_files,
         scaffold_files,
         managed_dirs: vec![ManagedDirScan {
@@ -102,14 +112,14 @@ pub fn run_sync(opts: &SyncOptions) -> Result<SyncOutcome, SyncError> {
         }],
     };
 
-    let report = execute_sync(&plan, opts.check)?;
+    let report = execute_sync(&plan, check)?;
     let summary = format!(
         "ir_digest={}\n{}",
         extracted.ir_digest,
-        report.format_summary(opts.check)
+        report.format_summary(check)
     );
     Ok(SyncOutcome {
-        ir_digest: extracted.ir_digest,
+        ir_digest: extracted.ir_digest.clone(),
         report,
         summary,
     })
