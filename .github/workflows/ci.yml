@@ -79,8 +79,6 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-    env:
-      LEAN_BRIDGE_TEST_TMPDIR: ${{ runner.temp }}/lean-bridge-tests
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -213,6 +211,8 @@ jobs:
 
       - name: Run full workspace tests (unit, E2E, acceptance A01-A10)
         shell: bash
+        env:
+          LEAN_BRIDGE_TEST_TMPDIR: ${{ runner.temp }}/lean-bridge-tests
         run: |
           set -euo pipefail
           mkdir -p "$LEAN_BRIDGE_TEST_TMPDIR"
