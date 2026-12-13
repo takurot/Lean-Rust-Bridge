@@ -431,10 +431,17 @@ fn render_type_aliases_and_checks(
 fn __lb_assert_clone_debug<T: ::std::clone::Clone + ::std::fmt::Debug>() {}
 
 const _: fn() = || {
-    __lb_assert_clone_debug::<__LbState>();
-    __lb_assert_clone_debug::<__LbEvent>();
-    __lb_assert_clone_debug::<__LbError>();
-    let _: fn(__LbState, __LbEvent) -> ::std::result::Result<__LbState, __LbError> = __lb_transition;
+",
+    );
+    for &ty in ordered_types {
+        let _ = writeln!(
+            out,
+            "    __lb_assert_clone_debug::<__LbModel_{}>();",
+            ty.name
+        );
+    }
+    out.push_str(
+        "    let _: fn(__LbState, __LbEvent) -> ::std::result::Result<__LbState, __LbError> = __lb_transition;
 };
 
 ",
@@ -881,13 +888,6 @@ fn render_strategies(
 fn render_type_strategy(out: &mut String, ty: &IrTypeDef, ranges: &BTreeMap<String, RangeSpec>) {
     match &ty.kind {
         IrTypeKind::Struct { fields } => {
-            // Note: construct struct via `__lb_strategy_helper` using `__LbWire_*` -> wait: wait!
-            // If we construct `<crate_mod_prefix>::Type`, we need `crate_mod_prefix` passed OR type alias per model!
-            // Even cleaner: `__LbType_<Name>` or we emit type aliases for ALL model types earlier or decode from Wire?
-            // Wait: constructing `<crate_mod_prefix>::Type { field: val }` is cleaner if we pass `crate_mod_prefix`, or alias `type __LbModel_<Name> = ...`!
-            // Wait: `render_strategies` can accept `crate_mod_prefix` OR we look up `type __LbModel_<Name>`! Let's check:
-            // Actually why not pass `type __LbModel_<Name>` inside `render_type_aliases_and_checks`? Then `__LbModel_<Name>` is usable everywhere cleanly!
-            // Wait — we aren't emitting `crate_mod_prefix` here right now unless we emit `type __LbModel_<Name>`! Let's fix that below!
             let _ = writeln!(
                 out,
                 "fn __lb_strategy_{}() -> ::proptest::strategy::BoxedStrategy<__LbModel_{}> {{",
@@ -1065,9 +1065,27 @@ fn render_conformance_test(out: &mut String, event_tags: &[&str]) {
         .collect();
 
     out.push_str(
-        r#"fn __lb_parse_opt_u32(name: &str) -> ::std::option::Option<::std::primitive::u32> {
-    let raw = ::std::env::var(name).ok()?;
-    match raw.parse::<::std::primitive::u32>() {
+        r#"fn __lb_opt_env_utf8(name: &str) -> ::std::option::Option<::std::string::String> {
+    match ::std::env::var(name) {
+        ::std::result::Result::Ok(raw) => ::std::option::Option::Some(raw),
+        ::std::result::Result::Err(::std::env::VarError::NotPresent) => ::std::option::Option::None,
+        ::std::result::Result::Err(::std::env::VarError::NotUnicode(_)) => {
+            panic!("[lean-bridge exit=4] non-UTF-8 environment variable for {name}");
+        }
+    }
+}
+
+fn __lb_opt_env_path(name: &str) -> ::std::option::Option<::std::path::PathBuf> {
+    let raw = ::std::env::var_os(name)?;
+    if raw.is_empty() {
+        panic!("[lean-bridge exit=4] empty path override for {name} is not allowed");
+    }
+    ::std::option::Option::Some(::std::path::PathBuf::from(raw))
+}
+
+fn __lb_parse_opt_u32(name: &str) -> ::std::option::Option<::std::primitive::u32> {
+    let raw = __lb_opt_env_utf8(name)?;
+    match ::lean_bridge_runtime::strict_json::parse_u32_str(&raw) {
         ::std::result::Result::Ok(v) => ::std::option::Option::Some(v),
         ::std::result::Result::Err(err) => {
             panic!("[lean-bridge exit=4] invalid {name}='{raw}': {err}");
@@ -1076,7 +1094,7 @@ fn render_conformance_test(out: &mut String, event_tags: &[&str]) {
 }
 
 fn __lb_parse_opt_pos_u64(name: &str) -> ::std::option::Option<::std::primitive::u64> {
-    let raw = ::std::env::var(name).ok()?;
+    let raw = __lb_opt_env_utf8(name)?;
     match ::lean_bridge_runtime::strict_json::parse_u64_str(&raw) {
         ::std::result::Result::Ok(v) if v > 0 => ::std::option::Option::Some(v),
         ::std::result::Result::Ok(_) => {
@@ -1089,7 +1107,7 @@ fn __lb_parse_opt_pos_u64(name: &str) -> ::std::option::Option<::std::primitive:
 }
 
 fn __lb_parse_opt_u64(name: &str) -> ::std::option::Option<::std::primitive::u64> {
-    let raw = ::std::env::var(name).ok()?;
+    let raw = __lb_opt_env_utf8(name)?;
     match ::lean_bridge_runtime::strict_json::parse_u64_str(&raw) {
         ::std::result::Result::Ok(v) => ::std::option::Option::Some(v),
         ::std::result::Result::Err(err) => {
@@ -1162,8 +1180,8 @@ fn lean_bridge_conformance() {
         }
     };
 
-    let run_id = ::std::env::var("LEAN_BRIDGE_RUN_ID")
-        .unwrap_or_else(|_| "manual".to_owned());
+    let run_id = __lb_opt_env_utf8("LEAN_BRIDGE_RUN_ID")
+        .unwrap_or_else(|| "manual".to_owned());
     if let ::std::result::Result::Err(err) =
         ::lean_bridge_runtime::record::validate_safe_artifact_id("run_id", &run_id)
     {
@@ -1182,8 +1200,8 @@ fn lean_bridge_conformance() {
     let test_timeout_ms = __lb_parse_opt_pos_u64("LEAN_BRIDGE_TEST_TIMEOUT_MS")
         .unwrap_or(__LB_TEST_TIMEOUT_MS);
 
-    let base_dir = match ::std::env::var_os("LEAN_BRIDGE_BASE_DIR") {
-        ::std::option::Option::Some(v) => ::std::path::PathBuf::from(v),
+    let base_dir = match __lb_opt_env_path("LEAN_BRIDGE_BASE_DIR") {
+        ::std::option::Option::Some(v) => v,
         ::std::option::Option::None => {
             let manifest_dir = ::std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
             if __LB_BASE_OFFSET.is_empty() {
@@ -1194,12 +1212,12 @@ fn lean_bridge_conformance() {
         }
     };
 
-    let cases_path = match ::std::env::var_os("LEAN_BRIDGE_CASES_FILE") {
-        ::std::option::Option::Some(v) => ::std::path::PathBuf::from(v),
+    let cases_path = match __lb_opt_env_path("LEAN_BRIDGE_CASES_FILE") {
+        ::std::option::Option::Some(v) => v,
         ::std::option::Option::None => base_dir.join(__LB_CASES_REL_PATH),
     };
-    let artifact_dir = match ::std::env::var_os("LEAN_BRIDGE_ARTIFACT_DIR") {
-        ::std::option::Option::Some(v) => ::std::path::PathBuf::from(v),
+    let artifact_dir = match __lb_opt_env_path("LEAN_BRIDGE_ARTIFACT_DIR") {
+        ::std::option::Option::Some(v) => v,
         ::std::option::Option::None => base_dir.join("target/lean-bridge"),
     };
 
@@ -1210,8 +1228,8 @@ fn lean_bridge_conformance() {
     );
     oracle_cfg.timeout = ::std::time::Duration::from_millis(oracle_timeout_ms);
     oracle_cfg.test_timeout = ::std::time::Duration::from_millis(test_timeout_ms);
-    if let ::std::option::Option::Some(cwd) = ::std::env::var_os("LEAN_BRIDGE_ORACLE_CWD") {
-        oracle_cfg.cwd = ::std::option::Option::Some(::std::path::PathBuf::from(cwd));
+    if let ::std::option::Option::Some(cwd) = __lb_opt_env_path("LEAN_BRIDGE_ORACLE_CWD") {
+        oracle_cfg.cwd = ::std::option::Option::Some(cwd);
     }
 
     let mut oracle = match ::lean_bridge_runtime::oracle::OracleClient::spawn(oracle_cfg) {

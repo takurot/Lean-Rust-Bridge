@@ -563,7 +563,7 @@ fn generated_test_compiles_offline_enforces_api_contracts_and_executes_harness_r
     assert_eq!(pass_comp.fixture_cases_executed, 2);
     assert_eq!(pass_comp.random_valid_cases_executed, 32);
 
-    // 3. Invalid LEAN_BRIDGE_RUN_ID rejected upfront with exit=4 (path traversal blocked)
+    // 3. Invalid LEAN_BRIDGE_RUN_ID and non-canonical/empty env overrides rejected upfront with exit=4
     let bad_run_id = Command::new("cargo")
         .current_dir(tmp.path())
         .env("CARGO_TARGET_DIR", target_cache.path())
@@ -574,6 +574,28 @@ fn generated_test_compiles_offline_enforces_api_contracts_and_executes_harness_r
         .unwrap();
     assert!(!bad_run_id.status.success());
     assert!(String::from_utf8_lossy(&bad_run_id.stdout).contains("[lean-bridge exit=4]"));
+
+    let bad_u32_env = Command::new("cargo")
+        .current_dir(tmp.path())
+        .env("CARGO_TARGET_DIR", target_cache.path())
+        .env("LEAN_BRIDGE_ORACLE_BIN", &oracle_bin)
+        .env("LEAN_BRIDGE_PROPTEST_CASES", "+1")
+        .args(["test", "--offline", "--test", "lean_bridge_generated"])
+        .output()
+        .unwrap();
+    assert!(!bad_u32_env.status.success());
+    assert!(String::from_utf8_lossy(&bad_u32_env.stdout).contains("[lean-bridge exit=4]"));
+
+    let empty_cwd_env = Command::new("cargo")
+        .current_dir(tmp.path())
+        .env("CARGO_TARGET_DIR", target_cache.path())
+        .env("LEAN_BRIDGE_ORACLE_BIN", &oracle_bin)
+        .env("LEAN_BRIDGE_ORACLE_CWD", "")
+        .args(["test", "--offline", "--test", "lean_bridge_generated"])
+        .output()
+        .unwrap();
+    assert!(!empty_cwd_env.status.success());
+    assert!(String::from_utf8_lossy(&empty_cwd_env.stdout).contains("[lean-bridge exit=4]"));
 
     // 4. Oracle spawn failure writes Exit 6 completion.json before panicking
     let missing_oracle = Command::new("cargo")
