@@ -1,32 +1,8 @@
 use lean_bridge_runtime::audit::{run_lake_audit, AuditVerdict, LakeAuditOutcome};
+use lean_bridge_runtime::test_support::TestTempDir;
 use std::fs::{self, OpenOptions};
-use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
-
-static SEQ: AtomicUsize = AtomicUsize::new(1);
-
-struct TempDir(PathBuf);
-impl TempDir {
-    fn new(name: &str) -> Self {
-        let root = PathBuf::from("/Volumes/Storage/private/lean-rust-bridge-tmp");
-        fs::create_dir_all(&root).unwrap();
-        let dir = root.join(format!(
-            "p1-3-cli-{name}-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 const COUNTER_RUST_SRC: &str = r#"/// @lean_bridge model
 #[derive(Clone, Debug)]
@@ -109,25 +85,25 @@ pub fn apply_event(s: State, e: Event) -> Result<State, Error> {
 #[test]
 fn cli_sync_counter_lifecycle_drift_safety_and_real_lean_audit() {
     let bin = env!("CARGO_BIN_EXE_lean-bridge");
-    let tmp = TempDir::new("counter");
+    let tmp = TestTempDir::new("p1-3-cli-counter");
 
     // Seed Cargo project + lean-bridge init
     fs::write(
-        tmp.0.join("Cargo.toml"),
+        tmp.path().join("Cargo.toml"),
         "[package]\nname = \"counter-sync-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/counter.rs\"\n",
     )
     .unwrap();
-    fs::create_dir_all(tmp.0.join("src")).unwrap();
-    fs::write(tmp.0.join("src/counter.rs"), COUNTER_RUST_SRC).unwrap();
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(tmp.path().join("src/counter.rs"), COUNTER_RUST_SRC).unwrap();
 
     let init_out = Command::new(bin)
         .args(["init", "--lean-version", "4.34.1", "--dir"])
-        .arg(&tmp.0)
+        .arg(tmp.path())
         .output()
         .unwrap();
     assert_eq!(init_out.status.code(), Some(0));
 
-    let cfg_path = tmp.0.join("lean-bridge.toml");
+    let cfg_path = tmp.path().join("lean-bridge.toml");
     // Before first sync, `sync --check` detects missing files -> Exit 1 and writes nothing.
     let pre_check = Command::new(bin)
         .args(["sync", "--check", "--config"])
@@ -135,7 +111,7 @@ fn cli_sync_counter_lifecycle_drift_safety_and_real_lean_audit() {
         .output()
         .unwrap();
     assert_eq!(pre_check.status.code(), Some(1));
-    assert!(!tmp.0.join("spec/Generated").exists());
+    assert!(!tmp.path().join("spec/Generated").exists());
 
     // First `sync` -> Exit 0, creates Generated + starter Models/Proofs.
     let sync1 = Command::new(bin)
@@ -149,11 +125,11 @@ fn cli_sync_counter_lifecycle_drift_safety_and_real_lean_audit() {
         "stderr: {}",
         String::from_utf8_lossy(&sync1.stderr)
     );
-    assert!(tmp.0.join("spec/Generated/Counter.lean").is_file());
-    assert!(tmp.0.join("spec/Generated/Goals.lean").is_file());
-    assert!(tmp.0.join("spec/Generated/Audit.lean").is_file());
-    assert!(tmp.0.join("spec/Models/Counter.lean").is_file());
-    assert!(tmp.0.join("spec/Proofs/Counter.lean").is_file());
+    assert!(tmp.path().join("spec/Generated/Counter.lean").is_file());
+    assert!(tmp.path().join("spec/Generated/Goals.lean").is_file());
+    assert!(tmp.path().join("spec/Generated/Audit.lean").is_file());
+    assert!(tmp.path().join("spec/Models/Counter.lean").is_file());
+    assert!(tmp.path().join("spec/Proofs/Counter.lean").is_file());
 
     // `sync --check` -> Exit 0.
     let check_ok = Command::new(bin)
@@ -164,7 +140,7 @@ fn cli_sync_counter_lifecycle_drift_safety_and_real_lean_audit() {
     assert_eq!(check_ok.status.code(), Some(0));
 
     // Backdate mtime on generated file, edit Rust function body only (A05) -> `sync` skips rewrite (mtime unchanged).
-    let gen_counter = tmp.0.join("spec/Generated/Counter.lean");
+    let gen_counter = tmp.path().join("spec/Generated/Counter.lean");
     let past = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
     OpenOptions::new()
         .write(true)
@@ -175,7 +151,7 @@ fn cli_sync_counter_lifecycle_drift_safety_and_real_lean_audit() {
     let mtime_before = fs::metadata(&gen_counter).unwrap().modified().unwrap();
 
     fs::write(
-        tmp.0.join("src/counter.rs"),
+        tmp.path().join("src/counter.rs"),
         COUNTER_RUST_SRC.replace("s.count + 1", "s.count + 2"),
     )
     .unwrap();
@@ -189,7 +165,7 @@ fn cli_sync_counter_lifecycle_drift_safety_and_real_lean_audit() {
     assert_eq!(mtime_before, mtime_after);
 
     // Build + audit starter scaffolds in real Lean 4.34.1 -> compiles cleanly, fails Audit (Exit 2 via sorryAx).
-    let spec_dir = tmp.0.join("spec");
+    let spec_dir = tmp.path().join("spec");
     match run_lake_audit(&spec_dir, None) {
         LakeAuditOutcome::Audited(AuditVerdict::Failed(report)) => {
             assert_eq!(report.target, "Counter");
@@ -344,20 +320,20 @@ end Spec
 #[test]
 fn cli_sync_non_counter_target_builds_and_audits_in_lean() {
     let bin = env!("CARGO_BIN_EXE_lean-bridge");
-    let tmp = TempDir::new("vault");
+    let tmp = TestTempDir::new("p1-3-cli-vault");
 
     fs::write(
-        tmp.0.join("Cargo.toml"),
+        tmp.path().join("Cargo.toml"),
         "[package]\nname = \"vault-sync-test\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\npath = \"src/vault.rs\"\n",
     )
     .unwrap();
-    fs::create_dir_all(tmp.0.join("src")).unwrap();
-    fs::write(tmp.0.join("src/vault.rs"), VAULT_RUST_SRC).unwrap();
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(tmp.path().join("src/vault.rs"), VAULT_RUST_SRC).unwrap();
 
     assert_eq!(
         Command::new(bin)
             .args(["init", "--lean-version", "4.34.1", "--dir"])
-            .arg(&tmp.0)
+            .arg(tmp.path())
             .output()
             .unwrap()
             .status
@@ -382,11 +358,11 @@ cases_file = "lean-bridge/cases.jsonl"
 [generation.ranges]
 "State.UInt8" = [0, 1]
 "#;
-    let cfg_path = tmp.0.join("lean-bridge.toml");
+    let cfg_path = tmp.path().join("lean-bridge.toml");
     fs::write(&cfg_path, cfg_toml).unwrap();
 
     // Update Lake roots for non-Counter target `Vault`.
-    let spec_dir = tmp.0.join("spec");
+    let spec_dir = tmp.path().join("spec");
     let lakefile = fs::read_to_string(spec_dir.join("lakefile.toml"))
         .unwrap()
         .replace("Counter", "Vault");

@@ -3,20 +3,22 @@
 use counter_poc::{Error, Event, State};
 use lean_bridge_runtime::oracle::{OracleClient, OracleConfig};
 use lean_bridge_runtime::protocol::{WireResult, WireUnitEnum};
+use lean_bridge_runtime::test_support::{test_tmp_root, TestTempDir};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 use std::thread;
 use std::time::Duration;
 
 pub const IR_DIGEST: &str = "phase0-counter-v1";
-pub const TMP_ROOT: &str = "/Volumes/Storage/private/lean-rust-bridge-tmp";
+
+pub fn tmp_root() -> PathBuf {
+    test_tmp_root()
+}
 
 static BUILT_BINS: OnceLock<(PathBuf, PathBuf)> = OnceLock::new();
-static SANDBOX_SEQ: AtomicUsize = AtomicUsize::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,8 +72,9 @@ pub fn ensure_lean_binaries() -> &'static (PathBuf, PathBuf) {
         let oracle_bin = spec.join(".lake/build/bin/oracle");
         let audit_bin = spec.join(".lake/build/bin/audit");
 
-        fs::create_dir_all(TMP_ROOT).expect("create TMP_ROOT");
-        let lock_path = PathBuf::from(TMP_ROOT).join("lake-build.lock");
+        let root = tmp_root();
+        fs::create_dir_all(&root).expect("create test tmp_root");
+        let lock_path = root.join("lake-build.lock");
         let _guard = acquire_file_lock(&lock_path);
 
         let status = Command::new("lake")
@@ -105,22 +108,17 @@ pub fn spawn_counter_oracle() -> OracleClient {
     OracleClient::spawn(cfg).expect("spawn real Lean counter oracle")
 }
 
-/// Isolated RAII-cleaned copy of `examples/counter-poc/spec/` under `/Volumes/Storage/private/lean-rust-bridge-tmp`.
+/// Isolated RAII-cleaned copy of `examples/counter-poc/spec/` under [`tmp_root()`].
 pub struct TempSpecDir {
     pub path: PathBuf,
+    _tmp: TestTempDir,
 }
 
 impl TempSpecDir {
     pub fn new(label: &str) -> Self {
         ensure_lean_binaries();
-        fs::create_dir_all(TMP_ROOT).expect("create TMP_ROOT");
-        let seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            PathBuf::from(TMP_ROOT).join(format!("audit-{label}-{}-{seq}", std::process::id()));
-        if dir.exists() {
-            let _ = fs::remove_dir_all(&dir);
-        }
-        fs::create_dir_all(&dir).expect("create TempSpecDir");
+        let tmp = TestTempDir::new(&format!("audit-{label}"));
+        let dir = tmp.path().to_path_buf();
 
         let src = spec_dir();
         for rel in ["Generated", "Models", "Proofs"] {
@@ -136,13 +134,10 @@ impl TempSpecDir {
         copy_dir_all(&src.join(".lake/build/ir"), &build_dst.join("ir"))
             .expect("copy .lake/build/ir");
 
-        Self { path: dir }
-    }
-}
-
-impl Drop for TempSpecDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        Self {
+            path: dir,
+            _tmp: tmp,
+        }
     }
 }
 
