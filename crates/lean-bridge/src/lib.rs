@@ -3,16 +3,19 @@
 pub mod cargo_meta;
 pub mod config;
 pub mod extract;
+pub mod gen_tests;
 pub mod ident;
 pub mod init;
 pub mod ir;
 pub mod lean_gen;
 pub mod sync;
 pub mod sync_engine;
+pub mod test_gen;
 
 use crate::cargo_meta::CargoMetaError;
 use crate::config::ConfigError;
 use crate::extract::ExtractError;
+use crate::gen_tests::{run_gen_tests, GenTestsError, GenTestsOptions};
 use crate::init::{run_init, InitError, InitOptions};
 use crate::sync::{run_sync, SyncError, SyncOptions};
 use clap::{error::ErrorKind, Parser, Subcommand};
@@ -54,6 +57,15 @@ pub enum Commands {
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
     },
+    /// Generate or verify the Rust integration test harness (tests/lean_bridge_generated.rs).
+    GenTests {
+        /// Check for drift or extra managed Rust test files without writing anything (exits 1 on drift).
+        #[arg(long)]
+        check: bool,
+        /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+    },
     /// Print CLI version.
     Version,
     /// Print CLI and phase status information.
@@ -77,6 +89,8 @@ pub enum CliError {
     Extract(#[from] ExtractError),
     #[error(transparent)]
     Sync(#[from] SyncError),
+    #[error(transparent)]
+    GenTests(#[from] GenTestsError),
 }
 
 impl CliError {
@@ -89,6 +103,7 @@ impl CliError {
             Self::Init(e) => e.exit_code(),
             Self::Extract(e) => e.exit_code(),
             Self::Sync(e) => e.exit_code(),
+            Self::GenTests(e) => e.exit_code(),
         }
     }
 }
@@ -130,7 +145,7 @@ where
     match cli.command {
         Commands::Version => Ok(format!("lean-bridge {}", env!("CARGO_PKG_VERSION"))),
         Commands::Info => Ok(format!(
-            "lean-bridge {} (Phase 1 P1-1/P1-2/P1-3: config, cargo metadata, init, AST extractor, IR, sync)",
+            "lean-bridge {} (Phase 1 P1-1/P1-2/P1-3/P1-4/P1-5: config, cargo metadata, init, AST extractor, IR, sync, oracle/codecs, harness, gen-tests)",
             env!("CARGO_PKG_VERSION")
         )),
         Commands::Init { lean_version, dir } => {
@@ -142,6 +157,13 @@ where
         }
         Commands::Sync { check, config } => {
             let outcome = run_sync(&SyncOptions {
+                config_path: config,
+                check,
+            })?;
+            Ok(outcome.summary)
+        }
+        Commands::GenTests { check, config } => {
+            let outcome = run_gen_tests(&GenTestsOptions {
                 config_path: config,
                 check,
             })?;

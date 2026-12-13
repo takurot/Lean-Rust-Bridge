@@ -1,0 +1,1548 @@
+//! Deterministic Rust integration test generator (`tests/lean_bridge_generated.rs`).
+
+use crate::config::{Config, RangeSpec};
+use crate::ident::{
+    is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_target_id_ident,
+};
+use crate::ir::{
+    normalize_source_rel_path, IrDocument, IrPrimitive, IrTypeDef, IrTypeKind, IrTypeRef,
+};
+use crate::sync_engine::{ManagedFile, MarkerKind};
+use lean_bridge_runtime::oracle::ExitCode;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use thiserror::Error;
+
+const DEFAULT_MAX_SHRINK_ITERS: u32 = 1024;
+
+/// Errors raised when generating `tests/lean_bridge_generated.rs` from Normalized IR and config.
+#[derive(Debug, Error)]
+pub enum TestGenError {
+    #[error("invalid configuration or IR input for Rust test generation: {0}")]
+    InvalidInput(String),
+    #[error("unknown model type reference '{0}' in IR")]
+    UnknownModelReference(String),
+    #[error("cyclic model type dependency involving '{0}'")]
+    CyclicTypes(String),
+}
+
+impl TestGenError {
+    /// All IR / config / path validation errors map to `ExitCode::ConfigOrSyntaxError` (4).
+    pub fn exit_code(&self) -> ExitCode {
+        ExitCode::ConfigOrSyntaxError
+    }
+}
+
+/// Generates a deterministic Rust integration test file backed by `lean_bridge_runtime::harness`.
+pub fn generate_rust_test_file(
+    ir: &IrDocument,
+    ir_digest: &str,
+    config: &Config,
+) -> Result<ManagedFile, TestGenError> {
+    validate_inputs_for_test_gen(ir, ir_digest, config)?;
+    let ordered_types = topological_sort_types(&ir.types)?;
+
+    let rust_header = MarkerKind::Rust.format_header(ir.ir_version, ir_digest);
+    let base_offset = compute_base_offset(&config.project.rust_manifest)?;
+    let cases_rel =
+        normalize_source_rel_path(&config.target.cases_file).map_err(TestGenError::InvalidInput)?;
+
+    let crate_mod_prefix = render_module_prefix(&ir.module_path);
+    let state_ty = &ir.transition.state_type;
+    let event_ty = &ir.transition.event_type;
+    let error_ty = &ir.transition.error_type;
+    let transition_fn = &ir.transition.name;
+
+    let type_map: BTreeMap<&str, &IrTypeDef> = ordered_types
+        .iter()
+        .map(|t| (t.name.as_str(), *t))
+        .collect();
+    let event_tags = match &type_map[event_ty.as_str()].kind {
+        IrTypeKind::Enum { variants } => {
+            variants.iter().map(|v| v.name.as_str()).collect::<Vec<_>>()
+        }
+        IrTypeKind::Struct { .. } => unreachable!("validated above"),
+    };
+
+    let mut out = String::with_capacity(8192);
+    out.push_str(&rust_header);
+    out.push_str("#![allow(warnings, clippy::all, clippy::pedantic)]\n\n");
+
+    render_baked_constants(&mut out, ir, ir_digest, config, &base_offset, &cases_rel);
+    render_type_aliases_and_checks(
+        &mut out,
+        &crate_mod_prefix,
+        &ordered_types,
+        state_ty,
+        event_ty,
+        error_ty,
+        transition_fn,
+    );
+    render_wire_codecs(
+        &mut out,
+        &ordered_types,
+        &crate_mod_prefix,
+        state_ty,
+        event_ty,
+        error_ty,
+    );
+    render_strategies(
+        &mut out,
+        &ordered_types,
+        &config.generation.ranges,
+        state_ty,
+        event_ty,
+    );
+    render_conformance_test(&mut out, &event_tags);
+
+    Ok(ManagedFile {
+        content: out.into_bytes(),
+        marker_kind: MarkerKind::Rust,
+    })
+}
+
+fn validate_inputs_for_test_gen(
+    ir: &IrDocument,
+    ir_digest: &str,
+    config: &Config,
+) -> Result<(), TestGenError> {
+    if ir_digest.len() != 64 || !ir_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(TestGenError::InvalidInput(format!(
+            "ir_digest must be a 64-char hex SHA-256 digest, got '{ir_digest}'"
+        )));
+    }
+    if !is_valid_target_id_ident(&ir.target_id) || is_reserved_generated_module_name(&ir.target_id)
+    {
+        return Err(TestGenError::InvalidInput(format!(
+            "invalid or reserved target.id '{}'",
+            ir.target_id
+        )));
+    }
+    validate_module_path_segments(&ir.module_path)?;
+
+    if !is_rust_lean_ident(&ir.transition.name) {
+        return Err(TestGenError::InvalidInput(format!(
+            "invalid transition name '{}'",
+            ir.transition.name
+        )));
+    }
+    if config.verification.oracle_timeout_ms == 0 || config.verification.test_timeout_ms == 0 {
+        return Err(TestGenError::InvalidInput(
+            "verification oracle_timeout_ms and test_timeout_ms must be > 0".to_owned(),
+        ));
+    }
+
+    let mut type_map = BTreeMap::new();
+    for ty in &ir.types {
+        if !is_rust_lean_ident(&ty.name) {
+            return Err(TestGenError::InvalidInput(format!(
+                "invalid model type name '{}'",
+                ty.name
+            )));
+        }
+        if type_map.insert(ty.name.as_str(), ty).is_some() {
+            return Err(TestGenError::InvalidInput(format!(
+                "duplicate model type '{}'",
+                ty.name
+            )));
+        }
+        match &ty.kind {
+            IrTypeKind::Struct { fields } => {
+                if fields.is_empty() {
+                    return Err(TestGenError::InvalidInput(format!(
+                        "struct '{}' cannot be empty",
+                        ty.name
+                    )));
+                }
+                for field in fields {
+                    if !is_rust_lean_ident(&field.name) {
+                        return Err(TestGenError::InvalidInput(format!(
+                            "invalid struct field '{}.{}'",
+                            ty.name, field.name
+                        )));
+                    }
+                }
+            }
+            IrTypeKind::Enum { variants } => {
+                if variants.is_empty() {
+                    return Err(TestGenError::InvalidInput(format!(
+                        "enum '{}' cannot be empty",
+                        ty.name
+                    )));
+                }
+                for variant in variants {
+                    if !is_rust_lean_ident(&variant.name) {
+                        return Err(TestGenError::InvalidInput(format!(
+                            "invalid enum variant '{}::{}'",
+                            ty.name, variant.name
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    for role in [
+        ir.transition.state_type.as_str(),
+        ir.transition.event_type.as_str(),
+        ir.transition.error_type.as_str(),
+    ] {
+        if !type_map.contains_key(role) {
+            return Err(TestGenError::UnknownModelReference(role.to_owned()));
+        }
+    }
+
+    match &type_map[ir.transition.event_type.as_str()].kind {
+        IrTypeKind::Enum { variants } if variants.iter().all(|v| v.payload.is_none()) => {}
+        _ => {
+            return Err(TestGenError::InvalidInput(format!(
+                "Event type '{}' must be a unit-only enum",
+                ir.transition.event_type
+            )));
+        }
+    }
+
+    validate_ranges(&type_map, &config.generation.ranges)?;
+    Ok(())
+}
+
+fn validate_module_path_segments(module_path: &str) -> Result<(), TestGenError> {
+    let segs: Vec<&str> = module_path.split("::").collect();
+    if module_path.is_empty() || segs.iter().any(|s| !is_rust_ident(s)) {
+        return Err(TestGenError::InvalidInput(format!(
+            "invalid Rust module_path '{module_path}'"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_ranges(
+    type_map: &BTreeMap<&str, &IrTypeDef>,
+    ranges: &BTreeMap<String, RangeSpec>,
+) -> Result<(), TestGenError> {
+    for (key, range) in ranges {
+        let Some((ty_name, field_name)) = key.split_once('.') else {
+            return Err(TestGenError::InvalidInput(format!(
+                "invalid range key '{key}' (expected `<StructType>.<field>`)"
+            )));
+        };
+        if field_name.contains('.') {
+            return Err(TestGenError::InvalidInput(format!(
+                "invalid nested range key '{key}'"
+            )));
+        }
+        if range.min > range.max {
+            return Err(TestGenError::InvalidInput(format!(
+                "empty generation range for '{key}': min ({}) > max ({})",
+                range.min, range.max
+            )));
+        }
+        let Some(ty_def) = type_map.get(ty_name) else {
+            return Err(TestGenError::InvalidInput(format!(
+                "range key '{key}' references unknown model '{ty_name}'"
+            )));
+        };
+        let IrTypeKind::Struct { fields } = &ty_def.kind else {
+            return Err(TestGenError::InvalidInput(format!(
+                "range key '{key}' targets enum '{ty_name}', which has no fields"
+            )));
+        };
+        let Some(field) = fields.iter().find(|f| f.name == field_name) else {
+            return Err(TestGenError::InvalidInput(format!(
+                "struct '{ty_name}' has no field '{field_name}'"
+            )));
+        };
+        let IrTypeRef::Primitive(prim) = field.ty else {
+            return Err(TestGenError::InvalidInput(format!(
+                "range key '{key}' targets non-primitive field"
+            )));
+        };
+        let Some(max_allowed) = prim.max_uint_value() else {
+            return Err(TestGenError::InvalidInput(format!(
+                "range key '{key}' targets `bool` field, which does not accept integer ranges"
+            )));
+        };
+        if range.max > max_allowed {
+            return Err(TestGenError::InvalidInput(format!(
+                "range max ({}) for '{key}' exceeds {}::MAX ({})",
+                range.max,
+                prim.rust_name(),
+                max_allowed
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Computes the relative path from the directory containing `rust_manifest` back to config `base_dir`.
+fn compute_base_offset(rust_manifest: &str) -> Result<String, TestGenError> {
+    let norm = normalize_source_rel_path(rust_manifest).map_err(TestGenError::InvalidInput)?;
+    let Some((parent, _)) = norm.rsplit_once('/') else {
+        return Ok(String::new());
+    };
+    if parent.is_empty() {
+        return Ok(String::new());
+    }
+    let ups = vec![".."; parent.split('/').count()];
+    Ok(ups.join("/"))
+}
+
+fn render_module_prefix(module_path: &str) -> String {
+    format!("::{module_path}")
+}
+
+/// Deterministically sorts types so dependencies appear before dependents, preserving IR order on ties.
+fn topological_sort_types(types: &[IrTypeDef]) -> Result<Vec<&IrTypeDef>, TestGenError> {
+    let n = types.len();
+    let mut name_to_idx = BTreeMap::new();
+    for (idx, ty) in types.iter().enumerate() {
+        name_to_idx.insert(ty.name.as_str(), idx);
+    }
+
+    let mut in_degree = vec![0usize; n];
+    let mut dependents = vec![BTreeSet::<usize>::new(); n];
+
+    for (u, ty) in types.iter().enumerate() {
+        let mut deps = BTreeSet::new();
+        let refs: Vec<&IrTypeRef> = match &ty.kind {
+            IrTypeKind::Struct { fields } => fields.iter().map(|f| &f.ty).collect(),
+            IrTypeKind::Enum { variants } => {
+                variants.iter().filter_map(|v| v.payload.as_ref()).collect()
+            }
+        };
+        for ty_ref in refs {
+            if let IrTypeRef::Model(dep_name) = ty_ref {
+                let &dep_idx = name_to_idx
+                    .get(dep_name.as_str())
+                    .ok_or_else(|| TestGenError::UnknownModelReference(dep_name.clone()))?;
+                if dep_idx == u {
+                    return Err(TestGenError::CyclicTypes(ty.name.clone()));
+                }
+                deps.insert(dep_idx);
+            }
+        }
+        in_degree[u] = deps.len();
+        for dep_idx in deps {
+            dependents[dep_idx].insert(u);
+        }
+    }
+
+    let mut ready = BTreeSet::new();
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            ready.insert(idx);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(n);
+    while let Some(v) = ready.pop_first() {
+        ordered.push(&types[v]);
+        for &u in &dependents[v] {
+            in_degree[u] -= 1;
+            if in_degree[u] == 0 {
+                ready.insert(u);
+            }
+        }
+    }
+
+    if ordered.len() != n {
+        let cyclic_name = in_degree
+            .iter()
+            .enumerate()
+            .find(|(_, &deg)| deg > 0)
+            .map(|(i, _)| types[i].name.clone())
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        return Err(TestGenError::CyclicTypes(cyclic_name));
+    }
+
+    Ok(ordered)
+}
+
+fn render_baked_constants(
+    out: &mut String,
+    ir: &IrDocument,
+    ir_digest: &str,
+    config: &Config,
+    base_offset: &str,
+    cases_rel: &str,
+) {
+    let _ = writeln!(out, "const __LB_TARGET_ID: &str = {:?};", ir.target_id);
+    let _ = writeln!(out, "const __LB_IR_DIGEST: &str = {:?};", ir_digest);
+    let _ = writeln!(out, "const __LB_BASE_OFFSET: &str = {:?};", base_offset);
+    let _ = writeln!(out, "const __LB_CASES_REL_PATH: &str = {:?};", cases_rel);
+    let _ = writeln!(
+        out,
+        "const __LB_PROPTEST_CASES: ::std::primitive::u32 = {};",
+        config.verification.proptest_cases
+    );
+    let _ = writeln!(
+        out,
+        "const __LB_MAX_REJECTS: ::std::primitive::u32 = {};",
+        config.verification.max_rejects
+    );
+    let _ = writeln!(
+        out,
+        "const __LB_MAX_SHRINK_ITERS: ::std::primitive::u32 = {};",
+        DEFAULT_MAX_SHRINK_ITERS
+    );
+    let _ = writeln!(
+        out,
+        "const __LB_SEED: ::std::primitive::u64 = {}u64;",
+        config.verification.seed
+    );
+    let _ = writeln!(
+        out,
+        "const __LB_ORACLE_TIMEOUT_MS: ::std::primitive::u64 = {}u64;",
+        config.verification.oracle_timeout_ms
+    );
+    let _ = writeln!(
+        out,
+        "const __LB_TEST_TIMEOUT_MS: ::std::primitive::u64 = {}u64;",
+        config.verification.test_timeout_ms
+    );
+    out.push('\n');
+}
+
+fn render_type_aliases_and_checks(
+    out: &mut String,
+    crate_mod_prefix: &str,
+    ordered_types: &[&IrTypeDef],
+    state_ty: &str,
+    event_ty: &str,
+    error_ty: &str,
+    transition_fn: &str,
+) {
+    for &ty in ordered_types {
+        let _ = writeln!(
+            out,
+            "type __LbModel_{} = {crate_mod_prefix}::{};",
+            ty.name, ty.name
+        );
+    }
+    let _ = writeln!(out, "type __LbState = __LbModel_{state_ty};");
+    let _ = writeln!(out, "type __LbEvent = __LbModel_{event_ty};");
+    let _ = writeln!(out, "type __LbError = __LbModel_{error_ty};");
+    let _ = writeln!(
+        out,
+        "use {crate_mod_prefix}::{transition_fn} as __lb_transition;"
+    );
+    out.push_str(
+        "
+fn __lb_assert_clone_debug<T: ::std::clone::Clone + ::std::fmt::Debug>() {}
+
+const _: fn() = || {
+",
+    );
+    for &ty in ordered_types {
+        let _ = writeln!(
+            out,
+            "    __lb_assert_clone_debug::<__LbModel_{}>();",
+            ty.name
+        );
+    }
+    out.push_str(
+        "    let _: fn(__LbState, __LbEvent) -> ::std::result::Result<__LbState, __LbError> = __lb_transition;
+};
+
+",
+    );
+}
+
+fn render_wire_codecs(
+    out: &mut String,
+    ordered_types: &[&IrTypeDef],
+    crate_mod_prefix: &str,
+    state_ty: &str,
+    event_ty: &str,
+    error_ty: &str,
+) {
+    for &ty in ordered_types {
+        match &ty.kind {
+            IrTypeKind::Struct { fields } => {
+                render_struct_wire_type(out, ty, fields, crate_mod_prefix)
+            }
+            IrTypeKind::Enum { variants } => {
+                render_enum_wire_type(out, ty, variants, crate_mod_prefix)
+            }
+        }
+    }
+
+    let _ = writeln!(out, "struct __LbCodec;");
+    let _ = writeln!(
+        out,
+        "impl ::lean_bridge_runtime::harness::BridgeCodec for __LbCodec {{"
+    );
+    let _ = writeln!(out, "    type State = __LbState;");
+    let _ = writeln!(out, "    type Event = __LbEvent;");
+    let _ = writeln!(
+        out,
+        "    type Output = ::std::result::Result<__LbState, __LbError>;"
+    );
+    let _ = writeln!(out, "    type WireState = __LbWire_{state_ty};");
+    let _ = writeln!(out, "    type WireEvent = __LbWire_{event_ty};");
+    let _ = writeln!(
+        out,
+        "    type WireResult = ::lean_bridge_runtime::protocol::WireResult<__LbWire_{state_ty}, __LbWire_{error_ty}>;"
+    );
+    let _ = writeln!(
+        out,
+        "    fn encode_state(&self, state: &Self::State) -> Self::WireState {{ __lb_encode_{state_ty}(state) }}"
+    );
+    let _ = writeln!(
+        out,
+        "    fn decode_state(&self, wire: &Self::WireState) -> ::std::result::Result<Self::State, ::std::string::String> {{ __lb_decode_{state_ty}(wire) }}"
+    );
+    let _ = writeln!(
+        out,
+        "    fn encode_event(&self, event: &Self::Event) -> Self::WireEvent {{ __lb_encode_{event_ty}(event) }}"
+    );
+    let _ = writeln!(
+        out,
+        "    fn decode_event(&self, wire: &Self::WireEvent) -> ::std::result::Result<Self::Event, ::std::string::String> {{ __lb_decode_{event_ty}(wire) }}"
+    );
+    let _ = writeln!(
+        out,
+        "    fn encode_output(&self, output: &Self::Output) -> Self::WireResult {{"
+    );
+    out.push_str(
+        "        match output {\n\
+         \x20           ::std::result::Result::Ok(s) => ::lean_bridge_runtime::protocol::WireResult::Ok(self.encode_state(s)),\n",
+    );
+    let _ = writeln!(
+        out,
+        "            ::std::result::Result::Err(e) => ::lean_bridge_runtime::protocol::WireResult::Err(__lb_encode_{error_ty}(e)),"
+    );
+    out.push_str("        }\n    }\n");
+    let _ = writeln!(
+        out,
+        "    fn event_tag<'a>(&self, wire: &'a Self::WireEvent) -> &'a str {{ wire.tag_name() }}"
+    );
+    out.push_str("}\n\n");
+}
+
+fn render_wire_field_type(ty_ref: &IrTypeRef) -> String {
+    match ty_ref {
+        IrTypeRef::Primitive(p) => format!("::std::primitive::{}", p.rust_name()),
+        IrTypeRef::Model(name) => format!("__LbWire_{name}"),
+    }
+}
+
+fn render_uint_serde_mod(prim: IrPrimitive) -> Option<&'static str> {
+    match prim {
+        IrPrimitive::Bool => None,
+        IrPrimitive::U8 => Some("::lean_bridge_runtime::strict_json::u8_str"),
+        IrPrimitive::U16 => Some("::lean_bridge_runtime::strict_json::u16_str"),
+        IrPrimitive::U32 => Some("::lean_bridge_runtime::strict_json::u32_str"),
+        IrPrimitive::U64 => Some("::lean_bridge_runtime::strict_json::u64_str"),
+    }
+}
+
+fn render_struct_wire_type(
+    out: &mut String,
+    ty: &IrTypeDef,
+    fields: &[crate::ir::IrStructField],
+    crate_mod_prefix: &str,
+) {
+    let wire_name = format!("__LbWire_{}", ty.name);
+    let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
+
+    out.push_str("#[derive(::serde::Serialize, ::serde::Deserialize)]\n");
+    out.push_str("#[serde(deny_unknown_fields)]\n");
+    let _ = writeln!(out, "struct {wire_name} {{");
+    for field in fields {
+        if let IrTypeRef::Primitive(prim) = field.ty {
+            if let Some(serde_mod) = render_uint_serde_mod(prim) {
+                let _ = writeln!(out, "    #[serde(with = \"{serde_mod}\")]");
+            }
+        }
+        let _ = writeln!(
+            out,
+            "    {}: {},",
+            field.name,
+            render_wire_field_type(&field.ty)
+        );
+    }
+    out.push_str("}\n");
+
+    let _ = writeln!(
+        out,
+        "impl ::lean_bridge_runtime::value::ToCanonicalValue for {wire_name} {{"
+    );
+    out.push_str(
+        "    fn to_canonical_value(&self) -> ::lean_bridge_runtime::value::CanonicalValue {\n\
+         \x20       let mut __lb_fields = ::std::collections::BTreeMap::new();\n",
+    );
+    for field in fields {
+        let _ = writeln!(
+            out,
+            "        __lb_fields.insert({:?}.to_owned(), ::lean_bridge_runtime::value::ToCanonicalValue::to_canonical_value(&self.{}));",
+            field.name, field.name
+        );
+    }
+    out.push_str(
+        "        ::lean_bridge_runtime::value::CanonicalValue::Struct(__lb_fields)\n    }\n}\n",
+    );
+
+    // encode helper
+    let _ = writeln!(
+        out,
+        "fn __lb_encode_{}(__lb_v: &{domain_path}) -> {wire_name} {{",
+        ty.name
+    );
+    let _ = writeln!(out, "    {wire_name} {{");
+    for field in fields {
+        match &field.ty {
+            IrTypeRef::Primitive(_) => {
+                let _ = writeln!(out, "        {name}: __lb_v.{name},", name = field.name);
+            }
+            IrTypeRef::Model(dep) => {
+                let _ = writeln!(
+                    out,
+                    "        {name}: __lb_encode_{dep}(&__lb_v.{name}),",
+                    name = field.name
+                );
+            }
+        }
+    }
+    out.push_str("    }\n}\n");
+
+    // decode helper
+    let _ = writeln!(
+        out,
+        "fn __lb_decode_{}(__lb_w: &{wire_name}) -> ::std::result::Result<{domain_path}, ::std::string::String> {{",
+        ty.name
+    );
+    let _ = writeln!(out, "    ::std::result::Result::Ok({domain_path} {{");
+    for field in fields {
+        match &field.ty {
+            IrTypeRef::Primitive(_) => {
+                let _ = writeln!(out, "        {name}: __lb_w.{name},", name = field.name);
+            }
+            IrTypeRef::Model(dep) => {
+                let _ = writeln!(
+                    out,
+                    "        {name}: __lb_decode_{dep}(&__lb_w.{name})?,",
+                    name = field.name
+                );
+            }
+        }
+    }
+    out.push_str("    })\n}\n\n");
+}
+
+fn render_enum_wire_type(
+    out: &mut String,
+    ty: &IrTypeDef,
+    variants: &[crate::ir::IrEnumVariant],
+    crate_mod_prefix: &str,
+) {
+    let wire_name = format!("__LbWire_{}", ty.name);
+    let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
+
+    // Internal positional variants `__LbV0`..`__LbVn` avoid any user variant / keyword collisions.
+    let _ = writeln!(out, "enum {wire_name} {{");
+    for (idx, variant) in variants.iter().enumerate() {
+        match &variant.payload {
+            None => {
+                let _ = writeln!(out, "    __LbV{idx},");
+            }
+            Some(payload) => {
+                let _ = writeln!(out, "    __LbV{idx}({}),", render_wire_field_type(payload));
+            }
+        }
+    }
+    out.push_str("}\n");
+
+    let _ = writeln!(out, "impl {wire_name} {{");
+    out.push_str("    fn tag_name(&self) -> &'static str {\n        match self {\n");
+    for (idx, variant) in variants.iter().enumerate() {
+        let pat = if variant.payload.is_some() {
+            format!("Self::__LbV{idx}(_)")
+        } else {
+            format!("Self::__LbV{idx}")
+        };
+        let _ = writeln!(out, "            {pat} => {:?},", variant.name);
+    }
+    out.push_str("        }\n    }\n}\n");
+
+    // Serialize
+    let _ = writeln!(out, "impl ::serde::Serialize for {wire_name} {{");
+    out.push_str(
+        "    fn serialize<S: ::serde::Serializer>(&self, __lb_ser: S) -> ::std::result::Result<S::Ok, S::Error> {\n        match self {\n",
+    );
+    for (idx, variant) in variants.iter().enumerate() {
+        match &variant.payload {
+            None => {
+                let _ = writeln!(
+                    out,
+                    "            Self::__LbV{idx} => ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WireUnitEnum {{ tag: {:?}.to_owned() }}, __lb_ser),",
+                    variant.name
+                );
+            }
+            Some(IrTypeRef::Primitive(IrPrimitive::Bool)) => {
+                let _ = writeln!(
+                    out,
+                    "            Self::__LbV{idx}(__lb_p) => ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: *__lb_p }}, __lb_ser),",
+                    variant.name
+                );
+            }
+            Some(IrTypeRef::Primitive(prim)) => {
+                let serde_mod = render_uint_serde_mod(*prim).expect("non-bool primitive");
+                let _ = writeln!(
+                    out,
+                    "            Self::__LbV{idx}(__lb_p) => {{\n                struct __LbSerUint<'a>(&'a ::std::primitive::{});\n                impl ::serde::Serialize for __LbSerUint<'_> {{\n                    fn serialize<S2: ::serde::Serializer>(&self, s2: S2) -> ::std::result::Result<S2::Ok, S2::Error> {{ {serde_mod}::serialize(self.0, s2) }}\n                }}\n                ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: __LbSerUint(__lb_p) }}, __lb_ser)\n            }}",
+                    prim.rust_name(),
+                    variant.name
+                );
+            }
+            Some(IrTypeRef::Model(_)) => {
+                let _ = writeln!(
+                    out,
+                    "            Self::__LbV{idx}(__lb_p) => ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: __lb_p }}, __lb_ser),",
+                    variant.name
+                );
+            }
+        }
+    }
+    out.push_str("        }\n    }\n}\n");
+
+    // Deserialize via strict WireEnum
+    let _ = writeln!(
+        out,
+        "impl<'de> ::serde::Deserialize<'de> for {wire_name} {{"
+    );
+    out.push_str(
+        "    fn deserialize<D: ::serde::Deserializer<'de>>(__lb_de: D) -> ::std::result::Result<Self, D::Error> {\n        let __lb_w = <::lean_bridge_runtime::protocol::WireEnum as ::serde::Deserialize>::deserialize(__lb_de)?;\n        match __lb_w.tag.as_str() {\n",
+    );
+    for (idx, variant) in variants.iter().enumerate() {
+        let _ = writeln!(out, "            {:?} => {{", variant.name);
+        match &variant.payload {
+            None => {
+                out.push_str(
+                    "                __lb_w.expect_unit().map_err(::serde::de::Error::custom)?;\n",
+                );
+                let _ = writeln!(
+                    out,
+                    "                ::std::result::Result::Ok(Self::__LbV{idx})"
+                );
+            }
+            Some(IrTypeRef::Primitive(prim)) if *prim != IrPrimitive::Bool => {
+                let parse_fn = match prim {
+                    IrPrimitive::U8 => "::lean_bridge_runtime::strict_json::parse_u8_str",
+                    IrPrimitive::U16 => "::lean_bridge_runtime::strict_json::parse_u16_str",
+                    IrPrimitive::U32 => "::lean_bridge_runtime::strict_json::parse_u32_str",
+                    IrPrimitive::U64 => "::lean_bridge_runtime::strict_json::parse_u64_str",
+                    IrPrimitive::Bool => unreachable!(),
+                };
+                out.push_str(
+                    "                let (_, __lb_raw) = __lb_w.expect_payload::<::std::string::String>().map_err(::serde::de::Error::custom)?;\n",
+                );
+                let _ = writeln!(
+                    out,
+                    "                let __lb_val = {parse_fn}(&__lb_raw).map_err(::serde::de::Error::custom)?;"
+                );
+                let _ = writeln!(
+                    out,
+                    "                ::std::result::Result::Ok(Self::__LbV{idx}(__lb_val))"
+                );
+            }
+            Some(payload) => {
+                let target_ty = render_wire_field_type(payload);
+                let _ = writeln!(
+                    out,
+                    "                let (_, __lb_val) = __lb_w.expect_payload::<{target_ty}>().map_err(::serde::de::Error::custom)?;"
+                );
+                let _ = writeln!(
+                    out,
+                    "                ::std::result::Result::Ok(Self::__LbV{idx}(__lb_val))"
+                );
+            }
+        }
+        out.push_str("            }\n");
+    }
+    let _ = writeln!(
+        out,
+        "            __lb_other => ::std::result::Result::Err(::serde::de::Error::custom(::std::format!(\"unknown enum variant '{{}}' for {}\", __lb_other))),",
+        ty.name
+    );
+    out.push_str("        }\n    }\n}\n");
+
+    // ToCanonicalValue
+    let _ = writeln!(
+        out,
+        "impl ::lean_bridge_runtime::value::ToCanonicalValue for {wire_name} {{"
+    );
+    out.push_str(
+        "    fn to_canonical_value(&self) -> ::lean_bridge_runtime::value::CanonicalValue {\n        match self {\n",
+    );
+    for (idx, variant) in variants.iter().enumerate() {
+        match &variant.payload {
+            None => {
+                let _ = writeln!(
+                    out,
+                    "            Self::__LbV{idx} => ::lean_bridge_runtime::value::CanonicalValue::Enum {{ tag: {:?}.to_owned(), value: ::std::option::Option::None }},",
+                    variant.name
+                );
+            }
+            Some(_) => {
+                let _ = writeln!(
+                    out,
+                    "            Self::__LbV{idx}(__lb_p) => ::lean_bridge_runtime::value::CanonicalValue::Enum {{ tag: {:?}.to_owned(), value: ::std::option::Option::Some(::std::boxed::Box::new(::lean_bridge_runtime::value::ToCanonicalValue::to_canonical_value(__lb_p))) }},",
+                    variant.name
+                );
+            }
+        }
+    }
+    out.push_str("        }\n    }\n}\n");
+
+    // encode helper
+    let _ = writeln!(
+        out,
+        "fn __lb_encode_{}(__lb_v: &{domain_path}) -> {wire_name} {{",
+        ty.name
+    );
+    out.push_str("    match __lb_v {\n");
+    for (idx, variant) in variants.iter().enumerate() {
+        match &variant.payload {
+            None => {
+                let _ = writeln!(
+                    out,
+                    "        {domain_path}::{} => {wire_name}::__LbV{idx},",
+                    variant.name
+                );
+            }
+            Some(IrTypeRef::Primitive(_)) => {
+                let _ = writeln!(
+                    out,
+                    "        {domain_path}::{}(__lb_p) => {wire_name}::__LbV{idx}(*__lb_p),",
+                    variant.name
+                );
+            }
+            Some(IrTypeRef::Model(dep)) => {
+                let _ = writeln!(
+                    out,
+                    "        {domain_path}::{}(__lb_p) => {wire_name}::__LbV{idx}(__lb_encode_{dep}(__lb_p)),",
+                    variant.name
+                );
+            }
+        }
+    }
+    out.push_str("    }\n}\n");
+
+    // decode helper
+    let _ = writeln!(
+        out,
+        "fn __lb_decode_{}(__lb_w: &{wire_name}) -> ::std::result::Result<{domain_path}, ::std::string::String> {{",
+        ty.name
+    );
+    out.push_str("    match __lb_w {\n");
+    for (idx, variant) in variants.iter().enumerate() {
+        match &variant.payload {
+            None => {
+                let _ = writeln!(
+                    out,
+                    "        {wire_name}::__LbV{idx} => ::std::result::Result::Ok({domain_path}::{}),",
+                    variant.name
+                );
+            }
+            Some(IrTypeRef::Primitive(_)) => {
+                let _ = writeln!(
+                    out,
+                    "        {wire_name}::__LbV{idx}(__lb_p) => ::std::result::Result::Ok({domain_path}::{}(*__lb_p)),",
+                    variant.name
+                );
+            }
+            Some(IrTypeRef::Model(dep)) => {
+                let _ = writeln!(
+                    out,
+                    "        {wire_name}::__LbV{idx}(__lb_p) => ::std::result::Result::Ok({domain_path}::{}(__lb_decode_{dep}(__lb_p)?)),",
+                    variant.name
+                );
+            }
+        }
+    }
+    out.push_str("    }\n}\n\n");
+}
+
+fn render_strategies(
+    out: &mut String,
+    ordered_types: &[&IrTypeDef],
+    ranges: &BTreeMap<String, RangeSpec>,
+    state_ty: &str,
+    event_ty: &str,
+) {
+    for &ty in ordered_types {
+        render_type_strategy(out, ty, ranges);
+    }
+
+    let _ = writeln!(
+        out,
+        "fn state_strategy() -> ::proptest::strategy::BoxedStrategy<__LbState> {{\n    __lb_strategy_{state_ty}()\n}}\n"
+    );
+    let _ = writeln!(
+        out,
+        "fn event_strategy() -> ::proptest::strategy::BoxedStrategy<__LbEvent> {{\n    __lb_strategy_{event_ty}()\n}}\n"
+    );
+}
+
+fn render_type_strategy(out: &mut String, ty: &IrTypeDef, ranges: &BTreeMap<String, RangeSpec>) {
+    match &ty.kind {
+        IrTypeKind::Struct { fields } => {
+            let _ = writeln!(
+                out,
+                "fn __lb_strategy_{}() -> ::proptest::strategy::BoxedStrategy<__LbModel_{}> {{",
+                ty.name, ty.name
+            );
+            let mut field_exprs = Vec::with_capacity(fields.len());
+            for field in fields {
+                let range_key = format!("{}.{}", ty.name, field.name);
+                let custom_range = ranges.get(&range_key).copied();
+                field_exprs.push(render_type_ref_strategy(&field.ty, custom_range));
+            }
+            let (tuple_strat, tuple_pat) = render_tuple_strategy_and_pattern(&field_exprs, 0);
+            let mut ctor_fields = String::new();
+            for (idx, field) in fields.iter().enumerate() {
+                if idx > 0 {
+                    ctor_fields.push_str(", ");
+                }
+                let _ = write!(ctor_fields, "{}: __lb_f{idx}", field.name);
+            }
+            let _ = writeln!(
+                out,
+                "    ::proptest::strategy::Strategy::boxed(::proptest::strategy::Strategy::prop_map(\n        {tuple_strat},\n        |{tuple_pat}| __LbModel_{} {{ {ctor_fields} }}\n    ))",
+                ty.name
+            );
+            out.push_str("}\n\n");
+        }
+        IrTypeKind::Enum { variants } => {
+            let _ = writeln!(
+                out,
+                "fn __lb_strategy_{}() -> ::proptest::strategy::BoxedStrategy<__LbModel_{}> {{",
+                ty.name, ty.name
+            );
+            if variants.len() == 1 {
+                let single = render_variant_strategy(ty.name.as_str(), &variants[0]);
+                let _ = writeln!(out, "    {single}");
+            } else {
+                out.push_str("    let __lb_variants: ::std::vec::Vec<::proptest::strategy::BoxedStrategy<__LbModel_");
+                out.push_str(&ty.name);
+                out.push_str(">> = ::std::vec![\n");
+                for variant in variants {
+                    let v_expr = render_variant_strategy(ty.name.as_str(), variant);
+                    let _ = writeln!(out, "        {v_expr},");
+                }
+                out.push_str("    ];\n");
+                out.push_str("    ::proptest::strategy::Strategy::boxed(::proptest::strategy::Union::new(__lb_variants))\n");
+            }
+            out.push_str("}\n\n");
+        }
+    }
+}
+
+fn render_variant_strategy(enum_name: &str, variant: &crate::ir::IrEnumVariant) -> String {
+    match &variant.payload {
+        None => format!(
+            "::proptest::strategy::Strategy::boxed(::proptest::strategy::Just(__LbModel_{enum_name}::{}))",
+            variant.name
+        ),
+        Some(payload) => {
+            let p_strat = render_type_ref_strategy(payload, None);
+            format!(
+                "::proptest::strategy::Strategy::boxed(::proptest::strategy::Strategy::prop_map({p_strat}, __LbModel_{enum_name}::{}))",
+                variant.name
+            )
+        }
+    }
+}
+
+fn render_type_ref_strategy(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>) -> String {
+    match ty_ref {
+        IrTypeRef::Primitive(prim) => render_primitive_strategy(*prim, custom_range),
+        IrTypeRef::Model(name) => format!("__lb_strategy_{name}()"),
+    }
+}
+
+fn render_primitive_strategy(prim: IrPrimitive, custom_range: Option<RangeSpec>) -> String {
+    if prim == IrPrimitive::Bool {
+        return "::proptest::strategy::Strategy::boxed(::proptest::bool::ANY)".to_owned();
+    }
+
+    let suffix = prim.rust_name();
+    let max_allowed = prim.max_uint_value().expect("integer primitive");
+    let (min, max) = match custom_range {
+        Some(r) => (r.min, r.max),
+        None => (0, max_allowed),
+    };
+
+    if min == max {
+        return format!(
+            "::proptest::strategy::Strategy::boxed(::proptest::strategy::Just({min}{suffix}))"
+        );
+    }
+
+    let boundaries = collect_uint_boundaries(prim, min, max);
+    let boundary_lits: Vec<String> = boundaries.iter().map(|b| format!("{b}{suffix}")).collect();
+    let boundary_strat = format!(
+        "::proptest::strategy::Strategy::boxed(::proptest::sample::select(::std::vec![{}]))",
+        boundary_lits.join(", ")
+    );
+    let uniform_strat = if min == 0 && max == max_allowed {
+        format!("::proptest::strategy::Strategy::boxed(::proptest::num::{suffix}::ANY)")
+    } else {
+        format!("::proptest::strategy::Strategy::boxed({min}{suffix}..={max}{suffix})")
+    };
+
+    format!(
+        "::proptest::strategy::Strategy::boxed(::proptest::strategy::Union::new_weighted(::std::vec![(3u32, {uniform_strat}), (1u32, {boundary_strat})]))"
+    )
+}
+
+fn collect_uint_boundaries(prim: IrPrimitive, min: u64, max: u64) -> Vec<u64> {
+    let mut pts = BTreeSet::new();
+    let mut push_in_range = |v: u64| {
+        if (min..=max).contains(&v) {
+            pts.insert(v);
+        }
+    };
+
+    push_in_range(min);
+    if let Some(v) = min.checked_add(1) {
+        push_in_range(v);
+    }
+    if let Some(v) = max.checked_sub(1) {
+        push_in_range(v);
+    }
+    push_in_range(max);
+
+    for &common in &[0u64, 1, 255, 256, 65_535, 65_536] {
+        push_in_range(common);
+    }
+
+    if prim == IrPrimitive::U64 {
+        const JS_SAFE_INT: u64 = 1u64 << 53;
+        for v in [JS_SAFE_INT - 1, JS_SAFE_INT, JS_SAFE_INT + 1] {
+            push_in_range(v);
+        }
+    }
+
+    pts.into_iter().collect()
+}
+
+/// Builds balanced nested tuples with <= 10 elements per level so arbitrary struct sizes compile cleanly.
+fn render_tuple_strategy_and_pattern(exprs: &[String], var_offset: usize) -> (String, String) {
+    if exprs.len() == 1 {
+        return (exprs[0].clone(), format!("__lb_f{var_offset}"));
+    }
+    if exprs.len() <= 10 {
+        let pat_vars: Vec<String> = (0..exprs.len())
+            .map(|i| format!("__lb_f{}", var_offset + i))
+            .collect();
+        return (
+            format!("({})", exprs.join(", ")),
+            format!("({})", pat_vars.join(", ")),
+        );
+    }
+    let chunk_size = exprs.len().div_ceil(10);
+    let mut sub_strats = Vec::new();
+    let mut sub_pats = Vec::new();
+    let mut offset = var_offset;
+    for chunk in exprs.chunks(chunk_size) {
+        let (s, p) = render_tuple_strategy_and_pattern(chunk, offset);
+        sub_strats.push(s);
+        sub_pats.push(p);
+        offset += chunk.len();
+    }
+    (
+        format!("({})", sub_strats.join(", ")),
+        format!("({})", sub_pats.join(", ")),
+    )
+}
+
+fn render_conformance_test(out: &mut String, event_tags: &[&str]) {
+    let tags_literal: Vec<String> = event_tags
+        .iter()
+        .map(|t| format!("{t:?}.to_owned()"))
+        .collect();
+
+    out.push_str(
+        r#"fn __lb_opt_env_utf8(name: &str) -> ::std::option::Option<::std::string::String> {
+    match ::std::env::var(name) {
+        ::std::result::Result::Ok(raw) => ::std::option::Option::Some(raw),
+        ::std::result::Result::Err(::std::env::VarError::NotPresent) => ::std::option::Option::None,
+        ::std::result::Result::Err(::std::env::VarError::NotUnicode(_)) => {
+            panic!("[lean-bridge exit=4] non-UTF-8 environment variable for {name}");
+        }
+    }
+}
+
+fn __lb_opt_env_path(name: &str) -> ::std::option::Option<::std::path::PathBuf> {
+    let raw = ::std::env::var_os(name)?;
+    if raw.is_empty() {
+        panic!("[lean-bridge exit=4] empty path override for {name} is not allowed");
+    }
+    ::std::option::Option::Some(::std::path::PathBuf::from(raw))
+}
+
+fn __lb_parse_opt_u32(name: &str) -> ::std::option::Option<::std::primitive::u32> {
+    let raw = __lb_opt_env_utf8(name)?;
+    match ::lean_bridge_runtime::strict_json::parse_u32_str(&raw) {
+        ::std::result::Result::Ok(v) => ::std::option::Option::Some(v),
+        ::std::result::Result::Err(err) => {
+            panic!("[lean-bridge exit=4] invalid {name}='{raw}': {err}");
+        }
+    }
+}
+
+fn __lb_parse_opt_pos_u64(name: &str) -> ::std::option::Option<::std::primitive::u64> {
+    let raw = __lb_opt_env_utf8(name)?;
+    match ::lean_bridge_runtime::strict_json::parse_u64_str(&raw) {
+        ::std::result::Result::Ok(v) if v > 0 => ::std::option::Option::Some(v),
+        ::std::result::Result::Ok(_) => {
+            panic!("[lean-bridge exit=4] invalid {name}='0': must be > 0");
+        }
+        ::std::result::Result::Err(err) => {
+            panic!("[lean-bridge exit=4] invalid {name}='{raw}': {err}");
+        }
+    }
+}
+
+fn __lb_parse_opt_u64(name: &str) -> ::std::option::Option<::std::primitive::u64> {
+    let raw = __lb_opt_env_utf8(name)?;
+    match ::lean_bridge_runtime::strict_json::parse_u64_str(&raw) {
+        ::std::result::Result::Ok(v) => ::std::option::Option::Some(v),
+        ::std::result::Result::Err(err) => {
+            panic!("[lean-bridge exit=4] invalid {name}='{raw}': {err}");
+        }
+    }
+}
+
+fn __lb_write_exit6_completion(
+    artifact_dir: &::std::path::Path,
+    run_id: &str,
+    seed: ::std::primitive::u64,
+    base: ::std::option::Option<&::lean_bridge_runtime::record::CompletionRecord>,
+) {
+    let record = match base {
+        ::std::option::Option::Some(prev) => ::lean_bridge_runtime::record::CompletionRecord {
+            schema_version: prev.schema_version,
+            target_id: prev.target_id.clone(),
+            run_id: prev.run_id.clone(),
+            ir_digest: prev.ir_digest.clone(),
+            exit_code: ::lean_bridge_runtime::oracle::ExitCode::RuntimeOrIpcError.as_i32(),
+            passed: false,
+            fixture_cases_executed: prev.fixture_cases_executed,
+            random_valid_cases_executed: prev.random_valid_cases_executed,
+            random_rejected_cases: prev.random_rejected_cases,
+            event_counts: prev.event_counts.clone(),
+            result_counts: prev.result_counts.clone(),
+            duration_ms: prev.duration_ms,
+            seed: prev.seed,
+            rng_algorithm: prev.rng_algorithm.clone(),
+            failure_code: ::std::option::Option::None,
+            case_file: ::std::option::Option::None,
+        },
+        ::std::option::Option::None => ::lean_bridge_runtime::record::CompletionRecord {
+            schema_version: ::lean_bridge_runtime::record::RECORD_SCHEMA_VERSION,
+            target_id: __LB_TARGET_ID.to_owned(),
+            run_id: run_id.to_owned(),
+            ir_digest: __LB_IR_DIGEST.to_owned(),
+            exit_code: ::lean_bridge_runtime::oracle::ExitCode::RuntimeOrIpcError.as_i32(),
+            passed: false,
+            fixture_cases_executed: 0,
+            random_valid_cases_executed: 0,
+            random_rejected_cases: 0,
+            event_counts: ::std::collections::BTreeMap::new(),
+            result_counts: ::lean_bridge_runtime::record::ResultCounts::default(),
+            duration_ms: 0,
+            seed,
+            rng_algorithm: "ChaCha".to_owned(),
+            failure_code: ::std::option::Option::None,
+            case_file: ::std::option::Option::None,
+        },
+    };
+    if let ::std::result::Result::Ok(path) =
+        ::lean_bridge_runtime::record::completion_json_path(artifact_dir, run_id)
+    {
+        let _ = ::lean_bridge_runtime::record::write_json_atomic(&path, &record);
+    }
+}
+
+#[test]
+fn lean_bridge_conformance() {
+    let oracle_bin = match ::std::env::var_os("LEAN_BRIDGE_ORACLE_BIN") {
+        ::std::option::Option::Some(v) if !v.is_empty() => ::std::path::PathBuf::from(v),
+        _ => {
+            panic!(
+                "[lean-bridge exit=6] LEAN_BRIDGE_ORACLE_BIN is not set.\n\
+                 Generated conformance tests require a Lean oracle process.\n\
+                 Run `lean-bridge verify` to execute them, or exclude this test during plain `cargo test` (for example: `cargo test -- --skip lean_bridge_conformance`)."
+            );
+        }
+    };
+
+    let run_id = __lb_opt_env_utf8("LEAN_BRIDGE_RUN_ID")
+        .unwrap_or_else(|| "manual".to_owned());
+    if let ::std::result::Result::Err(err) =
+        ::lean_bridge_runtime::record::validate_safe_artifact_id("run_id", &run_id)
+    {
+        panic!("[lean-bridge exit=4] invalid LEAN_BRIDGE_RUN_ID: {err}");
+    }
+
+    let proptest_cases = __lb_parse_opt_u32("LEAN_BRIDGE_PROPTEST_CASES")
+        .unwrap_or(__LB_PROPTEST_CASES);
+    let max_rejects = __lb_parse_opt_u32("LEAN_BRIDGE_MAX_REJECTS")
+        .unwrap_or(__LB_MAX_REJECTS);
+    let max_shrink_iters = __lb_parse_opt_u32("LEAN_BRIDGE_MAX_SHRINK_ITERS")
+        .unwrap_or(__LB_MAX_SHRINK_ITERS);
+    let seed = __lb_parse_opt_u64("LEAN_BRIDGE_SEED").unwrap_or(__LB_SEED);
+    let oracle_timeout_ms = __lb_parse_opt_pos_u64("LEAN_BRIDGE_ORACLE_TIMEOUT_MS")
+        .unwrap_or(__LB_ORACLE_TIMEOUT_MS);
+    let test_timeout_ms = __lb_parse_opt_pos_u64("LEAN_BRIDGE_TEST_TIMEOUT_MS")
+        .unwrap_or(__LB_TEST_TIMEOUT_MS);
+
+    let base_dir = match __lb_opt_env_path("LEAN_BRIDGE_BASE_DIR") {
+        ::std::option::Option::Some(v) => v,
+        ::std::option::Option::None => {
+            let manifest_dir = ::std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            if __LB_BASE_OFFSET.is_empty() {
+                manifest_dir
+            } else {
+                manifest_dir.join(__LB_BASE_OFFSET)
+            }
+        }
+    };
+
+    let cases_path = match __lb_opt_env_path("LEAN_BRIDGE_CASES_FILE") {
+        ::std::option::Option::Some(v) => v,
+        ::std::option::Option::None => base_dir.join(__LB_CASES_REL_PATH),
+    };
+    let artifact_dir = match __lb_opt_env_path("LEAN_BRIDGE_ARTIFACT_DIR") {
+        ::std::option::Option::Some(v) => v,
+        ::std::option::Option::None => base_dir.join("target/lean-bridge"),
+    };
+
+    let mut oracle_cfg = ::lean_bridge_runtime::oracle::OracleConfig::new(
+        oracle_bin,
+        __LB_TARGET_ID,
+        __LB_IR_DIGEST,
+    );
+    oracle_cfg.timeout = ::std::time::Duration::from_millis(oracle_timeout_ms);
+    oracle_cfg.test_timeout = ::std::time::Duration::from_millis(test_timeout_ms);
+    if let ::std::option::Option::Some(cwd) = __lb_opt_env_path("LEAN_BRIDGE_ORACLE_CWD") {
+        oracle_cfg.cwd = ::std::option::Option::Some(cwd);
+    }
+
+    let mut oracle = match ::lean_bridge_runtime::oracle::OracleClient::spawn(oracle_cfg) {
+        ::std::result::Result::Ok(client) => client,
+        ::std::result::Result::Err(err) => {
+            __lb_write_exit6_completion(&artifact_dir, &run_id, seed, ::std::option::Option::None);
+            panic!("[lean-bridge exit=6] failed to start Lean oracle: {err}");
+        }
+    };
+
+    let mut harness_cfg = ::lean_bridge_runtime::harness::HarnessConfig::new(
+        __LB_TARGET_ID,
+        &run_id,
+        __LB_IR_DIGEST,
+        cases_path,
+    );
+"#,
+    );
+    let _ = writeln!(
+        out,
+        "    harness_cfg.required_event_tags = ::std::vec![{}];",
+        tags_literal.join(", ")
+    );
+    out.push_str(
+        r#"    harness_cfg.proptest_cases = proptest_cases;
+    harness_cfg.max_rejects = max_rejects;
+    harness_cfg.max_shrink_iters = max_shrink_iters;
+    harness_cfg.seed = seed;
+    harness_cfg.artifact_dir = artifact_dir.clone();
+    harness_cfg.dependency_versions.insert(
+        env!("CARGO_PKG_NAME").to_owned(),
+        env!("CARGO_PKG_VERSION").to_owned(),
+    );
+    if let ::std::result::Result::Ok(v) = ::std::env::var("LEAN_BRIDGE_PROPTEST_VERSION") {
+        if !v.trim().is_empty() {
+            harness_cfg.dependency_versions.insert("proptest".to_owned(), v);
+        }
+    }
+    if let ::std::result::Result::Ok(v) = ::std::env::var("LEAN_BRIDGE_LEAN_VERSION") {
+        if !v.trim().is_empty() {
+            harness_cfg.dependency_versions.insert("lean".to_owned(), v);
+        }
+    }
+
+    let strategy = (state_strategy(), event_strategy());
+    let report = ::lean_bridge_runtime::harness::run_harness(
+        &harness_cfg,
+        &__LbCodec,
+        &mut oracle,
+        strategy,
+        __lb_transition,
+    );
+
+    if report.exit_code != ::lean_bridge_runtime::oracle::ExitCode::Success {
+        let _ = oracle.shutdown();
+        panic!(
+            "[lean-bridge exit={}] {}",
+            report.exit_code.as_i32(),
+            report.diagnostic
+        );
+    }
+
+    if let ::std::result::Result::Err(err) = oracle.shutdown() {
+        __lb_write_exit6_completion(
+            &artifact_dir,
+            &run_id,
+            seed,
+            report.completion.as_ref(),
+        );
+        panic!("[lean-bridge exit=6] oracle shutdown failed after test run: {err}");
+    }
+}
+"#,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{GenerationConfig, ProjectConfig, TargetConfig, VerificationConfig};
+    use crate::ir::{
+        IrEnumVariant, IrMappingRules, IrStructField, IrTransition, IR_SCHEMA_VERSION,
+    };
+
+    fn sample_digest() -> String {
+        "a".repeat(64)
+    }
+
+    fn sample_config() -> Config {
+        Config {
+            schema_version: 1,
+            project: ProjectConfig {
+                rust_manifest: "Cargo.toml".to_owned(),
+                lean_dir: "spec".to_owned(),
+                generated_tests_path: "tests/lean_bridge_generated.rs".to_owned(),
+            },
+            target: TargetConfig {
+                id: "Counter".to_owned(),
+                source: "src/counter.rs".to_owned(),
+                module: "counter".to_owned(),
+                transition: "step".to_owned(),
+                cases_file: "cases/counter.jsonl".to_owned(),
+            },
+            generation: GenerationConfig::default(),
+            verification: VerificationConfig::default(),
+        }
+    }
+
+    fn sample_ir() -> IrDocument {
+        IrDocument {
+            ir_version: IR_SCHEMA_VERSION,
+            target_id: "Counter".to_owned(),
+            crate_name: "counter_demo".to_owned(),
+            module_path: "counter_demo::counter".to_owned(),
+            source_rel_path: "src/counter.rs".to_owned(),
+            mapping_rules: IrMappingRules::mvp_v1(),
+            types: vec![
+                IrTypeDef {
+                    name: "State".to_owned(),
+                    kind: IrTypeKind::Struct {
+                        fields: vec![IrStructField {
+                            name: "count".to_owned(),
+                            ty: IrTypeRef::Primitive(IrPrimitive::U8),
+                        }],
+                    },
+                },
+                IrTypeDef {
+                    name: "Event".to_owned(),
+                    kind: IrTypeKind::Enum {
+                        variants: vec![
+                            IrEnumVariant {
+                                name: "Inc".to_owned(),
+                                payload: None,
+                            },
+                            IrEnumVariant {
+                                name: "Dec".to_owned(),
+                                payload: None,
+                            },
+                        ],
+                    },
+                },
+                IrTypeDef {
+                    name: "Error".to_owned(),
+                    kind: IrTypeKind::Enum {
+                        variants: vec![
+                            IrEnumVariant {
+                                name: "Full".to_owned(),
+                                payload: None,
+                            },
+                            IrEnumVariant {
+                                name: "Empty".to_owned(),
+                                payload: None,
+                            },
+                        ],
+                    },
+                },
+            ],
+            transition: IrTransition {
+                name: "step".to_owned(),
+                state_type: "State".to_owned(),
+                event_type: "Event".to_owned(),
+                error_type: "Error".to_owned(),
+            },
+        }
+    }
+
+    #[test]
+    fn generates_deterministic_rust_file_with_relative_offset_and_bounds() {
+        let ir = sample_ir();
+        let mut cfg = sample_config();
+        cfg.project.rust_manifest = "crates/sub/Cargo.toml".to_owned();
+        cfg.generation
+            .ranges
+            .insert("State.count".to_owned(), RangeSpec { min: 0, max: 3 });
+
+        let generated = generate_rust_test_file(&ir, &sample_digest(), &cfg).unwrap();
+        let src = String::from_utf8(generated.content).unwrap();
+
+        assert!(
+            src.starts_with("// @lean-bridge:managed DO NOT EDIT (schema_version=1, ir_digest=")
+        );
+        assert!(src.contains("const __LB_BASE_OFFSET: &str = \"../..\";"));
+        assert!(src.contains("const __LB_CASES_REL_PATH: &str = \"cases/counter.jsonl\";"));
+        assert!(src.contains("let _: fn(__LbState, __LbEvent) -> ::std::result::Result<__LbState, __LbError> = __lb_transition;"));
+        assert!(src.contains("::proptest::strategy::Union::new(__lb_variants)"));
+        assert!(src.contains("0u8..=3u8"));
+        assert!(src.contains("::proptest::sample::select(::std::vec![0u8, 1u8, 2u8, 3u8])"));
+        assert!(!src.contains("/Volumes/"));
+    }
+
+    #[test]
+    fn handles_singleton_ranges_u64_safe_int_boundaries_and_large_struct_trees() {
+        let mut ir = sample_ir();
+        let many_fields: Vec<IrStructField> = (0..13)
+            .map(|i| IrStructField {
+                name: format!("f{i}"),
+                ty: if i == 0 {
+                    IrTypeRef::Primitive(IrPrimitive::U64)
+                } else {
+                    IrTypeRef::Primitive(IrPrimitive::Bool)
+                },
+            })
+            .collect();
+        ir.types[0].kind = IrTypeKind::Struct {
+            fields: many_fields,
+        };
+        ir.types[1].kind = IrTypeKind::Enum {
+            variants: vec![IrEnumVariant {
+                name: "Ping".to_owned(),
+                payload: None,
+            }],
+        };
+
+        let mut cfg = sample_config();
+        cfg.generation.ranges.insert(
+            "State.f0".to_owned(),
+            RangeSpec {
+                min: 9_007_199_254_740_991,
+                max: 9_007_199_254_740_993,
+            },
+        );
+        let src_range = String::from_utf8(
+            generate_rust_test_file(&ir, &sample_digest(), &cfg)
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        assert!(src_range.contains("9007199254740991u64"));
+        assert!(src_range.contains("9007199254740992u64"));
+        assert!(src_range.contains("9007199254740993u64"));
+        // Recursive nested tuple pattern cleanly wraps >10 fields without >10-arity tuple
+        assert!(src_range.contains("((__lb_f0, __lb_f1),"));
+        // Single-variant enum uses Just directly instead of Union
+        assert!(src_range.contains("::proptest::strategy::Just(__LbModel_Event::Ping)"));
+
+        // Singleton range -> Just(min)
+        cfg.generation
+            .ranges
+            .insert("State.f0".to_owned(), RangeSpec { min: 7, max: 7 });
+        let src_single = String::from_utf8(
+            generate_rust_test_file(&ir, &sample_digest(), &cfg)
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        assert!(src_single.contains("::proptest::strategy::Just(7u64)"));
+
+        // Recursive tuple helper stays <=10 per group even at 120 fields
+        let exprs: Vec<String> = (0..120).map(|i| format!("s{i}")).collect();
+        let (strat, pat) = render_tuple_strategy_and_pattern(&exprs, 0);
+        assert!(strat.contains("s0"));
+        assert!(strat.contains("s119"));
+        assert!(pat.contains("__lb_f0"));
+        assert!(pat.contains("__lb_f119"));
+    }
+
+    #[test]
+    fn rejects_invalid_ir_cycles_digests_and_ranges_with_exit_4() {
+        let ir = sample_ir();
+        let cfg = sample_config();
+
+        assert_eq!(
+            generate_rust_test_file(&ir, "short", &cfg)
+                .unwrap_err()
+                .exit_code(),
+            ExitCode::ConfigOrSyntaxError
+        );
+
+        let mut bad_target = ir.clone();
+        bad_target.target_id = "Oracle".to_owned();
+        assert!(generate_rust_test_file(&bad_target, &sample_digest(), &cfg).is_err());
+
+        let mut bad_mod = ir.clone();
+        bad_mod.module_path = "crate::invalid-mod".to_owned();
+        assert!(generate_rust_test_file(&bad_mod, &sample_digest(), &cfg).is_err());
+
+        let mut missing_role = ir.clone();
+        missing_role.transition.state_type = "Missing".to_owned();
+        assert!(matches!(
+            generate_rust_test_file(&missing_role, &sample_digest(), &cfg),
+            Err(TestGenError::UnknownModelReference(_))
+        ));
+
+        let mut cyclic = ir.clone();
+        cyclic.types.push(IrTypeDef {
+            name: "Node".to_owned(),
+            kind: IrTypeKind::Struct {
+                fields: vec![IrStructField {
+                    name: "next".to_owned(),
+                    ty: IrTypeRef::Model("Node".to_owned()),
+                }],
+            },
+        });
+        assert!(matches!(
+            generate_rust_test_file(&cyclic, &sample_digest(), &cfg),
+            Err(TestGenError::CyclicTypes(_))
+        ));
+
+        let mut bad_cfg = cfg.clone();
+        bad_cfg
+            .generation
+            .ranges
+            .insert("State.count".to_owned(), RangeSpec { min: 10, max: 300 });
+        assert!(generate_rust_test_file(&ir, &sample_digest(), &bad_cfg).is_err());
+
+        bad_cfg.generation.ranges.clear();
+        bad_cfg
+            .generation
+            .ranges
+            .insert("State.count".to_owned(), RangeSpec { min: 5, max: 2 });
+        assert!(generate_rust_test_file(&ir, &sample_digest(), &bad_cfg).is_err());
+
+        bad_cfg.verification.oracle_timeout_ms = 0;
+        assert!(generate_rust_test_file(&ir, &sample_digest(), &bad_cfg).is_err());
+    }
+}
