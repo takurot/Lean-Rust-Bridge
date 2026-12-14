@@ -9,6 +9,7 @@ pub mod init;
 pub mod ir;
 pub mod lean_gen;
 pub mod replay;
+pub mod spec_guard;
 pub mod sync;
 pub mod sync_engine;
 pub mod test_gen;
@@ -20,6 +21,7 @@ use crate::extract::ExtractError;
 use crate::gen_tests::{run_gen_tests, GenTestsError, GenTestsOptions};
 use crate::init::{run_init, InitError, InitOptions};
 use crate::replay::{run_replay, ReplayOptions};
+use crate::spec_guard::{run_spec_guard, SpecGuardOptions};
 use crate::sync::{run_sync, SyncError, SyncOptions};
 use crate::verify::{run_verify, VerifyFormat, VerifyOptions};
 use clap::{error::ErrorKind, Parser, Subcommand};
@@ -94,6 +96,21 @@ pub enum Commands {
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
     },
+    /// Guard approved specifications, fixtures, build TCB, and CI governance against unauthorized changes.
+    SpecGuard {
+        /// Base Git reference to diff against (e.g., `origin/main` or commit SHA).
+        #[arg(long = "base-ref", value_name = "REF")]
+        base_ref: String,
+        /// Allow modified protected spec/config/TCB files after human approval (still enforces drift & audit).
+        #[arg(long = "allow-approved-spec-changes")]
+        allow_approved_spec_changes: bool,
+        /// Output format (`human` or `json`).
+        #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
+        format: VerifyFormat,
+        /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+    },
     /// Print CLI version.
     Version,
     /// Print CLI and phase status information.
@@ -123,6 +140,8 @@ pub enum CliError {
     VerifyFailure { code: ExitCode, message: String },
     #[error("{message}")]
     ReplayFailure { code: ExitCode, message: String },
+    #[error("{message}")]
+    SpecGuardFailure { code: ExitCode, message: String },
 }
 
 /// Complete CLI invocation response preserving exact stdout, stderr, and exit code.
@@ -134,7 +153,7 @@ pub struct CliResponse {
 }
 
 impl CliError {
-    /// Maps CLI and subcommand errors to `docs/SPEC.md` §8 exit codes (`1`..=`7`).
+    /// Maps CLI and subcommand errors to `docs/SPEC.md` §8 exit codes (`1`..=`7`) plus `8` for `spec-guard`.
     pub fn exit_code(&self) -> ExitCode {
         match self {
             Self::Syntax(_) | Self::Usage(_) => ExitCode::ConfigOrSyntaxError,
@@ -144,7 +163,9 @@ impl CliError {
             Self::Extract(e) => e.exit_code(),
             Self::Sync(e) => e.exit_code(),
             Self::GenTests(e) => e.exit_code(),
-            Self::VerifyFailure { code, .. } | Self::ReplayFailure { code, .. } => *code,
+            Self::VerifyFailure { code, .. }
+            | Self::ReplayFailure { code, .. }
+            | Self::SpecGuardFailure { code, .. } => *code,
         }
     }
 }
@@ -222,6 +243,26 @@ where
         let out = run_replay(&ReplayOptions {
             case_file: file,
             config_path: config,
+            format,
+        });
+        return CliResponse {
+            exit_code: out.exit_code,
+            stdout: out.stdout,
+            stderr: out.stderr,
+        };
+    }
+
+    if let Commands::SpecGuard {
+        base_ref,
+        allow_approved_spec_changes,
+        format,
+        config,
+    } = cli.command
+    {
+        let out = run_spec_guard(&SpecGuardOptions {
+            config_path: config,
+            base_ref,
+            allow_approved_spec_changes,
             format,
         });
         return CliResponse {
@@ -310,6 +351,33 @@ where
         };
     }
 
+    if let Commands::SpecGuard {
+        base_ref,
+        allow_approved_spec_changes,
+        format,
+        config,
+    } = cli.command
+    {
+        let out = run_spec_guard(&SpecGuardOptions {
+            config_path: config,
+            base_ref,
+            allow_approved_spec_changes,
+            format,
+        });
+        return if out.exit_code == ExitCode::Success {
+            Ok(out.stdout)
+        } else {
+            Err(CliError::SpecGuardFailure {
+                code: out.exit_code,
+                message: if out.stdout.is_empty() {
+                    out.stderr
+                } else {
+                    out.stdout
+                },
+            })
+        };
+    }
+
     run_parsed_non_verify(cli.command)
 }
 
@@ -317,7 +385,7 @@ fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
     match command {
         Commands::Version => Ok(format!("lean-bridge {}", env!("CARGO_PKG_VERSION"))),
         Commands::Info => Ok(format!(
-            "lean-bridge {} (Phase 1 P1-1..P1-6b: config, cargo metadata, init, AST extractor, IR, sync, oracle/codecs, harness, gen-tests, verify, replay)",
+            "lean-bridge {} (Phase 1+2: config, cargo metadata, init, AST extractor, IR, sync, oracle/codecs, harness, gen-tests, verify, replay, spec-guard)",
             env!("CARGO_PKG_VERSION")
         )),
         Commands::Init { lean_version, dir } => {
@@ -341,7 +409,9 @@ fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
             })?;
             Ok(outcome.summary)
         }
-        Commands::Verify { .. } | Commands::Replay { .. } => unreachable!("handled by caller"),
+        Commands::Verify { .. } | Commands::Replay { .. } | Commands::SpecGuard { .. } => {
+            unreachable!("handled by caller")
+        }
     }
 }
 
