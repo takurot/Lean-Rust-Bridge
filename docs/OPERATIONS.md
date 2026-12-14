@@ -89,43 +89,81 @@ Stage 4 of `lean-bridge verify` compiles integration tests with `cargo test --lo
    A matching bug reproduces with exit code `3` (`"same_failure_classification": true`) without mutating the saved `case.json`; after fixing Rust, `replay` exits `0` (`"resolved": true`).
 
 ### 3.4 Unreviewed PR Isolation & Threat Model (`docs/SPEC.md` §2)
-Both Rust (`cargo test` build scripts, procedural macros, target code) and Lean (`lake build` and generated `Audit.lean` using `Lean.enableInitializersExecution`) **execute arbitrary repository code** during verification. Therefore:
+Both Rust (`cargo test` build scripts, procedural macros, target code, `.cargo/config.toml` runners) and Lean (`lake build`, macro elaboration, and `Audit.lean` using `Lean.enableInitializersExecution`) **execute arbitrary repository code** during verification. Therefore:
 - Always configure unreviewed PR workflows with `on: pull_request` (never `pull_request_target`).
 - Set minimal workflow permissions (`permissions: contents: read`), pass `persist-credentials: false` on `actions/checkout`, and never expose deployment keys, signing tokens, or repository secrets to verification jobs.
 - Pin third-party Actions and installer scripts (`elan-init.sh` with SHA-256 verification).
+- Pair PR verification with [`lean-bridge spec-guard`](#4-ai-coding-agent-governance--specification-protection) so initializer attributes/blocks (`initialize`, `@[init]`), build-runner TCB tampering, and unapproved specification changes fail before audit/test execution.
 
 ---
 
 ## 4. AI Coding Agent Governance & Specification Protection
 
-When AI coding agents modify Rust implementations in a continuous verification loop, the **mathematical specification and verification configuration are the trust anchor**. If an agent can simultaneously weaken Lean `inv`/`post` predicates, replace proofs, delete fixtures, or alter CI checks, conformance failures can be silenced instead of fixed ([`docs/SPEC.md`](SPEC.md) §1, §5; [`docs/COMMENTS.md`](COMMENTS.md)).
+When AI coding agents modify Rust implementations in a continuous verification loop, the **mathematical specification, fixtures, build TCB, and verification configuration are the trust anchor**. If an agent can simultaneously weaken Lean `inv`/`post` predicates, inject `sorry`/disallowed axioms, delete fixtures, or alter CI/Cargo runners, conformance failures can be silenced instead of fixed ([`docs/SPEC.md`](SPEC.md) §1, §5; [`docs/COMMENTS.md`](COMMENTS.md)).
 
-### Recommended Change-Authority Matrix
+### Change-Authority Matrix (`spec-guard`)
 
-| Path / Artifact | Role in Trust Boundary | AI Agent Policy |
+| Path / Artifact | Role in Trust Boundary | Authority & Gate Policy |
 |---|---|---|
-| `src/**/*.rs` (target implementation) | Rust implementation under test | Allowed (verified by `verify` / `replay`) |
-| `spec/Generated/*.lean`, `tests/lean_bridge_generated.rs` | Mechanically derived contracts & harness | Tool-managed only (`sync` / `gen-tests`; enforced by `drift` gate) |
-| `spec/Models/*.lean` | Executable reference `step`, `initial`, `inv`, `post` | **Human review & approval required** |
-| `spec/Proofs/*.lean` | Proofs of `InitGoal` & `StepGoal` | **Human review & approval required** (audited every run) |
-| `lean-bridge/cases.jsonl` | Independent ground-truth regression fixtures | **Human review & approval required** |
-| `lean-bridge.toml` | Target binding, `[generation.ranges]`, `proptest_cases`, timeouts | **Human review & approval required** |
-| `spec/lean-toolchain`, `spec/lakefile.toml`, `spec/lake-manifest.json` | Pinned Lean version, Lake roots (`Audit`/`Oracle`), locked pkgs | **Human review & approval required** |
-| `.github/workflows/*`, `.github/CODEOWNERS` | CI gates, seed policy, isolation & review rules | **Human review & approval required** |
+| `src/**/*.rs`, non-managed docs/tests | Rust implementation under test | **AI-editable** (verified by `verify` / `replay`; `spec-guard` skips Lean audit unless contract IR changes) |
+| `spec/Generated/*.lean`, `tests/lean_bridge_generated.rs` | Mechanically derived contracts & harness | **Generated-only** (`sync --check` & `gen-tests --check` fail `Exit 1` on drift; unexpected files under `spec/Generated/` fail `Exit 8`; changes trigger mandatory Lean audit) |
+| `spec/Proofs/*.lean` | Proofs of `InitGoal` & `StepGoal` | **AI-editable with mandatory audit** (statically blocks `initialize`/`@[init]` with `Exit 8` prior to execution, then runs `lake build audit oracle` + `lake env audit` -> `Exit 2` on failure) |
+| `spec/Models/*.lean` | Executable reference `initial`, `inv`, `step`, `post` | **Protected (`Exit 8`) — Human review & approval required** |
+| `lean-bridge/cases.jsonl` | Independent ground-truth regression fixtures | **Protected (`Exit 8`) — Human review & approval required** |
+| `lean-bridge.toml`, `spec/lean-toolchain`, `spec/lakefile.toml`, `spec/lake-manifest.json` | Target binding, `[generation.ranges]`, timeouts, pinned Lean/Lake roots | **Protected (`Exit 8`) — Human review & approval required** |
+| `Cargo.toml`, `Cargo.lock`, `build.rs`, `.cargo/**`, `rust-toolchain*` | Rust build & test-runner Trusted Computing Base (TCB) | **Protected (`Exit 8`) — Human review & approval required** |
+| `.github/workflows/**`, `.github/CODEOWNERS` | CI gates, seed policy, isolation & ownership rules | **Protected (`Exit 8`) — Human review & approval required** |
 
-### Starter `.github/CODEOWNERS`
-```text
-# Protect Lean specifications, oracle build roots, regression fixtures, and CI gates
-/spec/Models/              @org/formal-spec-owners
-/spec/Proofs/              @org/formal-spec-owners
-/spec/lean-toolchain       @org/formal-spec-owners
-/spec/lakefile.toml        @org/formal-spec-owners
-/spec/lake-manifest.json   @org/formal-spec-owners
-/lean-bridge/cases.jsonl   @org/formal-spec-owners
-/lean-bridge.toml          @org/formal-spec-owners
-/.github/workflows/        @org/ci-maintainers
-/.github/CODEOWNERS        @org/ci-maintainers
+### CLI Gate: `lean-bridge spec-guard`
+
+Run `lean-bridge spec-guard` locally or in CI against your target base ref (computing `git merge-base <base-ref> HEAD`, comparing tracked + untracked changes including `.gitignore`-bypass checks inside `<lean_dir>`):
+
+```sh
+lean-bridge spec-guard \
+  --base-ref origin/main \
+  --format json \
+  --config examples/counter/lean-bridge.toml
 ```
+
+- **`--base-ref <REF>`**: Required Git ref or commit SHA (`fetch-depth: 0` recommended in CI).
+- **`--allow-approved-spec-changes`**: Permits modified protected specification/TCB/governance files ONLY after human CODEOWNER approval, while still enforcing `stage_drift` (`Exit 1`), blocking `initialize`/`@[init]` (`Exit 8`), surfacing weakening signals, and forcing Lean `stage_audit` (`Exit 2`).
+- **Weakening Signals** (reported in JSON `weakening_signals` and human output):
+  - `TAUTOLOGICAL_INV` / `TAUTOLOGICAL_POST`: Multi-line `def inv` / `def post` reduced to `true` / `Bool.true` / wildcard-`true` arms.
+  - `UNSOUND_LEAN_INITIALIZER`: `initialize`, `builtin_initialize`, `@[init]`, or `@[builtin_init]` in Lean models/proofs (blocked unconditionally with `Exit 8` prior to `stage_audit`).
+  - `UNSOUND_LEAN_CONSTRUCT`: `sorry`, `admit`, `axiom`, `partial`, `unsafe`, `opaque`, `noncomputable`, `@[implemented_by]`, `@[extern]`, `@[csimp]`.
+  - `FIXTURE_REMOVED_OR_EDITED`: Deletion or line removal/edit in `cases.jsonl`.
+  - `CONFIG_VERIFICATION_WEAKENED`: Lowered `proptest_cases` / `max_rejects`, removed/narrowed/newly-constrained `[generation.ranges]`, or redirected target/lean paths in `lean-bridge.toml`.
+  - `BUILD_TCB_MODIFIED` / `GOVERNANCE_FILE_MODIFIED` / `SYMLINK_ESCAPE`.
+- **Exit Codes**:
+  - `0`: Only permitted changes; all required gates passed.
+  - `1`: Generated artifact drift (`sync --check` / `gen-tests --check` failed).
+  - `2`: Lean build or proof/axiom audit failed when `Proofs/`, `Generated/`, or approved protected files changed.
+  - `4`: Invalid CLI arguments, non-git workspace, missing base ref/merge-base, symlink escape, or invalid config.
+  - `6`: Git/Lean tooling execution or I/O error.
+  - `8`: Unauthorized change to a protected file or `initialize`/`@[init]` construct (`SpecGuardViolation`).
+
+### Starter `CODEOWNERS` & Reusable GitHub Actions Workflow
+
+Copy [`docs/templates/CODEOWNERS`](templates/CODEOWNERS) to `.github/CODEOWNERS` in your repository and customize the team handles. To enforce `spec-guard` automatically on pull requests, call [`.github/workflows/spec-guard.yml`](../.github/workflows/spec-guard.yml):
+
+```yaml
+name: Spec Guard
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  guard:
+    uses: takurot/Lean-Rust-Bridge/.github/workflows/spec-guard.yml@main
+    with:
+      config_path: lean-bridge.toml
+      allow_approved_spec_changes: false
+```
+
+- **Never enable `allow_approved_spec_changes: true` unconditionally.** If your workflow exposes an override trigger (e.g., an approval label or manual dispatch), enforce **Require review from Code Owners** and **Dismiss stale pull request approvals when new commits are pushed** on `main` so a human CODEOWNER must approve the exact final commit touching protected files.
 
 ### Recommended GitHub Branch Protection / Ruleset Settings on `main`
 - Require pull requests before merging and enable **Require review from Code Owners** (`Dismiss stale pull request approvals when new commits are pushed`).
@@ -134,4 +172,5 @@ When AI coding agents modify Rust implementations in a continuous verification l
   - `Workspace, A01-A10 & Counter (ubuntu-latest)`
   - `Workspace, A01-A10 & Counter (macos-latest)`
   - `A09 Cross-OS Determinism Compare (Linux vs macOS)`
-- During code review of any PR touching `spec/Models/` or `spec/Proofs/`, explicitly verify that `post` remains non-tautological (`inv` and `post` are not weakened to `true`) and that independent expected values in `lean-bridge/cases.jsonl` match domain requirements (`docs/SPEC.md` §5 rule 5).
+  - Your configured `Spec Guard` PR check
+- During code review of any PR touching `spec/Models/`, `cases.jsonl`, or `lean-bridge.toml`, explicitly check `weakening_signals` in the `spec-guard` report and verify `post` remains non-tautological (`docs/SPEC.md` §5 rule 5).

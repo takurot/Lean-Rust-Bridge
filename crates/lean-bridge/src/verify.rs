@@ -1675,12 +1675,15 @@ fn populate_optional_lean_hashes(loaded: &LoadedConfig, hashes: &mut ExecutionHa
     hashes.lake_manifest = hash_optional_file(&lean_dir.join("lake-manifest.json"));
 }
 
-fn expected_managed_rel_paths(loaded: &LoadedConfig, target_id: &str) -> Vec<String> {
-    let lean_dir_norm = if loaded.config.project.lean_dir.trim() == "." {
+pub(crate) fn expected_managed_rel_paths_from_config(
+    cfg: &crate::config::Config,
+    target_id: &str,
+) -> Vec<String> {
+    let lean_dir_norm = if cfg.project.lean_dir.trim() == "." {
         ".".to_owned()
     } else {
-        normalize_source_rel_path(&loaded.config.project.lean_dir)
-            .unwrap_or_else(|_| loaded.config.project.lean_dir.clone())
+        normalize_source_rel_path(&cfg.project.lean_dir)
+            .unwrap_or_else(|_| cfg.project.lean_dir.clone())
     };
     let prefix = |rel: &str| {
         if lean_dir_norm == "." {
@@ -1695,10 +1698,14 @@ fn expected_managed_rel_paths(loaded: &LoadedConfig, target_id: &str) -> Vec<Str
         prefix("Generated/Audit.lean"),
         prefix("Generated/Oracle.lean"),
     ];
-    if let Ok(gen_rust) = normalize_source_rel_path(&loaded.config.project.generated_tests_path) {
+    if let Ok(gen_rust) = normalize_source_rel_path(&cfg.project.generated_tests_path) {
         out.push(gen_rust);
     }
     out
+}
+
+pub(crate) fn expected_managed_rel_paths(loaded: &LoadedConfig, target_id: &str) -> Vec<String> {
+    expected_managed_rel_paths_from_config(&loaded.config, target_id)
 }
 
 fn pick_higher_stage2_exit(a: ExitCode, b: ExitCode) -> ExitCode {

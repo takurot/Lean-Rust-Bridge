@@ -1,0 +1,43 @@
+# Lean-Rust-Bridge Starter CODEOWNERS Template
+#
+# Copy this file to `.github/CODEOWNERS` in your repository and replace the
+# owner handles (`@org/formal-spec-owners`, `@org/ci-maintainers`, etc.) with
+# your real GitHub teams or usernames.
+#
+# Authority model (`lean-bridge spec-guard`):
+# - Protected (human CODEOWNER review required):
+#   * `spec/Models/**`, Lean toolchain/Lake files, `lean-bridge/cases.jsonl`,
+#     `lean-bridge.toml`, Cargo/toolchain/build-script TCB files, workflows,
+#     and CODEOWNERS itself.
+# - AI-editable with mandatory `spec-guard` audit gate (`Proofs/`):
+#   * By default under Issue #30, improvements in `spec/Proofs/*.lean` are
+#     permitted for AI agents automatically when `lake build audit oracle`,
+#     initializer rejection, and `lake env audit` pass. Uncomment the optional
+#     `/spec/Proofs/` line below if your team also wants manual CODEOWNER review
+#     on proof changes.
+# - Generated-only (enforced by `sync --check` + `gen-tests --check`):
+#   * `spec/Generated/*.lean` and `tests/lean_bridge_generated.rs` must match
+#     tool output and never be hand-edited.
+
+# Formal models, pinned Lean toolchain, Lake build/audit roots, and fixtures
+/spec/Models/              @org/formal-spec-owners
+/spec/lean-toolchain       @org/formal-spec-owners
+/spec/lakefile.toml        @org/formal-spec-owners
+/spec/lake-manifest.json   @org/formal-spec-owners
+/lean-bridge/cases.jsonl   @org/formal-spec-owners
+/lean-bridge.toml          @org/formal-spec-owners
+
+# Optional: uncomment to require CODEOWNER review for Lean proofs as well
+# /spec/Proofs/            @org/formal-spec-owners
+
+# Rust build & test-runner Trusted Computing Base (TCB)
+/Cargo.toml                @org/ci-maintainers
+/Cargo.lock                @org/ci-maintainers
+/build.rs                  @org/ci-maintainers
+/.cargo/                   @org/ci-maintainers
+/rust-toolchain            @org/ci-maintainers
+/rust-toolchain.toml       @org/ci-maintainers
+
+# CI workflows & ownership rules
+/.github/workflows/        @org/ci-maintainers
+/.github/CODEOWNERS        @org/ci-maintainers

@@ -206,6 +206,7 @@ def StepGoal : Prop :=
 | `lean-bridge gen-tests [--check]` | Implemented (`P1-5b`) | Generates deterministic `tests/lean_bridge_generated.rs` from IR and Lean API contracts (`--check` fails `Exit 1` on drift) |
 | `lean-bridge verify [--format human\|json] [--seed U64]` | Implemented (`P1-6a`) | Runs `--check` gates, builds Lean audit & oracle via Lake, executes proof/axiom audit, builds & runs Rust tests, verifies case counts, and outputs structured JSON |
 | `lean-bridge replay FILE [--format human\|json]` | Implemented (`P1-6b`) | Re-runs sync/audit gates and executes a single saved counterexample against the current build without mutating the source `case.json` |
+| `lean-bridge spec-guard --base-ref REF [--allow-approved-spec-changes] [--format human\|json]` | Implemented (`P2-6`) | Detects unauthorized changes to `Models/`, `cases.jsonl`, config, Cargo/build TCB, and CI workflows (`Exit 8`), enforces generated-file drift (`Exit 1`), blocks Lean `initialize`/`@[init]`, surfaces weakening signals, and requires audit (`Exit 2`) on `Proofs/` or generated changes |
 
 ### Sample Configuration (`lean-bridge.toml`)
 
@@ -248,6 +249,7 @@ test_timeout_ms = 120000
 | `5` | Rust integration test compilation failure |
 | `6` | Missing toolchain, oracle IPC/timeout/EOF error, or missing audit/completion record |
 | `7` | Excess `proptest` rejections, zero executed tests, or insufficient valid test cases |
+| `8` | `spec-guard` policy violation (unapproved edit to protected spec/TCB/governance file or disallowed Lean initializer) |
 
 ### AI Coding Agent Workflow
 
@@ -283,7 +285,7 @@ Lean-Rust-Bridge initially targets **deterministic, single-output state machines
 
 - **v0.0.1 (Phase 0 — Technical Validation) ✅**: End-to-end bounded counter PoC (live persistent JSON Lines oracle, goal type-checking, transitive axiom & `@[implemented_by]`/`@[csimp]` audit, Cargo test invocation, and latency breakdown in [`docs/PHASE0_REPORT.md`](docs/PHASE0_REPORT.md)).
 - **v0.1.0 (Phase 1 — MVP) ✅**: `init`, `syn` AST extraction + Normalized IR, deterministic `sync [--check]`, `gen-tests [--check]`, hardened IPC & Lean codecs, `proptest` conformance runner, `verify`, `replay`, standalone reference [`examples/counter/`](examples/counter/README.md), acceptance suite `A01`–`A10`, Linux/macOS CI + cross-OS `A09` verification + nightly seed workflow, and [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
-- **v0.2.0 (Phase 2 — Scope Expansion)**: Multiple targets, `Option`, signed integers, bounded collections, constructive state generators, event sequences with trace shrinking, JUnit XML, Lean counterexample snippets, approved-spec protection (`CODEOWNERS`), coverage telemetry / auto-exhaustive mode, AMR FSM demo, and mutation testing.
+- **v0.2.0 (Phase 2 — Scope Expansion, in progress)**: `spec-guard` approved-spec protection (`P2-6` ✅ with [`docs/templates/CODEOWNERS`](docs/templates/CODEOWNERS) & [`.github/workflows/spec-guard.yml`](.github/workflows/spec-guard.yml)), coverage telemetry & auto-exhaustive mode, AMR task FSM demo, multiple targets, `Option`, signed integers, bounded collections, constructive state generators, event sequences with trace shrinking, JUnit XML, Lean counterexample snippets, and mutation testing.
 - **v0.3.0 (Phase 3 — Performance Optimization)**: Oracle request batching and an optional typed, restricted Lean-to-Rust expression transpiler validated via differential testing.
 - **v0.4.0 (Phase 4 — Ecosystem & Advanced Specs)**: AI coding agent authoring support (Lean Skill & MCP Server) and Relational Specification mode.
 

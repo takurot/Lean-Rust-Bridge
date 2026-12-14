@@ -20,7 +20,7 @@ use thiserror::Error;
 
 const MAX_STDERR_BYTES: usize = 64 * 1024;
 
-/// Exit codes defined in `docs/SPEC.md` §8.
+/// Exit codes defined in `docs/SPEC.md` §8 (`0..=7`) plus `SpecGuardViolation` (`8`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum ExitCode {
@@ -32,6 +32,7 @@ pub enum ExitCode {
     RustCompileError = 5,
     RuntimeOrIpcError = 6,
     InsufficientCases = 7,
+    SpecGuardViolation = 8,
 }
 
 impl ExitCode {
@@ -908,5 +909,18 @@ exit 0
             ),
             "unexpected error variant: {err:?}"
         );
+    }
+
+    #[test]
+    fn exit_code_numeric_values_match_spec() {
+        assert_eq!(ExitCode::Success.as_i32(), 0);
+        assert_eq!(ExitCode::Drift.as_i32(), 1);
+        assert_eq!(ExitCode::ProofAuditFailure.as_i32(), 2);
+        assert_eq!(ExitCode::ConformanceFailure.as_i32(), 3);
+        assert_eq!(ExitCode::ConfigOrSyntaxError.as_i32(), 4);
+        assert_eq!(ExitCode::RustCompileError.as_i32(), 5);
+        assert_eq!(ExitCode::RuntimeOrIpcError.as_i32(), 6);
+        assert_eq!(ExitCode::InsufficientCases.as_i32(), 7);
+        assert_eq!(ExitCode::SpecGuardViolation.as_i32(), 8);
     }
 }

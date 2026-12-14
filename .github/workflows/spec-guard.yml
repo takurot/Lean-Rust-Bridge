@@ -1,0 +1,241 @@
+name: Reusable Spec-Guard Gate
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: Path to lean-bridge.toml relative to repository root
+        required: false
+        type: string
+        default: lean-bridge.toml
+      base_ref:
+        description: Base Git ref to diff against (defaults to PR base SHA on pull_request)
+        required: false
+        type: string
+        default: ''
+      allow_approved_spec_changes:
+        description: Allow protected specification/governance changes after human CODEOWNER approval
+        required: false
+        type: boolean
+        default: false
+      install_lean:
+        description: Install pinned Lean toolchain from <lean_dir>/lean-toolchain for proof audit
+        required: false
+        type: boolean
+        default: true
+      use_local_cli:
+        description: Build lean-bridge CLI from the checked-out repository instead of fetching lean_bridge_repository
+        required: false
+        type: boolean
+        default: false
+      lean_bridge_repository:
+        description: GitHub repository providing the lean-bridge CLI when use_local_cli is false
+        required: false
+        type: string
+        default: takurot/Lean-Rust-Bridge
+      lean_bridge_ref:
+        description: Git ref (tag, branch, or SHA) of lean_bridge_repository to build
+        required: false
+        type: string
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  spec-guard:
+    name: Spec Guard (${{ inputs.config_path }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout target repository with full history
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Resolve lean-dir and lean-toolchain from config_path
+        id: resolve_paths
+        env:
+          INPUT_CONFIG_PATH: ${{ inputs.config_path }}
+        run: |
+          set -euo pipefail
+          python3 - "$INPUT_CONFIG_PATH" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import tomllib
+
+          cfg_rel = sys.argv[1].strip()
+          ws = pathlib.Path(sys.argv[2]).resolve()
+          out_file = pathlib.Path(sys.argv[3])
+          if not cfg_rel:
+              raise SystemExit("config_path must not be empty")
+          cfg_path = (ws / cfg_rel).resolve()
+          if not cfg_path.is_file() or ws not in cfg_path.parents:
+              raise SystemExit(f"config_path escapes workspace or does not exist: {cfg_rel}")
+
+          data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+          lean_dir_raw = data["project"]["lean_dir"]
+          lean_dir_path = (cfg_path.parent / lean_dir_raw).resolve()
+          if lean_dir_path != ws and ws not in lean_dir_path.parents:
+              raise SystemExit(f"project.lean_dir escapes workspace: {lean_dir_raw}")
+
+          toolchain_path = lean_dir_path / "lean-toolchain"
+          toolchain_rel = toolchain_path.relative_to(ws).as_posix()
+          if "\n" in toolchain_rel or "\r" in toolchain_rel:
+              raise SystemExit(f"invalid lean-toolchain relative path: {toolchain_rel!r}")
+          toolchain_val = ""
+          if toolchain_path.is_file():
+              toolchain_val = toolchain_path.read_text(encoding="utf-8").strip()
+              if not toolchain_val or not re.fullmatch(r"[A-Za-z0-9._:/-]+", toolchain_val):
+                  raise SystemExit(f"invalid lean-toolchain specification: {toolchain_val!r}")
+
+          with out_file.open("a", encoding="utf-8") as f:
+              f.write(f"lean_toolchain_rel={toolchain_rel}\n")
+              f.write(f"lean_toolchain={toolchain_val}\n")
+          PY
+
+      - name: Install pinned elan (v4.5.0)
+        if: inputs.install_lean && steps.resolve_paths.outputs.lean_toolchain != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSfL --retry 3 --retry-all-errors \
+            -o "$RUNNER_TEMP/elan-init.sh" \
+            https://raw.githubusercontent.com/leanprover/elan/a39a93da45933cf1244b1cda1a300b5804366a15/elan-init.sh
+          python3 - "$RUNNER_TEMP/elan-init.sh" "4e745b036b1b79a11c88efd607032cf10bf81ed51eada7a8428078975cb26727" <<'PY'
+          import hashlib, pathlib, sys
+          actual = hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest()
+          expected = sys.argv[2]
+          if actual != expected:
+              raise SystemExit(f"elan-init.sh SHA-256 mismatch: {actual} != {expected}")
+          PY
+          sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Lean toolchains
+        if: inputs.install_lean && steps.resolve_paths.outputs.lean_toolchain != ''
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.elan/toolchains
+          key: elan-spec-guard-${{ runner.os }}-${{ runner.arch }}-${{ steps.resolve_paths.outputs.lean_toolchain }}
+
+      - name: Ensure pinned Lean toolchain is installed
+        if: inputs.install_lean && steps.resolve_paths.outputs.lean_toolchain != ''
+        env:
+          LEAN_TOOLCHAIN: ${{ steps.resolve_paths.outputs.lean_toolchain }}
+        run: |
+          set -euo pipefail
+          if ! elan toolchain list | grep -Fx "$LEAN_TOOLCHAIN" >/dev/null 2>&1; then
+            elan toolchain install "$LEAN_TOOLCHAIN"
+          fi
+
+      - name: Checkout Lean-Rust-Bridge CLI source
+        if: (!inputs.use_local_cli)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ inputs.lean_bridge_repository }}
+          ref: ${{ inputs.lean_bridge_ref }}
+          path: _lean-bridge-cli-tmp
+          persist-credentials: false
+
+      - name: Build lean-bridge CLI binary outside workspace
+        env:
+          USE_LOCAL_CLI: ${{ inputs.use_local_cli }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin"
+          if [ "$USE_LOCAL_CLI" = "true" ]; then
+            cargo build --release --locked -p lean-bridge --target-dir "$RUNNER_TEMP/lean-bridge-target"
+          else
+            rm -rf "$RUNNER_TEMP/lean-bridge-cli"
+            mv _lean-bridge-cli-tmp "$RUNNER_TEMP/lean-bridge-cli"
+            (
+              cd "$RUNNER_TEMP/lean-bridge-cli"
+              cargo build --release --locked -p lean-bridge --target-dir "$RUNNER_TEMP/lean-bridge-target"
+            )
+            rm -rf "$RUNNER_TEMP/lean-bridge-cli"
+          fi
+          cp "$RUNNER_TEMP/lean-bridge-target/release/lean-bridge" "$RUNNER_TEMP/bin/lean-bridge"
+          chmod +x "$RUNNER_TEMP/bin/lean-bridge"
+
+      - name: Run lean-bridge spec-guard
+        env:
+          INPUT_CONFIG_PATH: ${{ inputs.config_path }}
+          INPUT_BASE_REF: ${{ inputs.base_ref }}
+          INPUT_ALLOW_APPROVED: ${{ inputs.allow_approved_spec_changes }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          BASE_REF="$INPUT_BASE_REF"
+          if [ -z "$BASE_REF" ]; then
+            BASE_REF="$PR_BASE_SHA"
+          fi
+          if [ -z "$BASE_REF" ]; then
+            echo "error: base_ref input is empty and workflow was not triggered on pull_request" >&2
+            exit 4
+          fi
+
+          args=(
+            spec-guard
+            --base-ref "$BASE_REF"
+            --format json
+            --config "$INPUT_CONFIG_PATH"
+          )
+          if [ "$INPUT_ALLOW_APPROVED" = "true" ]; then
+            args+=(--allow-approved-spec-changes)
+          fi
+
+          set +e
+          "$RUNNER_TEMP/bin/lean-bridge" "${args[@]}" > "$RUNNER_TEMP/spec-guard-report.json"
+          rc=$?
+          set -e
+
+          python3 - "$RUNNER_TEMP/spec-guard-report.json" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json
+          import pathlib
+          import sys
+
+          report_path = pathlib.Path(sys.argv[1])
+          summary_path = pathlib.Path(sys.argv[2])
+          data = json.loads(report_path.read_text(encoding="utf-8"))
+          s = data.get("summary", {})
+          lines = [
+              "### Lean-Rust-Bridge `spec-guard`",
+              "",
+              f"- **Passed**: `{data.get('passed')}` (exit code `{data.get('exit_code')}`)",
+              f"- **Base Ref**: `{data.get('base_ref')}` (`merge_base`: `{data.get('merge_base')}`)",
+              f"- **Approved Override**: `{data.get('approved_override')}`",
+              f"- **Changed Files**: total `{s.get('total_changed', 0)}`, ai_editable `{s.get('ai_editable', 0)}`, proof_requires_audit `{s.get('proof_requires_audit', 0)}`, generated_managed `{s.get('generated_managed', 0)}`, protected_spec `{s.get('protected_spec', 0)}`",
+              f"- **Weakening Signals**: `{s.get('weakening_signals', 0)}`",
+          ]
+          signals = data.get("weakening_signals", [])
+          if signals:
+              lines.append("")
+              lines.append("#### Weakening Signals")
+              for sig in signals:
+                  lines.append(f"- `{sig['code']}` (`{sig['path']}`): {sig['detail']}")
+          diags = data.get("diagnostics", [])
+          if diags:
+              lines.append("")
+              lines.append("#### Diagnostics")
+              for d in diags:
+                  lines.append(f"- `[{d['stage']}/{d['code']}]` {d['reason']}")
+          with summary_path.open("a", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          PY
+
+          exit "$rc"
+
+      - name: Upload spec-guard JSON report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: spec-guard-report
+          path: ${{ runner.temp }}/spec-guard-report.json
+          retention-days: 30
+          if-no-files-found: ignore
