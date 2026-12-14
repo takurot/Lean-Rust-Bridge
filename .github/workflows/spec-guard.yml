@@ -65,6 +65,7 @@ jobs:
           set -euo pipefail
           python3 - "$INPUT_CONFIG_PATH" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT" <<'PY'
           import pathlib
+          import re
           import sys
           import tomllib
 
@@ -85,9 +86,13 @@ jobs:
 
           toolchain_path = lean_dir_path / "lean-toolchain"
           toolchain_rel = toolchain_path.relative_to(ws).as_posix()
+          if "\n" in toolchain_rel or "\r" in toolchain_rel:
+              raise SystemExit(f"invalid lean-toolchain relative path: {toolchain_rel!r}")
           toolchain_val = ""
           if toolchain_path.is_file():
               toolchain_val = toolchain_path.read_text(encoding="utf-8").strip()
+              if not toolchain_val or not re.fullmatch(r"[A-Za-z0-9._:/-]+", toolchain_val):
+                  raise SystemExit(f"invalid lean-toolchain specification: {toolchain_val!r}")
 
           with out_file.open("a", encoding="utf-8") as f:
               f.write(f"lean_toolchain_rel={toolchain_rel}\n")
@@ -147,10 +152,13 @@ jobs:
           if [ "$USE_LOCAL_CLI" = "true" ]; then
             cargo build --release --locked -p lean-bridge --target-dir "$RUNNER_TEMP/lean-bridge-target"
           else
-            cargo build --release --locked -p lean-bridge \
-              --manifest-path _lean-bridge-cli-tmp/Cargo.toml \
-              --target-dir "$RUNNER_TEMP/lean-bridge-target"
-            rm -rf _lean-bridge-cli-tmp
+            rm -rf "$RUNNER_TEMP/lean-bridge-cli"
+            mv _lean-bridge-cli-tmp "$RUNNER_TEMP/lean-bridge-cli"
+            (
+              cd "$RUNNER_TEMP/lean-bridge-cli"
+              cargo build --release --locked -p lean-bridge --target-dir "$RUNNER_TEMP/lean-bridge-target"
+            )
+            rm -rf "$RUNNER_TEMP/lean-bridge-cli"
           fi
           cp "$RUNNER_TEMP/lean-bridge-target/release/lean-bridge" "$RUNNER_TEMP/bin/lean-bridge"
           chmod +x "$RUNNER_TEMP/bin/lean-bridge"

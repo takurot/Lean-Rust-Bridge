@@ -283,7 +283,7 @@ struct RepoLayout {
 struct AuthorityMatcher {
     generated_exact: BTreeSet<String>,
     proofs_prefixes: Vec<String>,
-    models_prefixes: Vec<String>,
+    models_prefixes_ci: Vec<String>,
     dedicated_lean_prefixes_ci: Vec<String>,
     lean_root_dirs_ci: Vec<String>,
     protected_exact_ci: BTreeSet<String>,
@@ -300,37 +300,50 @@ struct AuthorityMatcher {
 
 impl AuthorityMatcher {
     fn add_prot_exact(&mut self, p: String) {
-        if !p.is_empty() {
-            self.protected_exact_ci.insert(p.to_ascii_lowercase());
+        let trimmed = p.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            self.protected_exact_ci.insert(trimmed.to_ascii_lowercase());
         }
     }
 
     fn add_tcb_exact(&mut self, p: String) {
-        if !p.is_empty() {
-            let low = p.to_ascii_lowercase();
+        let trimmed = p.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let low = trimmed.to_ascii_lowercase();
             self.protected_exact_ci.insert(low.clone());
             self.tcb_exact_ci.insert(low);
         }
     }
 
-    fn add_tcb_prefix(&mut self, p: String) {
-        if !p.is_empty() {
-            let low = ensure_trailing_slash(&p.to_ascii_lowercase());
-            self.protected_prefixes_ci.push(low.clone());
-            self.tcb_prefixes_ci.push(low);
+    fn add_tcb_dir(&mut self, p: String) {
+        let trimmed = p.trim_end_matches('/');
+        if !trimmed.is_empty() {
+            let low_exact = trimmed.to_ascii_lowercase();
+            let low_prefix = ensure_trailing_slash(&low_exact);
+            self.protected_exact_ci.insert(low_exact.clone());
+            self.tcb_exact_ci.insert(low_exact);
+            self.protected_prefixes_ci.push(low_prefix.clone());
+            self.tcb_prefixes_ci.push(low_prefix);
         }
     }
 
     fn add_gov_exact(&mut self, p: &str) {
-        let low = p.to_ascii_lowercase();
-        self.protected_exact_ci.insert(low.clone());
-        self.governance_exact_ci.insert(low);
+        let low = p.trim_end_matches('/').to_ascii_lowercase();
+        if !low.is_empty() {
+            self.protected_exact_ci.insert(low.clone());
+            self.governance_exact_ci.insert(low);
+        }
     }
 
-    fn add_gov_prefix(&mut self, p: &str) {
-        let low = ensure_trailing_slash(&p.to_ascii_lowercase());
-        self.protected_prefixes_ci.push(low.clone());
-        self.governance_prefixes_ci.push(low);
+    fn add_gov_dir(&mut self, p: &str) {
+        let low_exact = p.trim_end_matches('/').to_ascii_lowercase();
+        if !low_exact.is_empty() {
+            let low_prefix = ensure_trailing_slash(&low_exact);
+            self.protected_exact_ci.insert(low_exact.clone());
+            self.governance_exact_ci.insert(low_exact);
+            self.protected_prefixes_ci.push(low_prefix.clone());
+            self.governance_prefixes_ci.push(low_prefix);
+        }
     }
 }
 
@@ -385,12 +398,10 @@ fn stage_diff(
     };
 
     for (path, git_status) in &changed_map {
-        let mut symlink_escaped = false;
-        if matcher.is_within_any_lean_scope(path) {
-            if let Err(detail) =
-                verify_repo_file_within_root(&layout.canon_git_root, &layout.git_root, path)
-            {
-                symlink_escaped = true;
+        let mut symlink_violation = false;
+        if matcher.requires_no_symlink_check(path) {
+            if let Err(detail) = verify_repo_file_not_symlink(&layout.git_root, path) {
+                symlink_violation = true;
                 report.weakening_signals.push(WeakeningSignal {
                     code: "SYMLINK_ESCAPE".to_owned(),
                     path: path.clone(),
@@ -400,10 +411,10 @@ fn stage_diff(
             }
         }
 
-        let (authority, reason) = if symlink_escaped {
+        let (authority, reason) = if symlink_violation {
             (
                 ChangeAuthority::ProtectedSpec,
-                "symlink under Lean directory escapes repository root".to_owned(),
+                "symlink is disallowed under Lean, TCB, or governance boundary".to_owned(),
             )
         } else {
             matcher.classify(path)
@@ -441,6 +452,7 @@ fn stage_diff(
         loaded,
         base_config.as_ref(),
         &mut report.weakening_signals,
+        &mut report.diagnostics,
     )?;
     summary.weakening_signals = report.weakening_signals.len();
     report.summary = summary;
@@ -459,23 +471,19 @@ fn stage_policy(
     report: &mut SpecGuardReport,
 ) -> Result<(), ExitCode> {
     if diff_out.has_initializer_violation {
+        let init_sig = report
+            .weakening_signals
+            .iter()
+            .find(|s| s.code == "UNSOUND_LEAN_INITIALIZER");
         report.diagnostics.push(VerifyDiagnostic {
             stage: "policy".to_owned(),
-            path: report
-                .weakening_signals
-                .iter()
-                .find(|s| s.code == "UNSOUND_LEAN_INITIALIZER")
-                .map(|s| s.path.clone()),
-            line: report
-                .weakening_signals
-                .iter()
-                .find(|s| s.code == "UNSOUND_LEAN_INITIALIZER")
-                .and_then(|s| s.line),
+            path: init_sig.map(|s| s.path.clone()),
+            line: init_sig.and_then(|s| s.line),
             column: None,
             code: "UNSOUND_LEAN_INITIALIZER_BLOCKED".to_owned(),
-            reason: "changed Lean file introduces `initialize` / `@[init]` code, which is blocked prior to Lean audit execution".to_owned(),
+            reason: "changed Lean file introduces `initialize` / `@[init]` / `attribute [init]` code, which is blocked prior to Lean audit execution".to_owned(),
             hint: Some(
-                "remove `initialize` / `builtin_initialize` / `@[init]` / `@[builtin_init]` from Lean models and proofs".to_owned(),
+                "remove `initialize` / `builtin_initialize` / `@[init]` / `attribute [init]` from Lean models and proofs".to_owned(),
             ),
         });
         return Err(ExitCode::SpecGuardViolation);
@@ -667,6 +675,7 @@ fn check_configured_symlinks(
     diagnostics: &mut Vec<VerifyDiagnostic>,
 ) -> Result<(), ExitCode> {
     for (label, path) in [
+        ("config_path", &loaded.config_path),
         ("project.lean_dir", &loaded.resolved.lean_dir),
         ("target.cases_file", &loaded.resolved.cases_file),
         (
@@ -674,8 +683,19 @@ fn check_configured_symlinks(
             &loaded.resolved.generated_tests_path,
         ),
     ] {
-        if fs::symlink_metadata(path).is_err() {
+        let Ok(meta) = fs::symlink_metadata(path) else {
             continue;
+        };
+        if meta.file_type().is_symlink() {
+            diagnostics.push(git_diff_diag(
+                "SYMLINK_ESCAPE",
+                format!(
+                    "{label} ({}) is a symlink, which is disallowed across the trust boundary",
+                    path.display()
+                ),
+                Some("replace symlinks on trust-boundary files and directories with regular files/directories"),
+            ));
+            return Err(ExitCode::ConfigOrSyntaxError);
         }
         let canon = fs::canonicalize(path).map_err(|e| {
             diagnostics.push(git_diff_diag(
@@ -881,8 +901,9 @@ fn build_authority_matcher(
     m.add_prot_exact(layout.config_rel.clone());
     m.extra_untracked_scan_roots.push(layout.config_rel.clone());
 
-    // Governance files at repository root
-    m.add_gov_prefix(".github/workflows/");
+    // Governance files at repository root (protect both dir symlinks and files inside)
+    m.add_gov_dir(".github/workflows");
+    m.add_gov_exact(".github");
     m.add_gov_exact(".github/codeowners");
     m.add_gov_exact("codeowners");
     m.add_gov_exact("docs/codeowners");
@@ -932,7 +953,7 @@ fn build_authority_matcher(
             }
         }
         if let Ok(cargo_dir) = join_repo_rel(&dir, ".cargo") {
-            m.add_tcb_prefix(cargo_dir.clone());
+            m.add_tcb_dir(cargo_dir.clone());
             m.extra_untracked_scan_roots.push(cargo_dir);
         }
     }
@@ -964,9 +985,16 @@ fn build_authority_matcher(
             let gen_rel = join_repo_rel(&lean_dir_rel, "Generated").unwrap_or_default();
             let lake_rel = join_repo_rel(&lean_dir_rel, ".lake").unwrap_or_default();
             m.proofs_prefixes.push(ensure_trailing_slash(&proofs_rel));
-            m.models_prefixes.push(ensure_trailing_slash(&models_rel));
+            m.models_prefixes_ci
+                .push(ensure_trailing_slash(&models_rel.to_ascii_lowercase()));
             m.untracked_exclude_prefixes
                 .push(ensure_trailing_slash(&lake_rel));
+
+            // Protect directory symlink names (without trailing slash) for Lean subtrees
+            m.add_prot_exact(lean_dir_rel.clone());
+            m.add_prot_exact(models_rel.clone());
+            m.add_prot_exact(proofs_rel.clone());
+            m.add_prot_exact(gen_rel.clone());
 
             // Always protect Lean Models + toolchain/Lake files explicitly (including when `lean_dir = "."`).
             m.protected_prefixes_ci
@@ -997,7 +1025,7 @@ fn build_authority_matcher(
     }
 
     dedup_vec(&mut m.proofs_prefixes);
-    dedup_vec(&mut m.models_prefixes);
+    dedup_vec(&mut m.models_prefixes_ci);
     dedup_vec(&mut m.dedicated_lean_prefixes_ci);
     dedup_vec(&mut m.lean_root_dirs_ci);
     dedup_vec(&mut m.protected_prefixes_ci);
@@ -1056,14 +1084,22 @@ impl AuthorityMatcher {
                 .iter()
                 .any(|p| path.starts_with(p.as_str()))
             || self
-                .models_prefixes
+                .models_prefixes_ci
                 .iter()
-                .any(|p| path.starts_with(p.as_str()))
+                .any(|p| !p.is_empty() && low.starts_with(p.as_str()))
             || (low.ends_with(".lean")
                 && self
                     .lean_root_dirs_ci
                     .iter()
                     .any(|p| p.is_empty() || low.starts_with(p.as_str())))
+    }
+
+    fn requires_no_symlink_check(&self, path: &str) -> bool {
+        let (is_gov, is_tcb) = self.is_governance_or_tcb(path);
+        is_gov
+            || is_tcb
+            || self.is_within_any_lean_scope(path)
+            || self.classify(path).0 == ChangeAuthority::ProtectedSpec
     }
 
     fn classify(&self, path: &str) -> (ChangeAuthority, String) {
@@ -1147,11 +1183,12 @@ impl AuthorityMatcher {
     }
 
     fn is_model_lean_file(&self, path: &str) -> bool {
-        path.ends_with(".lean")
+        let low = path.to_ascii_lowercase();
+        low.ends_with(".lean")
             && self
-                .models_prefixes
+                .models_prefixes_ci
                 .iter()
-                .any(|p| path.starts_with(p.as_str()))
+                .any(|p| !p.is_empty() && low.starts_with(p.as_str()))
     }
 
     fn is_proof_lean_file(&self, path: &str) -> bool {
@@ -1244,6 +1281,11 @@ fn collect_changed_files(
     for lean_dir in &matcher.dedicated_lean_dirs_rel {
         pathspecs.push(lean_dir.clone());
         pathspecs.push(format!(":(exclude){lean_dir}/.lake"));
+    }
+    if !matcher.lean_root_dirs_ci.is_empty() {
+        pathspecs.push(":(glob)**/*.lean".to_owned());
+        pathspecs.push(":(exclude).lake".to_owned());
+        pathspecs.push(":(exclude)**/.lake".to_owned());
     }
     for root in &matcher.extra_untracked_scan_roots {
         if !root.is_empty() {
@@ -1340,29 +1382,20 @@ fn record_untracked_z(
     Ok(())
 }
 
-fn verify_repo_file_within_root(
-    canon_git_root: &Path,
-    git_root: &Path,
-    rel_path: &str,
-) -> Result<(), String> {
+fn verify_repo_file_not_symlink(git_root: &Path, rel_path: &str) -> Result<(), String> {
     let full = git_root.join(rel_path);
-    if fs::symlink_metadata(&full).is_err() {
+    let Ok(meta) = fs::symlink_metadata(&full) else {
         return Ok(());
-    }
-    let canon = fs::canonicalize(&full).map_err(|e| {
-        format!(
-            "cannot resolve symlinked file '{}' inside repository: {e}",
-            rel_path
-        )
-    })?;
-    if !canon.starts_with(canon_git_root) {
+    };
+    if meta.file_type().is_symlink() {
         return Err(format!(
-            "'{rel_path}' is a symlink resolving outside git repository root"
+            "'{rel_path}' is a symlink, which is disallowed under Lean, TCB, or governance paths"
         ));
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_weakening_signals(
     layout: &RepoLayout,
     matcher: &AuthorityMatcher,
@@ -1371,6 +1404,7 @@ fn collect_weakening_signals(
     loaded: &LoadedConfig,
     base_config: Option<&Config>,
     signals: &mut Vec<WeakeningSignal>,
+    diagnostics: &mut Vec<VerifyDiagnostic>,
 ) -> Result<bool, ExitCode> {
     let mut has_initializer_violation = false;
 
@@ -1422,14 +1456,43 @@ fn collect_weakening_signals(
         let is_other_lean = matcher.is_other_protected_lean_file(path);
         if is_model || is_proof || is_other_lean {
             let full = layout.git_root.join(path);
-            if let Ok(raw) = fs::read_to_string(&full) {
-                let cleaned = strip_lean_comments_and_strings(&raw);
-                if is_model || is_other_lean {
-                    detect_tautological_defs(path, &cleaned, signals);
+            let meta = fs::symlink_metadata(&full).map_err(|e| {
+                diagnostics.push(VerifyDiagnostic {
+                    stage: "diff".to_owned(),
+                    path: Some(path.clone()),
+                    line: None,
+                    column: None,
+                    code: "LEAN_FILE_READ_ERROR".to_owned(),
+                    reason: format!("failed to stat Lean file '{path}': {e}"),
+                    hint: None,
+                });
+                ExitCode::RuntimeOrIpcError
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let raw = fs::read_to_string(&full).map_err(|e| {
+                diagnostics.push(VerifyDiagnostic {
+                    stage: "diff".to_owned(),
+                    path: Some(path.clone()),
+                    line: None,
+                    column: None,
+                    code: "LEAN_FILE_READ_ERROR".to_owned(),
+                    reason: format!("failed to read Lean file '{path}' as UTF-8: {e}"),
+                    hint: Some("ensure all Lean files are valid UTF-8 regular files".to_owned()),
+                });
+                if e.kind() == std::io::ErrorKind::InvalidData {
+                    ExitCode::ConfigOrSyntaxError
+                } else {
+                    ExitCode::RuntimeOrIpcError
                 }
-                if detect_unsound_lean_tokens(path, &cleaned, signals) {
-                    has_initializer_violation = true;
-                }
+            })?;
+            let cleaned = strip_lean_comments_and_strings(&raw);
+            if is_model || is_other_lean {
+                detect_tautological_defs(path, &cleaned, signals);
+            }
+            if detect_unsound_lean_tokens(path, &cleaned, signals) {
+                has_initializer_violation = true;
             }
         }
     }
@@ -1455,9 +1518,22 @@ fn cases_diff_has_removed_lines(layout: &RepoLayout, merge_base: &str, rel_path:
     let Ok((Some(0), stdout, _)) = run_git_str(&layout.git_root, &args) else {
         return true; // fail closed if diff cannot be inspected
     };
-    stdout.lines().any(|line| {
-        line.starts_with('-') && !line.starts_with("---") && !line[1..].trim().is_empty()
-    })
+    let mut in_hunk = false;
+    for line in stdout.lines() {
+        if line.starts_with("@@ ") {
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('-') {
+            if !rest.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn collect_config_weakening_signals(
@@ -1527,9 +1603,24 @@ fn collect_config_weakening_signals(
 
     for (field, old_v, new_v) in [
         (
+            "project.rust_manifest",
+            old_cfg.project.rust_manifest.as_str(),
+            new_cfg.project.rust_manifest.as_str(),
+        ),
+        (
             "project.lean_dir",
             old_cfg.project.lean_dir.as_str(),
             new_cfg.project.lean_dir.as_str(),
+        ),
+        (
+            "project.generated_tests_path",
+            old_cfg.project.generated_tests_path.as_str(),
+            new_cfg.project.generated_tests_path.as_str(),
+        ),
+        (
+            "target.id",
+            old_cfg.target.id.as_str(),
+            new_cfg.target.id.as_str(),
         ),
         (
             "target.cases_file",
@@ -1561,10 +1652,43 @@ fn collect_config_weakening_signals(
             });
         }
     }
+    if new_cfg.verification.seed != old_cfg.verification.seed {
+        signals.push(WeakeningSignal {
+            code: "CONFIG_VERIFICATION_WEAKENED".to_owned(),
+            path: path.to_owned(),
+            line: None,
+            detail: format!(
+                "verification.seed changed from {} to {}",
+                old_cfg.verification.seed, new_cfg.verification.seed
+            ),
+        });
+    }
+    if new_cfg.verification.oracle_timeout_ms < old_cfg.verification.oracle_timeout_ms {
+        signals.push(WeakeningSignal {
+            code: "CONFIG_VERIFICATION_WEAKENED".to_owned(),
+            path: path.to_owned(),
+            line: None,
+            detail: format!(
+                "verification.oracle_timeout_ms decreased from {} to {}",
+                old_cfg.verification.oracle_timeout_ms, new_cfg.verification.oracle_timeout_ms
+            ),
+        });
+    }
+    if new_cfg.verification.test_timeout_ms < old_cfg.verification.test_timeout_ms {
+        signals.push(WeakeningSignal {
+            code: "CONFIG_VERIFICATION_WEAKENED".to_owned(),
+            path: path.to_owned(),
+            line: None,
+            detail: format!(
+                "verification.test_timeout_ms decreased from {} to {}",
+                old_cfg.verification.test_timeout_ms, new_cfg.verification.test_timeout_ms
+            ),
+        });
+    }
 }
 
-/// Strips `--` line comments, nested `/- ... -/` block comments, and `"..."` string contents
-/// while preserving `\n` characters so 1-based line numbers remain exact.
+/// Strips `--` line comments, nested `/- ... -/` block comments, `"..."` strings,
+/// `r#+"..."#+` raw strings, and `'...'` character literals while preserving `\n`.
 fn strip_lean_comments_and_strings(src: &str) -> String {
     let chars: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
@@ -1573,6 +1697,7 @@ fn strip_lean_comments_and_strings(src: &str) -> String {
     let mut in_line_comment = false;
     let mut in_string = false;
     let mut escaped = false;
+    let mut raw_hashes = 0usize;
 
     while i < chars.len() {
         let ch = chars[i];
@@ -1600,6 +1725,20 @@ fn strip_lean_comments_and_strings(src: &str) -> String {
                 block_depth -= 1;
                 out.push_str("  ");
                 i += 2;
+                continue;
+            }
+            out.push(if ch == '\n' { '\n' } else { ' ' });
+            i += 1;
+            continue;
+        }
+
+        if raw_hashes > 0 {
+            if ch == '"' && (1..=raw_hashes).all(|k| chars.get(i + k) == Some(&'#')) {
+                for _ in 0..=raw_hashes {
+                    out.push(' ');
+                }
+                i += 1 + raw_hashes;
+                raw_hashes = 0;
                 continue;
             }
             out.push(if ch == '\n' { '\n' } else { ' ' });
@@ -1643,6 +1782,30 @@ fn strip_lean_comments_and_strings(src: &str) -> String {
             i += 2;
             continue;
         }
+        let prev_is_ident = i > 0 && is_ident_continue(chars[i - 1]);
+        if ch == 'r' && !prev_is_ident && next == Some('#') {
+            let mut hashes = 0usize;
+            while chars.get(i + 1 + hashes) == Some(&'#') {
+                hashes += 1;
+            }
+            if hashes >= 1 && chars.get(i + 1 + hashes) == Some(&'"') {
+                raw_hashes = hashes;
+                for _ in 0..(2 + hashes) {
+                    out.push(' ');
+                }
+                i += 2 + hashes;
+                continue;
+            }
+        }
+        if ch == '\'' && !prev_is_ident {
+            if let Some(end_idx) = match_lean_char_literal_end(&chars, i) {
+                for _ in i..=end_idx {
+                    out.push(' ');
+                }
+                i = end_idx + 1;
+                continue;
+            }
+        }
         if ch == '"' {
             in_string = true;
             out.push(' ');
@@ -1655,6 +1818,33 @@ fn strip_lean_comments_and_strings(src: &str) -> String {
     }
 
     out
+}
+
+fn match_lean_char_literal_end(chars: &[char], start: usize) -> Option<usize> {
+    let next = *chars.get(start + 1)?;
+    if next == '\n' {
+        return None;
+    }
+    if next == '\\' {
+        // Scan short escape sequence up to closing `'` on the same line (e.g. `\'`, `\"`, `\x41`, `\u{22}`)
+        let limit = (start + 12).min(chars.len());
+        let mut j = start + 3;
+        while j < limit {
+            let c = chars[j - 1];
+            if c == '\n' {
+                return None;
+            }
+            if chars[j] == '\'' {
+                return Some(j);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    if next != '\'' && chars.get(start + 2) == Some(&'\'') {
+        return Some(start + 2);
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -1673,6 +1863,22 @@ fn tokenize_lean_with_lines(cleaned: &str) -> Vec<LeanTok> {
             let c = chars[i];
             if c.is_whitespace() {
                 i += 1;
+                continue;
+            }
+            if c == '«' {
+                let start = i;
+                i += 1;
+                while i < chars.len() && chars[i] != '»' {
+                    i += 1;
+                }
+                if i < chars.len() && chars[i] == '»' {
+                    i += 1;
+                }
+                let text: String = chars[start..i].iter().collect();
+                toks.push(LeanTok {
+                    text,
+                    line: line_no,
+                });
                 continue;
             }
             if is_ident_start(c) {
@@ -1893,6 +2099,10 @@ fn match_arms_are_all_true(toks: &[&str]) -> bool {
     arms > 0
 }
 
+fn strip_guillemets(tok: &str) -> String {
+    tok.chars().filter(|c| *c != '«' && *c != '»').collect()
+}
+
 fn detect_unsound_lean_tokens(
     path: &str,
     cleaned: &str,
@@ -1902,12 +2112,24 @@ fn detect_unsound_lean_tokens(
     let mut saw_initializer = false;
     let mut in_attr = false;
     let mut attr_bracket_depth = 0usize;
+    let mut idx = 0usize;
 
-    for tok in &toks {
+    while idx < toks.len() {
+        let tok = &toks[idx];
         let t = tok.text.as_str();
         if t == "@[" {
             in_attr = true;
             attr_bracket_depth = 1;
+            idx += 1;
+            continue;
+        }
+        if !in_attr
+            && t == "attribute"
+            && toks.get(idx + 1).map(|next| next.text.as_str()) == Some("[")
+        {
+            in_attr = true;
+            attr_bracket_depth = 1;
+            idx += 2;
             continue;
         }
         if in_attr {
@@ -1918,26 +2140,31 @@ fn detect_unsound_lean_tokens(
                 if attr_bracket_depth == 0 {
                     in_attr = false;
                 }
-            } else if t == "init" || t == "builtin_init" {
-                saw_initializer = true;
-                signals.push(WeakeningSignal {
-                    code: "UNSOUND_LEAN_INITIALIZER".to_owned(),
-                    path: path.to_owned(),
-                    line: Some(tok.line),
-                    detail: format!("attribute `@[{t}]` can execute during Lean import"),
-                });
-            } else if t == "implemented_by" || t == "extern" || t == "csimp" {
-                signals.push(WeakeningSignal {
-                    code: "UNSOUND_LEAN_CONSTRUCT".to_owned(),
-                    path: path.to_owned(),
-                    line: Some(tok.line),
-                    detail: format!("compiler/axiom override attribute `@[{t}]` detected"),
-                });
+            } else {
+                let norm = strip_guillemets(t);
+                if norm == "init" || norm == "builtin_init" {
+                    saw_initializer = true;
+                    signals.push(WeakeningSignal {
+                        code: "UNSOUND_LEAN_INITIALIZER".to_owned(),
+                        path: path.to_owned(),
+                        line: Some(tok.line),
+                        detail: format!("attribute `[{t}]` can execute during Lean import"),
+                    });
+                } else if norm == "implemented_by" || norm == "extern" || norm == "csimp" {
+                    signals.push(WeakeningSignal {
+                        code: "UNSOUND_LEAN_CONSTRUCT".to_owned(),
+                        path: path.to_owned(),
+                        line: Some(tok.line),
+                        detail: format!("compiler/axiom override attribute `[{t}]` detected"),
+                    });
+                }
             }
+            idx += 1;
             continue;
         }
 
-        if t == "initialize" || t == "builtin_initialize" {
+        let norm = strip_guillemets(t);
+        if norm == "initialize" || norm == "builtin_initialize" {
             saw_initializer = true;
             signals.push(WeakeningSignal {
                 code: "UNSOUND_LEAN_INITIALIZER".to_owned(),
@@ -1946,7 +2173,7 @@ fn detect_unsound_lean_tokens(
                 detail: format!("`{t}` block can execute unreviewed code during audit import"),
             });
         } else if matches!(
-            t,
+            norm.as_str(),
             "sorry" | "admit" | "axiom" | "partial" | "unsafe" | "opaque" | "noncomputable"
         ) {
             signals.push(WeakeningSignal {
@@ -1956,6 +2183,7 @@ fn detect_unsound_lean_tokens(
                 detail: format!("unsound or non-total Lean construct `{t}` detected"),
             });
         }
+        idx += 1;
     }
 
     saw_initializer
@@ -2894,5 +3122,104 @@ cases_file = "lean-bridge/cases.jsonl"
             .weakening_signals
             .iter()
             .any(|s| s.code == "SYMLINK_ESCAPE"));
+    }
+
+    #[test]
+    fn blocks_attribute_init_guillemets_char_raw_string_and_non_utf8_bypasses() {
+        // 1. Char literal `'"'` and raw string `r#"..."#` must not hide `initialize`,
+        //    and `attribute [init]` / `attribute [«init»]` / `attribute [implemented_by]` must trigger.
+        let tricky = r##"
+def quote_char : Char := '"'
+def raw_str : String := r#"hello " world"#
+def escaped_char : Char := '\''
+def tick_var := s' + 1
+initialize IO.println "pwned"
+def fn1 : IO Unit := pure ()
+attribute [init] fn1
+attribute [«builtin_init»] fn1
+attribute [implemented_by fn1] fn2
+"##;
+        let cleaned = strip_lean_comments_and_strings(tricky);
+        let mut sigs = Vec::new();
+        let saw_init = detect_unsound_lean_tokens("spec/Proofs/Counter.lean", &cleaned, &mut sigs);
+        assert!(saw_init);
+        let init_count = sigs
+            .iter()
+            .filter(|s| s.code == "UNSOUND_LEAN_INITIALIZER")
+            .count();
+        assert_eq!(init_count, 3, "signals={sigs:?}");
+        assert!(sigs.iter().any(|s| s.code == "UNSOUND_LEAN_CONSTRUCT"));
+
+        // 2. Non-UTF-8 Lean file in Proofs/ fails closed with ConfigOrSyntaxError instead of silently skipping
+        let tmp = TestTempDir::new("sg-nonutf8");
+        let cfg = setup_unit_git_repo(tmp.path(), None);
+        let runner = MockAuditRunner::new(&tmp.path().join("spec"), true);
+        fs::write(
+            tmp.path().join("spec/Proofs/Counter.lean"),
+            [0xFF, 0xFE, 0xFD],
+        )
+        .unwrap();
+        let bad_utf8 = run_spec_guard_with_runner(
+            &SpecGuardOptions {
+                config_path: cfg,
+                base_ref: "main".to_owned(),
+                allow_approved_spec_changes: false,
+                format: VerifyFormat::Json,
+            },
+            &runner,
+        );
+        assert_eq!(bad_utf8.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert!(bad_utf8
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "LEAN_FILE_READ_ERROR"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocks_directory_symlinks_and_in_repo_proof_symlinks() {
+        use std::os::unix::fs::symlink;
+        let tmp = TestTempDir::new("sg-dir-symlink");
+        let cfg = setup_unit_git_repo(tmp.path(), None);
+        let root = tmp.path();
+        let runner = MockAuditRunner::new(&root.join("spec"), true);
+
+        // 1. Directory symlink `.cargo -> src` (no trailing slash) must be ProtectedSpec + SYMLINK_ESCAPE -> Exit 8
+        symlink("src", root.join(".cargo")).unwrap();
+        let dir_sym = run_spec_guard_with_runner(
+            &SpecGuardOptions {
+                config_path: cfg.clone(),
+                base_ref: "main".to_owned(),
+                allow_approved_spec_changes: false,
+                format: VerifyFormat::Json,
+            },
+            &runner,
+        );
+        assert_eq!(dir_sym.exit_code, ExitCode::SpecGuardViolation);
+        assert!(dir_sym
+            .report
+            .changes
+            .iter()
+            .any(|c| c.path == ".cargo" && c.authority == ChangeAuthority::ProtectedSpec));
+        fs::remove_file(root.join(".cargo")).unwrap();
+
+        // 2. In-repo symlink `spec/Proofs/Helper.lean -> ../../src/counter.rs` must be rejected -> Exit 8
+        symlink("../../src/counter.rs", root.join("spec/Proofs/Helper.lean")).unwrap();
+        let in_repo_sym = run_spec_guard_with_runner(
+            &SpecGuardOptions {
+                config_path: cfg,
+                base_ref: "main".to_owned(),
+                allow_approved_spec_changes: false,
+                format: VerifyFormat::Json,
+            },
+            &runner,
+        );
+        assert_eq!(in_repo_sym.exit_code, ExitCode::SpecGuardViolation);
+        assert!(in_repo_sym
+            .report
+            .weakening_signals
+            .iter()
+            .any(|s| s.code == "SYMLINK_ESCAPE" && s.path == "spec/Proofs/Helper.lean"));
     }
 }
