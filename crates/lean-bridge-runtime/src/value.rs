@@ -10,7 +10,7 @@ use std::fmt;
 ///
 /// Intentionally does not derive untyped `Deserialize` so caller schemas cannot accept
 /// ambiguous integer widths without an explicit typed codec.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum CanonicalValue {
     Bool(bool),
     U8(u8),

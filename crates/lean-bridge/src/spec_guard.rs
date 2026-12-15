@@ -1685,6 +1685,34 @@ fn collect_config_weakening_signals(
             ),
         });
     }
+    let mode_rank = |m: lean_bridge_runtime::coverage::VerificationMode| match m {
+        lean_bridge_runtime::coverage::VerificationMode::Random => 0u8,
+        lean_bridge_runtime::coverage::VerificationMode::Auto => 1u8,
+        lean_bridge_runtime::coverage::VerificationMode::Exhaustive => 2u8,
+    };
+    if mode_rank(new_cfg.verification.mode) < mode_rank(old_cfg.verification.mode) {
+        signals.push(WeakeningSignal {
+            code: "CONFIG_VERIFICATION_WEAKENED".to_owned(),
+            path: path.to_owned(),
+            line: None,
+            detail: format!(
+                "verification.mode weakened from '{}' to '{}'",
+                old_cfg.verification.mode, new_cfg.verification.mode
+            ),
+        });
+    }
+    if new_cfg.verification.exhaustive_threshold < old_cfg.verification.exhaustive_threshold {
+        signals.push(WeakeningSignal {
+            code: "CONFIG_VERIFICATION_WEAKENED".to_owned(),
+            path: path.to_owned(),
+            line: None,
+            detail: format!(
+                "verification.exhaustive_threshold decreased from {} to {}",
+                old_cfg.verification.exhaustive_threshold,
+                new_cfg.verification.exhaustive_threshold
+            ),
+        });
+    }
 }
 
 /// Strips `--` line comments, nested `/- ... -/` block comments, `"..."` strings,
@@ -3221,5 +3249,86 @@ attribute [implemented_by fn1] fn2
             .weakening_signals
             .iter()
             .any(|s| s.code == "SYMLINK_ESCAPE" && s.path == "spec/Proofs/Helper.lean"));
+    }
+
+    #[test]
+    fn detects_verification_mode_and_threshold_weakening_without_false_positives() {
+        let base_toml = |extra_verif: &str| {
+            Config::parse_str(
+                &format!(
+                    r#"schema_version = 1
+[project]
+rust_manifest = "Cargo.toml"
+lean_dir = "spec"
+generated_tests_path = "tests/lean_bridge_generated.rs"
+[target]
+id = "Counter"
+source = "src/counter.rs"
+module = "counter"
+transition = "step"
+cases_file = "lean-bridge/cases.jsonl"
+[verification]
+{extra_verif}
+"#
+                ),
+                Path::new("lean-bridge.toml"),
+            )
+            .unwrap()
+        };
+
+        // 1. Weakening: exhaustive -> auto, auto -> random, exhaustive -> random, threshold decrease
+        for (old_v, new_v, label) in [
+            ("mode = \"exhaustive\"", "mode = \"auto\"", "exh->auto"),
+            ("mode = \"auto\"", "mode = \"random\"", "auto->rand"),
+            ("mode = \"exhaustive\"", "mode = \"random\"", "exh->rand"),
+            (
+                "exhaustive_threshold = 100000",
+                "exhaustive_threshold = 5000",
+                "threshold-down",
+            ),
+            // Legacy base config omitting mode/exhaustive_threshold (defaults random, 100_000) vs lower threshold
+            ("", "exhaustive_threshold = 10", "legacy-threshold-down"),
+        ] {
+            let mut sigs = Vec::new();
+            collect_config_weakening_signals(
+                "lean-bridge.toml",
+                &base_toml(old_v),
+                &base_toml(new_v),
+                &mut sigs,
+            );
+            assert!(
+                sigs.iter()
+                    .any(|s| s.code == "CONFIG_VERIFICATION_WEAKENED"),
+                "expected weakening signal for {label}, got {sigs:?}"
+            );
+        }
+
+        // 2. Strengthening or unchanged: no false positives (including legacy base -> auto/exhaustive)
+        for (old_v, new_v, label) in [
+            ("mode = \"random\"", "mode = \"auto\"", "rand->auto"),
+            ("mode = \"auto\"", "mode = \"exhaustive\"", "auto->exh"),
+            (
+                "",
+                "mode = \"auto\"\nexhaustive_threshold = 100000",
+                "legacy->auto",
+            ),
+            (
+                "exhaustive_threshold = 1000",
+                "exhaustive_threshold = 200000",
+                "threshold-up",
+            ),
+        ] {
+            let mut sigs = Vec::new();
+            collect_config_weakening_signals(
+                "lean-bridge.toml",
+                &base_toml(old_v),
+                &base_toml(new_v),
+                &mut sigs,
+            );
+            assert!(
+                sigs.is_empty(),
+                "expected no weakening signals for {label}, got {sigs:?}"
+            );
+        }
     }
 }

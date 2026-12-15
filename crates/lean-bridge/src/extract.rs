@@ -11,6 +11,8 @@ use crate::ir::{
     normalize_source_rel_path, IrDocument, IrEnumVariant, IrMappingRules, IrPrimitive,
     IrStructField, IrTransition, IrTypeDef, IrTypeKind, IrTypeRef, IR_SCHEMA_VERSION,
 };
+use crate::test_gen::compute_coverage_spec;
+use lean_bridge_runtime::coverage::VerificationMode;
 use lean_bridge_runtime::oracle::ExitCode;
 use proc_macro2::{Span, TokenStream};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -706,6 +708,24 @@ pub fn validate_config_against_ir(
                 ),
                 hint: format!("set `max <= {max_allowed}`"),
             });
+        }
+    }
+
+    if diags.is_empty() && loaded.config.verification.mode == VerificationMode::Exhaustive {
+        match compute_coverage_spec(ir, &loaded.config)
+            .map_err(|e| e.to_string())
+            .and_then(|spec| spec.resolve_execution_mode().map(|_| ()))
+        {
+            Ok(()) => {}
+            Err(reason) => {
+                diags.push(make_diag(
+                    &cfg_path,
+                    None,
+                    "EXHAUSTIVE_THRESHOLD_EXCEEDED",
+                    reason,
+                    "lower `[generation.ranges]`, raise `[verification].exhaustive_threshold`, or set `mode = \"auto\"`",
+                ));
+            }
         }
     }
 

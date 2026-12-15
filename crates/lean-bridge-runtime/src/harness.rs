@@ -1,6 +1,9 @@
 //! End-to-end conformance test harness (fixtures, proptest, classification-preserving shrink, records).
 
 use crate::cases::{load_regression_cases_from_file, LoadedRegressionCase};
+use crate::coverage::{
+    CoverageDimension, CoverageReport, CoverageSpec, DomainScope, ExecutionMode,
+};
 use crate::oracle::{CheckOutcome, ExitCode, OracleClient, OracleError};
 use crate::record::{
     build_dependency_versions, case_json_path, completion_json_path, load_counterexample_record,
@@ -10,7 +13,8 @@ use crate::record::{
 };
 use crate::strict_json::parse_strict;
 use crate::value::{
-    compare_outcome, CanonicalResult, ConformanceComparison, ToCanonicalResult, ToCanonicalValue,
+    compare_outcome, CanonicalResult, CanonicalValue, ConformanceComparison, ToCanonicalResult,
+    ToCanonicalValue,
 };
 use proptest::prelude::Strategy;
 use proptest::test_runner::{
@@ -21,7 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -98,6 +102,7 @@ pub struct HarnessConfig {
     pub seed: u64,
     pub artifact_dir: PathBuf,
     pub dependency_versions: BTreeMap<String, String>,
+    pub coverage_spec: Option<CoverageSpec>,
 }
 
 impl HarnessConfig {
@@ -120,6 +125,7 @@ impl HarnessConfig {
             seed: 42,
             artifact_dir: PathBuf::from("target/lean-bridge"),
             dependency_versions: BTreeMap::new(),
+            coverage_spec: None,
         }
     }
 }
@@ -183,8 +189,213 @@ struct RunCounters {
     fixture_cases_executed: usize,
     random_valid_cases_executed: usize,
     random_rejected_cases: usize,
+    exhaustive_valid_cases_executed: usize,
+    exhaustive_rejected_cases: usize,
     event_counts: BTreeMap<String, usize>,
+    error_counts: BTreeMap<String, usize>,
     result_counts: ResultCounts,
+    fixture_states: HashSet<CanonicalValue>,
+    fixture_inputs: HashSet<(CanonicalValue, CanonicalValue)>,
+    unique_states: HashSet<CanonicalValue>,
+    unique_inputs: HashSet<(CanonicalValue, CanonicalValue)>,
+    in_domain_states_random: HashSet<CanonicalValue>,
+    in_domain_inputs_random: HashSet<(CanonicalValue, CanonicalValue)>,
+    exhaustive_valid_states_total: usize,
+    exhaustive_valid_states_new: usize,
+    exhaustive_valid_inputs_new: usize,
+    exhaustive_in_domain_states_new: usize,
+    exhaustive_in_domain_inputs_new: usize,
+    exhaustive_scan_completed: bool,
+    boundary_hits: BTreeSet<String>,
+}
+
+impl RunCounters {
+    fn from_spec(spec: Option<&CoverageSpec>) -> Self {
+        let mut out = Self::default();
+        if let Some(sp) = spec {
+            for tag in &sp.event_tags {
+                out.event_counts.insert(tag.clone(), 0);
+            }
+            for tag in &sp.error_tags {
+                out.error_counts.insert(tag.clone(), 0);
+            }
+        }
+        out
+    }
+
+    fn record_error_result(&mut self, spec: Option<&CoverageSpec>, rust_can: &CanonicalResult) {
+        if let CanonicalResult::Err(err_val) = rust_can {
+            let key = match err_val {
+                CanonicalValue::Enum { tag, .. } => tag.clone(),
+                CanonicalValue::Struct(_) => spec
+                    .and_then(|s| s.error_struct_name.clone())
+                    .unwrap_or_else(|| "Error".to_owned()),
+                _ => "Error".to_owned(),
+            };
+            *self.error_counts.entry(key).or_insert(0) += 1;
+        }
+    }
+
+    fn record_valid_case_random_or_fixture(
+        &mut self,
+        spec: Option<&CoverageSpec>,
+        can_state: CanonicalValue,
+        can_event: CanonicalValue,
+        is_fixture: bool,
+    ) {
+        if is_fixture {
+            self.fixture_states.insert(can_state.clone());
+            self.fixture_inputs
+                .insert((can_state.clone(), can_event.clone()));
+        }
+        self.unique_states.insert(can_state.clone());
+        self.unique_inputs
+            .insert((can_state.clone(), can_event.clone()));
+        if let Some(sp) = spec {
+            if let Some(schema) = &sp.state_schema {
+                if schema.is_in_domain(&can_state) {
+                    schema.collect_boundary_hits(
+                        &can_state,
+                        &sp.state_type_name,
+                        &mut self.boundary_hits,
+                    );
+                    self.in_domain_states_random.insert(can_state.clone());
+                    self.in_domain_inputs_random.insert((can_state, can_event));
+                }
+            }
+        }
+    }
+
+    fn record_exhaustive_valid_state(
+        &mut self,
+        spec: Option<&CoverageSpec>,
+        can_state: &CanonicalValue,
+    ) -> bool {
+        self.exhaustive_valid_states_total += 1;
+        let in_dom = spec
+            .and_then(|sp| sp.state_schema.as_ref())
+            .is_some_and(|schema| schema.is_in_domain(can_state));
+        if in_dom {
+            if let Some(sp) = spec {
+                if let Some(schema) = &sp.state_schema {
+                    schema.collect_boundary_hits(
+                        can_state,
+                        &sp.state_type_name,
+                        &mut self.boundary_hits,
+                    );
+                }
+            }
+        }
+        if !self.fixture_states.contains(can_state) {
+            self.exhaustive_valid_states_new += 1;
+            if in_dom {
+                self.exhaustive_in_domain_states_new += 1;
+            }
+        }
+        in_dom
+    }
+
+    fn record_exhaustive_valid_input(
+        &mut self,
+        state_in_dom: bool,
+        state_seen_in_fixtures: bool,
+        can_state: &CanonicalValue,
+        can_event: &CanonicalValue,
+    ) {
+        let is_new = !state_seen_in_fixtures
+            || !self
+                .fixture_inputs
+                .iter()
+                .any(|(fs, fe)| fs == can_state && fe == can_event);
+        if is_new {
+            self.exhaustive_valid_inputs_new += 1;
+            if state_in_dom {
+                self.exhaustive_in_domain_inputs_new += 1;
+            }
+        }
+    }
+
+    fn build_coverage_report(
+        &self,
+        spec: &CoverageSpec,
+        effective_mode: ExecutionMode,
+        fallback_reason: Option<String>,
+        exit_code: ExitCode,
+    ) -> CoverageReport {
+        let total_valid_cases_executed = self.fixture_cases_executed
+            + self.random_valid_cases_executed
+            + self.exhaustive_valid_cases_executed;
+        let unique_states = self.unique_states.len() + self.exhaustive_valid_states_new;
+        let unique_inputs = self.unique_inputs.len() + self.exhaustive_valid_inputs_new;
+        let states_covered =
+            self.in_domain_states_random.len() + self.exhaustive_in_domain_states_new;
+        let transitions_covered =
+            self.in_domain_inputs_random.len() + self.exhaustive_in_domain_inputs_new;
+        let events_covered = spec
+            .event_tags
+            .iter()
+            .filter(|t| self.event_counts.get(*t).copied().unwrap_or(0) > 0)
+            .count();
+        let errors_covered = spec
+            .error_tags
+            .iter()
+            .filter(|t| self.error_counts.get(*t).copied().unwrap_or(0) > 0)
+            .count();
+        let boundary_total = spec
+            .state_schema
+            .as_ref()
+            .map(|s| s.total_boundary_targets() as u128);
+
+        let exhaustive_done =
+            effective_mode == ExecutionMode::Exhaustive && self.exhaustive_scan_completed;
+        let exhaustive_within_configured_domain = exhaustive_done && exit_code == ExitCode::Success;
+
+        let state_total = if exhaustive_done {
+            Some(self.exhaustive_valid_states_total as u128)
+        } else {
+            spec.configured_state_space
+        };
+        let transition_total = if exhaustive_done {
+            Some(self.exhaustive_valid_cases_executed as u128)
+        } else {
+            spec.configured_input_space
+        };
+
+        let configured_ranges = spec
+            .configured_ranges
+            .iter()
+            .map(|(k, (min, max))| (k.clone(), [min.to_string(), max.to_string()]))
+            .collect();
+
+        CoverageReport {
+            total_valid_cases_executed,
+            unique_states,
+            unique_inputs,
+            states: CoverageDimension::new(states_covered, state_total),
+            events: CoverageDimension::new(events_covered, Some(spec.event_tags.len() as u128)),
+            transitions: CoverageDimension::new(transitions_covered, transition_total),
+            errors: CoverageDimension::new(errors_covered, Some(spec.error_tags.len() as u128)),
+            boundaries: CoverageDimension::new(self.boundary_hits.len(), boundary_total),
+            error_counts: self.error_counts.clone(),
+            domain_scope: DomainScope {
+                requested_mode: spec.requested_mode,
+                effective_mode,
+                exhaustive_threshold: spec.exhaustive_threshold,
+                fallback_reason,
+                configured_state_space: spec.configured_state_space.map(|n| n.to_string()),
+                configured_event_space: spec.configured_event_space.map(|n| n.to_string()),
+                configured_input_space: spec.configured_input_space.map(|n| n.to_string()),
+                valid_state_space_in_domain: exhaustive_done
+                    .then(|| self.exhaustive_valid_states_total.to_string()),
+                valid_input_space_in_domain: exhaustive_done
+                    .then(|| self.exhaustive_valid_cases_executed.to_string()),
+                configured_ranges,
+                unbounded_fields: spec.unbounded_fields.clone(),
+                exhaustive_within_configured_domain,
+                scope_disclaimer: spec.build_scope_disclaimer(effective_mode, exhaustive_done),
+            },
+        }
+    }
 }
 
 struct PreparedFixture<C: BridgeCodec> {
@@ -232,10 +443,17 @@ fn finalize_run(
     config: &HarnessConfig,
     started_at: Instant,
     counters: RunCounters,
+    resolved_mode: Option<(ExecutionMode, Option<String>)>,
     exit_code: ExitCode,
     counterexample: Option<CounterexampleRecord>,
     diagnostic: String,
 ) -> HarnessReport {
+    let coverage = match (config.coverage_spec.as_ref(), resolved_mode) {
+        (Some(spec), Some((effective_mode, fallback_reason))) => {
+            Some(counters.build_coverage_report(spec, effective_mode, fallback_reason, exit_code))
+        }
+        _ => None,
+    };
     finalize_run_inner(
         &config.target_id,
         &config.run_id,
@@ -245,6 +463,7 @@ fn finalize_run(
         "ChaCha".to_owned(),
         started_at,
         counters,
+        coverage,
         exit_code,
         counterexample,
         diagnostic,
@@ -261,6 +480,7 @@ fn finalize_run_inner(
     rng_algorithm: String,
     started_at: Instant,
     counters: RunCounters,
+    coverage: Option<CoverageReport>,
     mut exit_code: ExitCode,
     counterexample: Option<CounterexampleRecord>,
     mut diagnostic: String,
@@ -296,6 +516,8 @@ fn finalize_run_inner(
         fixture_cases_executed: counters.fixture_cases_executed,
         random_valid_cases_executed: counters.random_valid_cases_executed,
         random_rejected_cases: counters.random_rejected_cases,
+        exhaustive_valid_cases_executed: counters.exhaustive_valid_cases_executed,
+        exhaustive_rejected_cases: counters.exhaustive_rejected_cases,
         event_counts: counters.event_counts,
         result_counts: counters.result_counts,
         duration_ms: started_at.elapsed().as_millis() as u64,
@@ -305,6 +527,7 @@ fn finalize_run_inner(
         case_file: case_path_target
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
+        coverage,
     };
 
     let completion_path = match completion_json_path(artifact_dir, run_id) {
@@ -348,6 +571,64 @@ where
     S: Strategy<Value = (C::State, C::Event)>,
     F: Fn(C::State, C::Event) -> C::Output,
 {
+    run_harness_inner(
+        config,
+        codec,
+        oracle,
+        strategy,
+        None::<(
+            &fn() -> Box<dyn Iterator<Item = C::State>>,
+            &fn() -> Box<dyn Iterator<Item = C::Event>>,
+        )>,
+        step_fn,
+    )
+}
+
+/// Runs fixtures and then either deterministic `proptest` (`random`) or lazy streaming
+/// full-domain verification (`exhaustive` / `auto` below threshold), recording coverage metrics.
+pub fn run_harness_with_enumerator<C, O, S, F, SE, EE>(
+    config: &HarnessConfig,
+    codec: &C,
+    oracle: &mut O,
+    strategy: S,
+    state_enumerator: SE,
+    event_enumerator: EE,
+    step_fn: F,
+) -> HarnessReport
+where
+    C: BridgeCodec,
+    O: OracleSession,
+    S: Strategy<Value = (C::State, C::Event)>,
+    SE: Fn() -> Box<dyn Iterator<Item = C::State>>,
+    EE: Fn() -> Box<dyn Iterator<Item = C::Event>>,
+    F: Fn(C::State, C::Event) -> C::Output,
+{
+    run_harness_inner(
+        config,
+        codec,
+        oracle,
+        strategy,
+        Some((&state_enumerator, &event_enumerator)),
+        step_fn,
+    )
+}
+
+fn run_harness_inner<C, O, S, F, SE, EE>(
+    config: &HarnessConfig,
+    codec: &C,
+    oracle: &mut O,
+    strategy: S,
+    enumerators: Option<(&SE, &EE)>,
+    step_fn: F,
+) -> HarnessReport
+where
+    C: BridgeCodec,
+    O: OracleSession,
+    S: Strategy<Value = (C::State, C::Event)>,
+    SE: Fn() -> Box<dyn Iterator<Item = C::State>>,
+    EE: Fn() -> Box<dyn Iterator<Item = C::Event>>,
+    F: Fn(C::State, C::Event) -> C::Output,
+{
     let started_at = Instant::now();
     if let Err(err) = validate_safe_artifact_id("target_id", &config.target_id)
         .and_then(|()| validate_safe_artifact_id("run_id", &config.run_id))
@@ -363,7 +644,27 @@ where
         };
     }
 
-    let mut counters = RunCounters::default();
+    let spec_ref = config.coverage_spec.as_ref();
+    let mut counters = RunCounters::from_spec(spec_ref);
+
+    let (effective_mode, fallback_reason) = match spec_ref {
+        Some(sp) => match sp.resolve_execution_mode() {
+            Ok(res) => res,
+            Err(reason) => {
+                return finalize_run(
+                    config,
+                    started_at,
+                    counters,
+                    None,
+                    ExitCode::ConfigOrSyntaxError,
+                    None,
+                    reason,
+                );
+            }
+        },
+        None => (ExecutionMode::Random, None),
+    };
+    let resolved_mode = Some((effective_mode, fallback_reason.clone()));
 
     // Phase 1: strictly load cases.jsonl & decode domain values (Exit 4 on error)
     let loaded = match load_regression_cases_from_file::<C::WireState, C::WireEvent, C::WireResult, _>(
@@ -377,6 +678,7 @@ where
                 config,
                 started_at,
                 counters,
+                resolved_mode,
                 ExitCode::ConfigOrSyntaxError,
                 None,
                 err.to_string(),
@@ -393,6 +695,7 @@ where
                     config,
                     started_at,
                     counters,
+                    resolved_mode,
                     ExitCode::ConfigOrSyntaxError,
                     None,
                     format!(
@@ -409,6 +712,7 @@ where
                     config,
                     started_at,
                     counters,
+                    resolved_mode,
                     ExitCode::ConfigOrSyntaxError,
                     None,
                     format!(
@@ -434,6 +738,7 @@ where
                     config,
                     started_at,
                     counters,
+                    resolved_mode,
                     ExitCode::ConfigOrSyntaxError,
                     None,
                     format!(
@@ -447,6 +752,7 @@ where
                     config,
                     started_at,
                     counters,
+                    resolved_mode,
                     err.exit_code(),
                     None,
                     err.to_string(),
@@ -460,6 +766,8 @@ where
         counters.fixture_cases_executed += 1;
         let tag = codec.event_tag(&fix.loaded.case.event).to_owned();
         *counters.event_counts.entry(tag).or_insert(0) += 1;
+        let can_state = fix.loaded.case.state.to_canonical_value();
+        let can_event = fix.loaded.case.event.to_canonical_value();
 
         let s_clone = fix.state.clone();
         let e_clone = fix.event.clone();
@@ -469,6 +777,7 @@ where
         match catch_unwind(AssertUnwindSafe(|| step_fn(s_clone, e_clone))) {
             Err(payload) => {
                 counters.result_counts.panic += 1;
+                counters.record_valid_case_random_or_fixture(spec_ref, can_state, can_event, true);
                 let msg = extract_panic_message(payload);
                 let rec = build_counterexample(
                     config,
@@ -489,6 +798,7 @@ where
                     config,
                     started_at,
                     counters,
+                    resolved_mode,
                     ExitCode::ConformanceFailure,
                     Some(rec),
                     format!("fixture line {} panicked", fix.loaded.line_number),
@@ -499,8 +809,12 @@ where
                 let rust_can = rust_wire.to_canonical_result();
                 match rust_can {
                     CanonicalResult::Ok(_) => counters.result_counts.ok += 1,
-                    CanonicalResult::Err(_) => counters.result_counts.err += 1,
+                    CanonicalResult::Err(_) => {
+                        counters.result_counts.err += 1;
+                        counters.record_error_result(spec_ref, &rust_can);
+                    }
                 }
+                counters.record_valid_case_random_or_fixture(spec_ref, can_state, can_event, true);
                 let outcome = match oracle.check(
                     &fix.loaded.case.state,
                     &fix.loaded.case.event,
@@ -512,6 +826,7 @@ where
                             config,
                             started_at,
                             counters,
+                            resolved_mode,
                             err.exit_code(),
                             None,
                             err.to_string(),
@@ -539,6 +854,7 @@ where
                         config,
                         started_at,
                         counters,
+                        resolved_mode,
                         ExitCode::ConformanceFailure,
                         Some(rec),
                         format!(
@@ -571,6 +887,7 @@ where
                         config,
                         started_at,
                         counters,
+                        resolved_mode,
                         ExitCode::ConformanceFailure,
                         Some(rec),
                         format!(
@@ -583,12 +900,278 @@ where
         }
     }
 
-    // Phase 4: Proptest deterministic execution & classification-preserving shrink
+    // Phase 4: Either Exhaustive scan OR deterministic Proptest execution
+    if effective_mode == ExecutionMode::Exhaustive {
+        let Some((state_enumerator, event_enumerator)) = enumerators else {
+            return finalize_run(
+                config,
+                started_at,
+                counters,
+                resolved_mode,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                "exhaustive mode requires state/event enumerators".to_owned(),
+            );
+        };
+        return run_exhaustive_phase(
+            config,
+            started_at,
+            counters,
+            resolved_mode,
+            codec,
+            oracle,
+            state_enumerator,
+            event_enumerator,
+            step_fn,
+        );
+    }
+
+    run_random_phase(
+        config,
+        started_at,
+        counters,
+        resolved_mode,
+        codec,
+        oracle,
+        strategy,
+        step_fn,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_exhaustive_phase<C, O, F, SE, EE>(
+    config: &HarnessConfig,
+    started_at: Instant,
+    mut counters: RunCounters,
+    resolved_mode: Option<(ExecutionMode, Option<String>)>,
+    codec: &C,
+    oracle: &mut O,
+    state_enumerator: SE,
+    event_enumerator: EE,
+    step_fn: F,
+) -> HarnessReport
+where
+    C: BridgeCodec,
+    O: OracleSession,
+    SE: Fn() -> Box<dyn Iterator<Item = C::State>>,
+    EE: Fn() -> Box<dyn Iterator<Item = C::Event>>,
+    F: Fn(C::State, C::Event) -> C::Output,
+{
+    let spec_ref = config.coverage_spec.as_ref();
+    let events: Vec<C::Event> = event_enumerator().collect();
+    if events.is_empty() {
+        return finalize_run(
+            config,
+            started_at,
+            counters,
+            resolved_mode,
+            ExitCode::ConfigOrSyntaxError,
+            None,
+            "event enumerator yielded 0 events in exhaustive mode".to_owned(),
+        );
+    }
+
+    struct PreparedEvent<E, WE> {
+        domain: E,
+        wire: WE,
+        can: CanonicalValue,
+        tag: String,
+    }
+    let prepared_events: Vec<PreparedEvent<C::Event, C::WireEvent>> = events
+        .into_iter()
+        .map(|ev| {
+            let wire = codec.encode_event(&ev);
+            let can = wire.to_canonical_value();
+            let tag = codec.event_tag(&wire).to_owned();
+            PreparedEvent {
+                domain: ev,
+                wire,
+                can,
+                tag,
+            }
+        })
+        .collect();
+
+    for state in state_enumerator() {
+        let wire_state = codec.encode_state(&state);
+        match oracle.validate(&wire_state) {
+            Ok(false) => {
+                counters.exhaustive_rejected_cases = counters
+                    .exhaustive_rejected_cases
+                    .saturating_add(prepared_events.len());
+                continue;
+            }
+            Err(err) => {
+                return finalize_run(
+                    config,
+                    started_at,
+                    counters,
+                    resolved_mode,
+                    err.exit_code(),
+                    None,
+                    err.to_string(),
+                );
+            }
+            Ok(true) => {}
+        }
+
+        let can_state = wire_state.to_canonical_value();
+        let state_seen_in_fixtures = counters.fixture_states.contains(&can_state);
+        let state_in_dom = counters.record_exhaustive_valid_state(spec_ref, &can_state);
+
+        for ev in &prepared_events {
+            counters.exhaustive_valid_cases_executed += 1;
+            *counters.event_counts.entry(ev.tag.clone()).or_insert(0) += 1;
+            counters.record_exhaustive_valid_input(
+                state_in_dom,
+                state_seen_in_fixtures,
+                &can_state,
+                &ev.can,
+            );
+
+            let input_json = make_case_input(&wire_state, &ev.wire);
+            let s_clone = state.clone();
+            let e_clone = ev.domain.clone();
+            match catch_unwind(AssertUnwindSafe(|| step_fn(s_clone, e_clone))) {
+                Err(payload) => {
+                    counters.result_counts.panic += 1;
+                    let msg = extract_panic_message(payload);
+                    let rec = build_counterexample(
+                        config,
+                        CaseStage::Exhaustive,
+                        FailureSnapshot {
+                            input: input_json.clone(),
+                            expected: None,
+                            fixture_expected: None,
+                            actual: RecordedActual::panic(msg),
+                            invariant_passed: false,
+                            postcondition_passed: false,
+                            failure_code: HarnessFailureCode::RustPanic,
+                        },
+                        input_json,
+                        0,
+                    );
+                    return finalize_run(
+                        config,
+                        started_at,
+                        counters,
+                        resolved_mode,
+                        ExitCode::ConformanceFailure,
+                        Some(rec),
+                        "exhaustive conformance panic: RUST_PANIC".to_owned(),
+                    );
+                }
+                Ok(output) => {
+                    let rust_wire = codec.encode_output(&output);
+                    let rust_can = rust_wire.to_canonical_result();
+                    match rust_can {
+                        CanonicalResult::Ok(_) => counters.result_counts.ok += 1,
+                        CanonicalResult::Err(_) => {
+                            counters.result_counts.err += 1;
+                            counters.record_error_result(spec_ref, &rust_can);
+                        }
+                    }
+                    let outcome = match oracle.check(&wire_state, &ev.wire, &rust_wire) {
+                        Ok(out) => out,
+                        Err(err) => {
+                            return finalize_run(
+                                config,
+                                started_at,
+                                counters,
+                                resolved_mode,
+                                err.exit_code(),
+                                None,
+                                err.to_string(),
+                            );
+                        }
+                    };
+                    let lean_can = outcome.expected.to_canonical_result();
+                    if let ConformanceComparison::Mismatch(m) =
+                        compare_outcome(&lean_can, &rust_can, outcome.actual_valid, outcome.post)
+                    {
+                        let code: HarnessFailureCode = m.code.into();
+                        let rec = build_counterexample(
+                            config,
+                            CaseStage::Exhaustive,
+                            FailureSnapshot {
+                                input: input_json.clone(),
+                                expected: Some(lean_can.to_json_value()),
+                                fixture_expected: None,
+                                actual: RecordedActual::from_canonical_result(&rust_can),
+                                invariant_passed: outcome.actual_valid,
+                                postcondition_passed: outcome.post,
+                                failure_code: code,
+                            },
+                            input_json,
+                            0,
+                        );
+                        return finalize_run(
+                            config,
+                            started_at,
+                            counters,
+                            resolved_mode,
+                            ExitCode::ConformanceFailure,
+                            Some(rec),
+                            format!("exhaustive conformance failure: {code}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    counters.exhaustive_scan_completed = true;
+    if counters.exhaustive_valid_cases_executed == 0 {
+        let diag = format!(
+            "exhaustive scan found 0 valid states in configured domain (rejected {} inputs)",
+            counters.exhaustive_rejected_cases
+        );
+        return finalize_run(
+            config,
+            started_at,
+            counters,
+            resolved_mode,
+            ExitCode::InsufficientCases,
+            None,
+            diag,
+        );
+    }
+
+    finalize_run(
+        config,
+        started_at,
+        counters,
+        resolved_mode,
+        ExitCode::Success,
+        None,
+        "all regression fixtures and exhaustive domain cases passed".to_owned(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_random_phase<C, O, S, F>(
+    config: &HarnessConfig,
+    started_at: Instant,
+    mut counters: RunCounters,
+    resolved_mode: Option<(ExecutionMode, Option<String>)>,
+    codec: &C,
+    oracle: &mut O,
+    strategy: S,
+    step_fn: F,
+) -> HarnessReport
+where
+    C: BridgeCodec,
+    O: OracleSession,
+    S: Strategy<Value = (C::State, C::Event)>,
+    F: Fn(C::State, C::Event) -> C::Output,
+{
+    let spec_ref = config.coverage_spec.as_ref();
     if config.proptest_cases == 0 {
         return finalize_run(
             config,
             started_at,
             counters,
+            resolved_mode,
             ExitCode::InsufficientCases,
             None,
             "proptest_cases must be > 0".to_owned(),
@@ -644,6 +1227,11 @@ where
                         guard.counters.random_valid_cases_executed += 1;
                         let tag = codec.event_tag(&wire_event).to_owned();
                         *guard.counters.event_counts.entry(tag).or_insert(0) += 1;
+                        let can_state = wire_state.to_canonical_value();
+                        let can_event = wire_event.to_canonical_value();
+                        guard.counters.record_valid_case_random_or_fixture(
+                            spec_ref, can_state, can_event, false,
+                        );
                     }
                 }
                 Ok(false) => {
@@ -707,7 +1295,10 @@ where
                 if !is_shrinking {
                     match rust_can {
                         CanonicalResult::Ok(_) => guard.counters.result_counts.ok += 1,
-                        CanonicalResult::Err(_) => guard.counters.result_counts.err += 1,
+                        CanonicalResult::Err(_) => {
+                            guard.counters.result_counts.err += 1;
+                            guard.counters.record_error_result(spec_ref, &rust_can);
+                        }
                     }
                 }
                 let outcome = match guard.oracle.check(&wire_state, &wire_event, &rust_wire) {
@@ -763,6 +1354,7 @@ where
             config,
             started_at,
             counters,
+            resolved_mode,
             err.exit_code(),
             None,
             err.to_string(),
@@ -784,6 +1376,7 @@ where
             config,
             started_at,
             counters,
+            resolved_mode,
             ExitCode::ConformanceFailure,
             Some(rec),
             format!("proptest conformance failure: {code}"),
@@ -801,6 +1394,7 @@ where
             config,
             started_at,
             counters,
+            resolved_mode,
             ExitCode::InsufficientCases,
             None,
             diag,
@@ -811,6 +1405,7 @@ where
         config,
         started_at,
         counters,
+        resolved_mode,
         ExitCode::Success,
         None,
         "all regression fixtures and proptest cases passed".to_owned(),
@@ -857,6 +1452,7 @@ where
                 "ChaCha".to_owned(),
                 started_at,
                 counters,
+                None,
                 ExitCode::ConfigOrSyntaxError,
                 None,
                 format!("failed to load saved counterexample: {err}"),
@@ -881,6 +1477,7 @@ where
             rng_algorithm.clone(),
             started_at,
             counters,
+            None,
             exit_code,
             counterexample,
             diagnostic,
@@ -999,6 +1596,7 @@ where
     match saved.stage {
         CaseStage::Fixtures => counters.fixture_cases_executed = 1,
         CaseStage::Proptest => counters.random_valid_cases_executed = 1,
+        CaseStage::Exhaustive => counters.exhaustive_valid_cases_executed = 1,
     }
     let tag = codec.event_tag(&wire_event).to_owned();
     *counters.event_counts.entry(tag).or_insert(0) += 1;
@@ -1149,6 +1747,7 @@ fn build_counterexample(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coverage::VerificationMode;
     use crate::protocol::{WireResult, WireUnitEnum};
     use crate::record::verify_completion_record;
     use crate::strict_json::{parse_strict, u8_str};
@@ -2007,5 +2606,260 @@ mod tests {
             .exit_code,
             ExitCode::RuntimeOrIpcError
         );
+    }
+
+    fn counter_coverage_spec(
+        mode: VerificationMode,
+        threshold: u64,
+        min: u64,
+        max: u64,
+    ) -> CoverageSpec {
+        use crate::coverage::DomainSchema;
+        let state_space = u128::from(max - min) + 1;
+        let mut boundaries = BTreeSet::new();
+        for v in [min, min.saturating_add(1), max.saturating_sub(1), max] {
+            if (min..=max).contains(&v) {
+                boundaries.insert(v);
+            }
+        }
+        CoverageSpec {
+            requested_mode: mode,
+            exhaustive_threshold: threshold,
+            event_tags: vec!["Inc".to_owned(), "Dec".to_owned()],
+            error_tags: vec!["Full".to_owned(), "Empty".to_owned()],
+            error_struct_name: None,
+            state_type_name: "State".to_owned(),
+            state_schema: Some(DomainSchema::Struct {
+                fields: vec![(
+                    "count".to_owned(),
+                    DomainSchema::Uint {
+                        min,
+                        max,
+                        boundaries: boundaries.into_iter().collect(),
+                    },
+                )],
+            }),
+            configured_state_space: Some(state_space),
+            configured_event_space: Some(2),
+            configured_input_space: Some(state_space * 2),
+            configured_ranges: BTreeMap::from([("State.count".to_owned(), (min, max))]),
+            unbounded_fields: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn coverage_telemetry_and_exhaustive_auto_modes_work_end_to_end() {
+        let tmp = TestTempDir::new("p2-7-harness-cov");
+        let valid_cases = tmp.path().join("cases.jsonl");
+        fs::write(
+            &valid_cases,
+            r#"{"state":{"count":"0"},"event":{"tag":"Inc"},"expected":{"ok":{"count":"1"}}}
+{"state":{"count":"3"},"event":{"tag":"Inc"},"expected":{"err":{"tag":"Full"}}}
+{"state":{"count":"1"},"event":{"tag":"Dec"},"expected":{"ok":{"count":"0"}}}
+"#,
+        )
+        .unwrap();
+
+        let state_enum_0_5 = || -> Box<dyn Iterator<Item = DomainState>> {
+            Box::new((0u8..=5).map(|c| DomainState { count: c }))
+        };
+        let state_enum_4_5 = || -> Box<dyn Iterator<Item = DomainState>> {
+            Box::new((4u8..=5).map(|c| DomainState { count: c }))
+        };
+        let event_enum = || -> Box<dyn Iterator<Item = DomainEvent>> {
+            Box::new([DomainEvent::Inc, DomainEvent::Dec].into_iter())
+        };
+        let empty_strat = Just((DomainState { count: 0 }, DomainEvent::Inc));
+
+        // 1. Random mode on [0, 3] with 60 proptest cases -> unique_inputs capped <= 8
+        let mut cfg_rand = base_config(&tmp, "cov-random", valid_cases.clone());
+        cfg_rand.proptest_cases = 60;
+        cfg_rand.coverage_spec = Some(counter_coverage_spec(VerificationMode::Random, 100, 0, 3));
+        let strat = (
+            (0u8..=3).prop_map(|count| DomainState { count }),
+            prop_oneof![Just(DomainEvent::Inc), Just(DomainEvent::Dec)],
+        );
+        let mut oracle = MockOracle::healthy(3);
+        let rep_rand = run_harness(
+            &cfg_rand,
+            &CounterCodec,
+            &mut oracle,
+            strat.clone(),
+            healthy_step,
+        );
+        assert_eq!(rep_rand.exit_code, ExitCode::Success);
+        let cov_rand = rep_rand.completion.unwrap().coverage.unwrap();
+        assert_eq!(cov_rand.total_valid_cases_executed, 63);
+        assert!(cov_rand.unique_inputs <= 8);
+        assert_eq!(cov_rand.domain_scope.effective_mode, ExecutionMode::Random);
+        assert!(!cov_rand.domain_scope.exhaustive_within_configured_domain);
+
+        // 2. Auto mode on [0, 5] (12 inputs <= 20, max_count=3 so states 4..=5 fail inv)
+        let mut cfg_auto = base_config(&tmp, "cov-auto-ok", valid_cases.clone());
+        cfg_auto.max_rejects = 0; // Ignored in exhaustive mode!
+        cfg_auto.coverage_spec = Some(counter_coverage_spec(VerificationMode::Auto, 20, 0, 5));
+        let rep_auto = run_harness_with_enumerator(
+            &cfg_auto,
+            &CounterCodec,
+            &mut oracle,
+            empty_strat.clone(),
+            state_enum_0_5,
+            event_enum,
+            healthy_step,
+        );
+        assert_eq!(rep_auto.exit_code, ExitCode::Success);
+        let comp_auto = rep_auto.completion.unwrap();
+        assert_eq!(comp_auto.exhaustive_valid_cases_executed, 8);
+        assert_eq!(comp_auto.exhaustive_rejected_cases, 4);
+        assert_eq!(comp_auto.random_valid_cases_executed, 0);
+        let cov_auto = comp_auto.coverage.unwrap();
+        assert_eq!(cov_auto.unique_states, 4);
+        assert_eq!(cov_auto.unique_inputs, 8);
+        assert_eq!(cov_auto.states.pct_display.as_deref(), Some("100.00%"));
+        assert_eq!(cov_auto.transitions.pct_display.as_deref(), Some("100.00%"));
+        assert_eq!(cov_auto.events.pct_display.as_deref(), Some("100.00%"));
+        assert_eq!(cov_auto.errors.pct_display.as_deref(), Some("100.00%"));
+        assert_eq!(cov_auto.error_counts.get("Full"), Some(&2));
+        assert_eq!(cov_auto.error_counts.get("Empty"), Some(&1));
+        assert!(cov_auto.domain_scope.exhaustive_within_configured_domain);
+        assert_eq!(
+            cov_auto.domain_scope.valid_state_space_in_domain.as_deref(),
+            Some("4")
+        );
+        assert_eq!(
+            cov_auto.domain_scope.valid_input_space_in_domain.as_deref(),
+            Some("8")
+        );
+
+        // 3. Auto fallback when space (12) > threshold (10)
+        let mut cfg_fb = base_config(&tmp, "cov-auto-fb", valid_cases.clone());
+        cfg_fb.proptest_cases = 16;
+        cfg_fb.coverage_spec = Some(counter_coverage_spec(VerificationMode::Auto, 10, 0, 5));
+        let rep_fb = run_harness_with_enumerator(
+            &cfg_fb,
+            &CounterCodec,
+            &mut oracle,
+            strat,
+            state_enum_0_5,
+            event_enum,
+            healthy_step,
+        );
+        assert_eq!(rep_fb.exit_code, ExitCode::Success);
+        let cov_fb = rep_fb.completion.unwrap().coverage.unwrap();
+        assert_eq!(cov_fb.domain_scope.effective_mode, ExecutionMode::Random);
+        assert!(cov_fb.domain_scope.fallback_reason.is_some());
+
+        // 4. Exhaustive threshold exceeded -> Exit 4 with completion written
+        let mut cfg_exc = base_config(&tmp, "cov-exh-exit4", valid_cases.clone());
+        cfg_exc.coverage_spec = Some(counter_coverage_spec(
+            VerificationMode::Exhaustive,
+            10,
+            0,
+            5,
+        ));
+        let rep_exc = run_harness_with_enumerator(
+            &cfg_exc,
+            &CounterCodec,
+            &mut oracle,
+            empty_strat.clone(),
+            state_enum_0_5,
+            event_enum,
+            healthy_step,
+        );
+        assert_eq!(rep_exc.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert_eq!(rep_exc.completion.unwrap().exit_code, 4);
+
+        // 5. Exhaustive all-invalid states -> Exit 7 (InsufficientCases), pct_bps = None
+        let mut cfg_zero = base_config(&tmp, "cov-exh-exit7", valid_cases.clone());
+        cfg_zero.coverage_spec = Some(counter_coverage_spec(
+            VerificationMode::Exhaustive,
+            20,
+            4,
+            5,
+        ));
+        let rep_zero = run_harness_with_enumerator(
+            &cfg_zero,
+            &CounterCodec,
+            &mut oracle,
+            empty_strat.clone(),
+            state_enum_4_5,
+            event_enum,
+            healthy_step,
+        );
+        assert_eq!(rep_zero.exit_code, ExitCode::InsufficientCases);
+        let cov_zero = rep_zero.completion.unwrap().coverage.unwrap();
+        assert!(!cov_zero.domain_scope.exhaustive_within_configured_domain);
+        assert_eq!(cov_zero.states.pct_bps, None);
+
+        // 6. Exhaustive bug detection -> Exit 3, CaseStage::Exhaustive, and clean replay
+        let mut cfg_bug = base_config(&tmp, "cov-exh-bug", valid_cases.clone());
+        cfg_bug.coverage_spec = Some(counter_coverage_spec(
+            VerificationMode::Exhaustive,
+            20,
+            0,
+            3,
+        ));
+        let rep_bug = run_harness_with_enumerator(
+            &cfg_bug,
+            &CounterCodec,
+            &mut oracle,
+            empty_strat.clone(),
+            || Box::new((0u8..=3).map(|count| DomainState { count })),
+            event_enum,
+            |s, e| match e {
+                DomainEvent::Inc if s.count < 3 => Ok(DomainState { count: s.count + 1 }),
+                DomainEvent::Inc => Err(DomainError::Full),
+                // Subtle bug at state=2, Dec (not in fixtures) -> caught by Exhaustive!
+                DomainEvent::Dec if s.count == 2 => Ok(DomainState { count: 2 }),
+                DomainEvent::Dec if s.count > 0 => Ok(DomainState { count: s.count - 1 }),
+                DomainEvent::Dec => Err(DomainError::Empty),
+            },
+        );
+        assert_eq!(rep_bug.exit_code, ExitCode::ConformanceFailure);
+        let case_rec = rep_bug.counterexample.unwrap();
+        assert_eq!(case_rec.stage, CaseStage::Exhaustive);
+        assert_eq!(case_rec.shrink_steps, 0);
+        let cov_bug = rep_bug.completion.unwrap().coverage.unwrap();
+        assert!(!cov_bug.domain_scope.exhaustive_within_configured_domain);
+        assert_eq!(cov_bug.domain_scope.valid_input_space_in_domain, None);
+
+        let mut replay_cfg = ReplayConfig::new(
+            "Counter",
+            "cov-exh-replay",
+            "digest-v1",
+            rep_bug.case_path.unwrap(),
+        );
+        replay_cfg.artifact_dir = tmp.path().join("artifacts");
+        let rep_replay = run_replay(&replay_cfg, &CounterCodec, &mut oracle, healthy_step);
+        assert_eq!(rep_replay.exit_code, ExitCode::Success);
+        assert_eq!(
+            rep_replay
+                .completion
+                .unwrap()
+                .exhaustive_valid_cases_executed,
+            1
+        );
+
+        // 7. Exhaustive mode with `state_schema: None` still tracks `unique_states`/`unique_inputs`
+        //    while keeping in-domain `states.covered` / `transitions.covered` symmetric (0).
+        let mut cfg_unbounded_exh = base_config(&tmp, "cov-exh-noschema", valid_cases);
+        let mut spec_noschema = counter_coverage_spec(VerificationMode::Exhaustive, 20, 0, 3);
+        spec_noschema.state_schema = None;
+        cfg_unbounded_exh.coverage_spec = Some(spec_noschema);
+        let rep_noschema = run_harness_with_enumerator(
+            &cfg_unbounded_exh,
+            &CounterCodec,
+            &mut oracle,
+            empty_strat,
+            || Box::new((0u8..=3).map(|count| DomainState { count })),
+            event_enum,
+            healthy_step,
+        );
+        assert_eq!(rep_noschema.exit_code, ExitCode::Success);
+        let cov_ns = rep_noschema.completion.unwrap().coverage.unwrap();
+        assert_eq!(cov_ns.unique_states, 4);
+        assert_eq!(cov_ns.unique_inputs, 8);
+        assert_eq!(cov_ns.states.covered, 0);
+        assert_eq!(cov_ns.transitions.covered, 0);
     }
 }

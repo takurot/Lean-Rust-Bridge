@@ -88,6 +88,16 @@ Stage 4 of `lean-bridge verify` compiles integration tests with `cargo test --lo
    ```
    A matching bug reproduces with exit code `3` (`"same_failure_classification": true`) without mutating the saved `case.json`; after fixing Rust, `replay` exits `0` (`"resolved": true`).
 
+### 3.4 Verification Modes (`random`, `auto`, `exhaustive`) & Coverage Telemetry
+
+In `lean-bridge.toml` `[verification]`, `mode` controls how test inputs are generated over the configured `[generation.ranges]` domain:
+
+- `mode = "random"` (default): Runs deterministic `proptest` for `proptest_cases` valid inputs while collecting coverage telemetry (`unique_inputs`, `unique_states`, `states`, `events`, `transitions`, `errors`, `boundaries`, `error_counts`, and `domain_scope`).
+- `mode = "auto"`: Computes the exact configured `(state, event)` input space in `u128`. If finite and `<= exhaustive_threshold` (default `100000`, must be `> 0`), switches automatically to duplicate-free streaming exhaustive enumeration (`CaseStage::Exhaustive`, ignoring `max_rejects`); otherwise falls back cleanly to `"random"` and records `domain_scope.fallback_reason`.
+- `mode = "exhaustive"`: Requires a finite input space `<= exhaustive_threshold`; fails before Lean compilation with `Exit 4` (`EXHAUSTIVE_THRESHOLD_EXCEEDED`) if unbounded or larger than `exhaustive_threshold`, and fails with `Exit 7` if 0 states inside `[generation.ranges]` satisfy Lean `inv`.
+
+> **Interpreting `exhaustive_within_configured_domain`**: Even `transitions = 100.00%` (`exhaustive_within_configured_domain = true`) certifies conformance **strictly inside** the configured `[generation.ranges]` domain (`domain_scope.scope_disclaimer`). Unbounded integer fields (`u8`..`u64` without ranges) remain unverified outside the tested domain. Always inspect `unbounded_fields` and `configured_ranges` alongside percentage metrics.
+
 ### 3.4 Unreviewed PR Isolation & Threat Model (`docs/SPEC.md` §2)
 Both Rust (`cargo test` build scripts, procedural macros, target code, `.cargo/config.toml` runners) and Lean (`lake build`, macro elaboration, and `Audit.lean` using `Lean.enableInitializersExecution`) **execute arbitrary repository code** during verification. Therefore:
 - Always configure unreviewed PR workflows with `on: pull_request` (never `pull_request_target`).
@@ -132,7 +142,7 @@ lean-bridge spec-guard \
   - `UNSOUND_LEAN_INITIALIZER`: `initialize`, `builtin_initialize`, `@[init]`, or `@[builtin_init]` in Lean models/proofs (blocked unconditionally with `Exit 8` prior to `stage_audit`).
   - `UNSOUND_LEAN_CONSTRUCT`: `sorry`, `admit`, `axiom`, `partial`, `unsafe`, `opaque`, `noncomputable`, `@[implemented_by]`, `@[extern]`, `@[csimp]`.
   - `FIXTURE_REMOVED_OR_EDITED`: Deletion or line removal/edit in `cases.jsonl`.
-  - `CONFIG_VERIFICATION_WEAKENED`: Lowered `proptest_cases` / `max_rejects`, removed/narrowed/newly-constrained `[generation.ranges]`, or redirected target/lean paths in `lean-bridge.toml`.
+  - `CONFIG_VERIFICATION_WEAKENED`: Lowered `proptest_cases` / `max_rejects` / `exhaustive_threshold`, weakened `verification.mode` (`exhaustive -> auto | random` or `auto -> random`), removed/narrowed/newly-constrained `[generation.ranges]`, or redirected target/lean paths in `lean-bridge.toml`.
   - `BUILD_TCB_MODIFIED` / `GOVERNANCE_FILE_MODIFIED` / `SYMLINK_ESCAPE`.
 - **Exit Codes**:
   - `0`: Only permitted changes; all required gates passed.

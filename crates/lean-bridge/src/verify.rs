@@ -11,11 +11,13 @@ use crate::extract::{
 use crate::gen_tests::{run_gen_tests_loaded, GenTestsError};
 use crate::ir::normalize_source_rel_path;
 use crate::sync::{run_sync_loaded, SyncError};
+use crate::test_gen::compute_coverage_spec;
 use clap::ValueEnum;
 use lean_bridge_runtime::audit::{
     classify_audit_execution, AuditExecutionError, AuditReport, AuditVerdict, AuditViolation,
     AuditedSymbol,
 };
+use lean_bridge_runtime::coverage::{CoverageReport, ExecutionMode};
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::record::{
     case_json_path, completion_json_path, verify_completion_record, verify_counterexample_record,
@@ -127,15 +129,21 @@ pub struct AuditSummary {
     pub violations: Vec<AuditViolation>,
 }
 
-/// Execution counts recorded during Stage 5 (`conformance`).
+/// Execution counts and coverage telemetry recorded during Stage 5 (`conformance`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConformanceSummary {
     pub fixture_cases_executed: usize,
     pub random_valid_cases_executed: usize,
     pub random_rejected_cases: usize,
+    #[serde(default)]
+    pub exhaustive_valid_cases_executed: usize,
+    #[serde(default)]
+    pub exhaustive_rejected_cases: usize,
     pub event_counts: BTreeMap<String, usize>,
     pub result_counts: ResultCounts,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageReport>,
 }
 
 /// Exit-3 counterexample fields flattened at top-level JSON report.
@@ -886,6 +894,14 @@ pub(crate) fn build_base_test_envs(
         loaded.config.verification.test_timeout_ms.to_string(),
     );
     envs.insert(
+        "LEAN_BRIDGE_VERIFICATION_MODE".to_owned(),
+        loaded.config.verification.mode.as_str().to_owned(),
+    );
+    envs.insert(
+        "LEAN_BRIDGE_EXHAUSTIVE_THRESHOLD".to_owned(),
+        loaded.config.verification.exhaustive_threshold.to_string(),
+    );
+    envs.insert(
         "LEAN_BRIDGE_LEAN_VERSION".to_owned(),
         stage_audit.audit_report.lean_version.clone(),
     );
@@ -1030,6 +1046,53 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
     // Stage 5: Execute compiled conformance binary & reconcile results
     report.stages.conformance = StageStatus::Failed;
     report.failed_stage = Some("conformance".to_owned());
+    let expected_cov_spec =
+        match compute_coverage_spec(&stage_cfg.extracted.ir, &stage_cfg.loaded.config) {
+            Ok(spec) => spec,
+            Err(err) => {
+                report.diagnostics.push(VerifyDiagnostic {
+                    stage: "conformance".to_owned(),
+                    path: Some(stage_cfg.loaded.config_path.display().to_string()),
+                    line: None,
+                    column: None,
+                    code: "INVALID_COVERAGE_DOMAIN".to_owned(),
+                    reason: err.to_string(),
+                    hint: None,
+                });
+                return finalize_verify(
+                    opts,
+                    started_at,
+                    report,
+                    Some(&stage_cfg.artifact_dir),
+                    ExitCode::ConfigOrSyntaxError,
+                );
+            }
+        };
+    let (expected_mode, expected_input_space) = match expected_cov_spec.resolve_execution_mode() {
+        Ok((mode, _)) => (mode, expected_cov_spec.configured_input_space),
+        Err(reason) => {
+            report.diagnostics.push(VerifyDiagnostic {
+                stage: "conformance".to_owned(),
+                path: Some(stage_cfg.loaded.config_path.display().to_string()),
+                line: None,
+                column: None,
+                code: "EXHAUSTIVE_THRESHOLD_EXCEEDED".to_owned(),
+                reason,
+                hint: Some(
+                    "lower `[generation.ranges]`, raise `exhaustive_threshold`, or set `mode = \"auto\"`"
+                        .to_owned(),
+                ),
+            });
+            return finalize_verify(
+                opts,
+                started_at,
+                report,
+                Some(&stage_cfg.artifact_dir),
+                ExitCode::ConfigOrSyntaxError,
+            );
+        }
+    };
+
     let envs = build_base_test_envs(&stage_cfg, &stage_aud, &run_id, effective_seed);
     let test_run = runner.run_test_binary(
         &test_exe,
@@ -1045,6 +1108,8 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
         &run_id,
         &stage_cfg.extracted.ir_digest,
         effective_seed,
+        expected_mode,
+        expected_input_space,
         &test_run,
         &mut report,
     );
@@ -1071,6 +1136,8 @@ fn reconcile_stage5(
     run_id: &str,
     ir_digest: &str,
     effective_seed: u64,
+    expected_mode: ExecutionMode,
+    expected_input_space: Option<u128>,
     test_run: &CommandCaptureResult,
     report: &mut VerifyReport,
 ) -> ExitCode {
@@ -1156,9 +1223,12 @@ fn reconcile_stage5(
         fixture_cases_executed: completion.fixture_cases_executed,
         random_valid_cases_executed: completion.random_valid_cases_executed,
         random_rejected_cases: completion.random_rejected_cases,
+        exhaustive_valid_cases_executed: completion.exhaustive_valid_cases_executed,
+        exhaustive_rejected_cases: completion.exhaustive_rejected_cases,
         event_counts: completion.event_counts.clone(),
         result_counts: completion.result_counts.clone(),
         duration_ms: completion.duration_ms,
+        coverage: completion.coverage.clone(),
     });
 
     let case_path = match case_json_path(artifact_dir, run_id) {
@@ -1198,27 +1268,100 @@ fn reconcile_stage5(
                 });
                 return ExitCode::RuntimeOrIpcError;
             }
-            if completion.fixture_cases_executed == 0
-                || completion.random_valid_cases_executed
-                    < loaded.config.verification.proptest_cases as usize
-            {
-                report.diagnostics.push(VerifyDiagnostic {
-                    stage: "conformance".to_owned(),
-                    path: Some(comp_path.display().to_string()),
-                    line: None,
-                    column: None,
-                    code: "INSUFFICIENT_CASES".to_owned(),
-                    reason: format!(
-                        "insufficient executed cases: fixtures={}, random_valid={} (required >= {})",
-                        completion.fixture_cases_executed,
-                        completion.random_valid_cases_executed,
-                        loaded.config.verification.proptest_cases
-                    ),
-                    hint: Some("tighten `[generation.ranges]` or add missing fixture cases".to_owned()),
-                });
-                return ExitCode::InsufficientCases;
+            match expected_mode {
+                ExecutionMode::Exhaustive => {
+                    let scanned = (completion.exhaustive_valid_cases_executed as u128)
+                        .checked_add(completion.exhaustive_rejected_cases as u128);
+                    let contradicts_mode = completion.random_valid_cases_executed != 0
+                        || completion.coverage.as_ref().is_some_and(|c| {
+                            c.domain_scope.effective_mode != ExecutionMode::Exhaustive
+                                || !c.domain_scope.exhaustive_within_configured_domain
+                        })
+                        || matches!(
+                            (scanned, expected_input_space),
+                            (Some(s), Some(cfg)) if s > cfg
+                        );
+                    if contradicts_mode {
+                        report.diagnostics.push(VerifyDiagnostic {
+                            stage: "conformance".to_owned(),
+                            path: Some(comp_path.display().to_string()),
+                            line: None,
+                            column: None,
+                            code: "COMPLETION_CONTRADICTION".to_owned(),
+                            reason: "completion record contradicts exhaustive verification mode invariants"
+                                .to_owned(),
+                            hint: None,
+                        });
+                        return ExitCode::RuntimeOrIpcError;
+                    }
+                    let incomplete = completion.fixture_cases_executed == 0
+                        || completion.exhaustive_valid_cases_executed == 0
+                        || !matches!(
+                            (scanned, expected_input_space),
+                            (Some(s), Some(cfg)) if s == cfg
+                        );
+                    if incomplete {
+                        report.diagnostics.push(VerifyDiagnostic {
+                            stage: "conformance".to_owned(),
+                            path: Some(comp_path.display().to_string()),
+                            line: None,
+                            column: None,
+                            code: "INSUFFICIENT_CASES".to_owned(),
+                            reason: format!(
+                                "incomplete exhaustive verification: fixtures={}, valid={}, rejected={} (expected total {:?})",
+                                completion.fixture_cases_executed,
+                                completion.exhaustive_valid_cases_executed,
+                                completion.exhaustive_rejected_cases,
+                                expected_input_space
+                            ),
+                            hint: Some("tighten `[generation.ranges]` or verify model invariant `inv`".to_owned()),
+                        });
+                        return ExitCode::InsufficientCases;
+                    }
+                    ExitCode::Success
+                }
+                ExecutionMode::Random => {
+                    let contradicts_mode = completion.exhaustive_valid_cases_executed != 0
+                        || completion.coverage.as_ref().is_some_and(|c| {
+                            c.domain_scope.effective_mode != ExecutionMode::Random
+                        });
+                    if contradicts_mode {
+                        report.diagnostics.push(VerifyDiagnostic {
+                            stage: "conformance".to_owned(),
+                            path: Some(comp_path.display().to_string()),
+                            line: None,
+                            column: None,
+                            code: "COMPLETION_CONTRADICTION".to_owned(),
+                            reason:
+                                "completion record contradicts random verification mode invariants"
+                                    .to_owned(),
+                            hint: None,
+                        });
+                        return ExitCode::RuntimeOrIpcError;
+                    }
+                    if completion.fixture_cases_executed == 0
+                        || completion.random_valid_cases_executed
+                            < loaded.config.verification.proptest_cases as usize
+                    {
+                        report.diagnostics.push(VerifyDiagnostic {
+                            stage: "conformance".to_owned(),
+                            path: Some(comp_path.display().to_string()),
+                            line: None,
+                            column: None,
+                            code: "INSUFFICIENT_CASES".to_owned(),
+                            reason: format!(
+                                "insufficient executed cases: fixtures={}, random_valid={} (required >= {})",
+                                completion.fixture_cases_executed,
+                                completion.random_valid_cases_executed,
+                                loaded.config.verification.proptest_cases
+                            ),
+                            hint: Some("tighten `[generation.ranges]` or add missing fixture cases".to_owned()),
+                        });
+                        return ExitCode::InsufficientCases;
+                    }
+                    ExitCode::Success
+                }
             }
-            ExitCode::Success
         }
         3 => {
             if test_run.status_code == Some(0) {
@@ -1598,14 +1741,48 @@ fn render_human_report(report: &VerifyReport) -> String {
     if let Some(conf) = &report.conformance {
         let _ = writeln!(
             out,
-            "Conformance: fixtures={}, random_valid={}, rejected={}, results={{ok:{}, err:{}, panic:{}}}",
+            "Conformance: fixtures={}, random_valid={}, random_rejected={}, exhaustive_valid={}, exhaustive_rejected={}, results={{ok:{}, err:{}, panic:{}}}",
             conf.fixture_cases_executed,
             conf.random_valid_cases_executed,
             conf.random_rejected_cases,
+            conf.exhaustive_valid_cases_executed,
+            conf.exhaustive_rejected_cases,
             conf.result_counts.ok,
             conf.result_counts.err,
             conf.result_counts.panic
         );
+        if let Some(cov) = &conf.coverage {
+            let fmt_dim = |d: &lean_bridge_runtime::coverage::CoverageDimension| -> String {
+                match (&d.total, &d.pct_display) {
+                    (Some(t), Some(p)) => format!("{}/{t} ({p})", d.covered),
+                    (Some(t), None) => format!("{}/{t} (n/a)", d.covered),
+                    (None, _) => format!("{}/unbounded", d.covered),
+                }
+            };
+            let _ = writeln!(
+                out,
+                "Coverage: mode={} (requested={}), exhaustive_within_domain={}, total_valid={}, unique_states={}, unique_inputs={}",
+                cov.domain_scope.effective_mode,
+                cov.domain_scope.requested_mode,
+                cov.domain_scope.exhaustive_within_configured_domain,
+                cov.total_valid_cases_executed,
+                cov.unique_states,
+                cov.unique_inputs
+            );
+            let _ = writeln!(
+                out,
+                "  Dimensions: states={}, events={}, transitions={}, errors={}, boundaries={}",
+                fmt_dim(&cov.states),
+                fmt_dim(&cov.events),
+                fmt_dim(&cov.transitions),
+                fmt_dim(&cov.errors),
+                fmt_dim(&cov.boundaries)
+            );
+            if let Some(fb) = &cov.domain_scope.fallback_reason {
+                let _ = writeln!(out, "  Fallback: {fb}");
+            }
+            let _ = writeln!(out, "  Scope: {}", cov.domain_scope.scope_disclaimer);
+        }
     }
     if let Some(failure) = &report.failure {
         let _ = writeln!(
@@ -2584,6 +2761,8 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             fixture_cases_executed: spec.fixtures,
             random_valid_cases_executed: spec.random_valid,
             random_rejected_cases: 1,
+            exhaustive_valid_cases_executed: 0,
+            exhaustive_rejected_cases: 0,
             event_counts: BTreeMap::from([("Inc".to_owned(), 6), ("Dec".to_owned(), 5)]),
             result_counts: ResultCounts {
                 ok: 8,
@@ -2595,6 +2774,7 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             rng_algorithm: "ChaCha".to_owned(),
             failure_code: spec.failure_code,
             case_file: spec.case_file,
+            coverage: None,
         };
         let p = completion_json_path(artifact_dir, spec.run_id).unwrap();
         write_json_atomic(&p, &comp).unwrap();
@@ -3418,5 +3598,272 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
         });
         let err = extract_test_executable(&format!("{art1}\n{art2}\n"), &mpath, "t").unwrap_err();
         assert!(err.contains("multiple (2)"));
+    }
+
+    #[test]
+    fn verify_covers_exhaustive_and_auto_modes_and_contradictions() {
+        use lean_bridge_runtime::coverage::{
+            CoverageDimension, CoverageReport, DomainScope, ExecutionMode,
+            VerificationMode as RuntimeVerificationMode,
+        };
+        use lean_bridge_runtime::record::{CompletionRecord, ResultCounts, RECORD_SCHEMA_VERSION};
+
+        let (tmp, cfg_path, ir_digest) = setup_synced_counter_project("p2-7-verify-exh");
+        let runner = MockRunner::healthy(true);
+
+        // Configure `mode = "exhaustive"` and regenerate tests
+        let orig_toml = fs::read_to_string(&cfg_path).unwrap();
+        let exh_toml = orig_toml.replacen(
+            "[verification]\n",
+            "[verification]\nmode = \"exhaustive\"\nexhaustive_threshold = 100\n",
+            1,
+        );
+        fs::write(&cfg_path, &exh_toml).unwrap();
+        run_gen_tests(&GenTestsOptions {
+            config_path: cfg_path.clone(),
+            check: false,
+        })
+        .unwrap();
+
+        let make_cov = |configured: RuntimeVerificationMode,
+                        executed: ExecutionMode,
+                        fallback: Option<&str>| {
+            CoverageReport {
+                total_valid_cases_executed: 8,
+                unique_states: 4,
+                unique_inputs: 8,
+                states: CoverageDimension::new(4, Some(4)),
+                events: CoverageDimension::new(2, Some(2)),
+                transitions: CoverageDimension::new(8, Some(8)),
+                errors: CoverageDimension::new(2, Some(2)),
+                boundaries: CoverageDimension::new(4, Some(4)),
+                error_counts: BTreeMap::from([("Full".to_owned(), 1), ("Empty".to_owned(), 1)]),
+                domain_scope: DomainScope {
+                    requested_mode: configured,
+                    effective_mode: executed,
+                    exhaustive_threshold: 100,
+                    fallback_reason: fallback.map(ToOwned::to_owned),
+                    configured_state_space: Some("4".to_owned()),
+                    configured_event_space: Some("2".to_owned()),
+                    configured_input_space: Some("8".to_owned()),
+                    valid_state_space_in_domain: Some("4".to_owned()),
+                    valid_input_space_in_domain: Some("8".to_owned()),
+                    configured_ranges: BTreeMap::from([(
+                        "State.count".to_owned(),
+                        ["0".to_owned(), "3".to_owned()],
+                    )]),
+                    unbounded_fields: Vec::new(),
+                    exhaustive_within_configured_domain: executed == ExecutionMode::Exhaustive,
+                    scope_disclaimer: "test disclaimer".to_owned(),
+                },
+            }
+        };
+
+        // 1. Healthy exhaustive run -> Exit 0
+        let d_ok = ir_digest.clone();
+        let cov_ok = make_cov(
+            RuntimeVerificationMode::Exhaustive,
+            ExecutionMode::Exhaustive,
+            None,
+        );
+        *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+            let rid = &envs["LEAN_BRIDGE_RUN_ID"];
+            let rec = CompletionRecord {
+                schema_version: RECORD_SCHEMA_VERSION,
+                target_id: "Counter".to_owned(),
+                run_id: rid.clone(),
+                ir_digest: d_ok.clone(),
+                exit_code: 0,
+                passed: true,
+                fixture_cases_executed: 1,
+                random_valid_cases_executed: 0,
+                random_rejected_cases: 0,
+                exhaustive_valid_cases_executed: 8,
+                exhaustive_rejected_cases: 0,
+                event_counts: BTreeMap::from([("Inc".to_owned(), 4), ("Dec".to_owned(), 4)]),
+                result_counts: ResultCounts {
+                    ok: 6,
+                    err: 2,
+                    panic: 0,
+                },
+                duration_ms: 12,
+                seed: 42,
+                rng_algorithm: "ChaCha".to_owned(),
+                failure_code: None,
+                case_file: None,
+                coverage: Some(cov_ok.clone()),
+            };
+            write_json_atomic(&completion_json_path(art_dir, rid).unwrap(), &rec).unwrap();
+            ok_capture("test lean_bridge_conformance ... ok\n", "")
+        }));
+        let out_ok = run_verify_with_runner(
+            &VerifyOptions {
+                config_path: cfg_path.clone(),
+                format: VerifyFormat::Human,
+                seed_override: None,
+            },
+            &runner,
+        );
+        assert_eq!(out_ok.exit_code, ExitCode::Success, "{}", out_ok.stdout);
+        assert!(out_ok.stdout.contains(
+            "Coverage: mode=exhaustive (requested=exhaustive), exhaustive_within_domain=true"
+        ));
+        assert!(out_ok.stdout.contains("transitions=8/8 (100.00%)"));
+        assert!(out_ok.stdout.contains("Scope: test disclaimer"));
+
+        // 2. Contradiction in exhaustive mode: random_valid > 0 -> Exit 6
+        let d_bad = ir_digest.clone();
+        let cov_bad = make_cov(
+            RuntimeVerificationMode::Exhaustive,
+            ExecutionMode::Exhaustive,
+            None,
+        );
+        *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+            let rid = &envs["LEAN_BRIDGE_RUN_ID"];
+            let rec = CompletionRecord {
+                schema_version: RECORD_SCHEMA_VERSION,
+                target_id: "Counter".to_owned(),
+                run_id: rid.clone(),
+                ir_digest: d_bad.clone(),
+                exit_code: 0,
+                passed: true,
+                fixture_cases_executed: 1,
+                random_valid_cases_executed: 3,
+                random_rejected_cases: 0,
+                exhaustive_valid_cases_executed: 8,
+                exhaustive_rejected_cases: 0,
+                event_counts: BTreeMap::new(),
+                result_counts: ResultCounts::default(),
+                duration_ms: 5,
+                seed: 42,
+                rng_algorithm: "ChaCha".to_owned(),
+                failure_code: None,
+                case_file: None,
+                coverage: Some(cov_bad.clone()),
+            };
+            write_json_atomic(&completion_json_path(art_dir, rid).unwrap(), &rec).unwrap();
+            ok_capture("", "")
+        }));
+        let out_contra = run_verify_with_runner(
+            &VerifyOptions {
+                config_path: cfg_path.clone(),
+                format: VerifyFormat::Json,
+                seed_override: None,
+            },
+            &runner,
+        );
+        assert_eq!(out_contra.exit_code, ExitCode::RuntimeOrIpcError);
+
+        // 3. Exhaustive incomplete (Exit 7 when all inputs invalid) -> preserves Exit 7
+        let d_inc = ir_digest.clone();
+        *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+            let rid = &envs["LEAN_BRIDGE_RUN_ID"];
+            let rec = CompletionRecord {
+                schema_version: RECORD_SCHEMA_VERSION,
+                target_id: "Counter".to_owned(),
+                run_id: rid.clone(),
+                ir_digest: d_inc.clone(),
+                exit_code: 7,
+                passed: false,
+                fixture_cases_executed: 1,
+                random_valid_cases_executed: 0,
+                random_rejected_cases: 0,
+                exhaustive_valid_cases_executed: 0,
+                exhaustive_rejected_cases: 8,
+                event_counts: BTreeMap::new(),
+                result_counts: ResultCounts::default(),
+                duration_ms: 5,
+                seed: 42,
+                rng_algorithm: "ChaCha".to_owned(),
+                failure_code: None,
+                case_file: None,
+                coverage: None,
+            };
+            write_json_atomic(&completion_json_path(art_dir, rid).unwrap(), &rec).unwrap();
+            CommandCaptureResult {
+                status_code: Some(101),
+                timed_out: false,
+                spawn_error: None,
+                stdout: "[lean-bridge exit=7] exhaustive incomplete".to_owned(),
+                stderr: String::new(),
+            }
+        }));
+        let out_inc = run_verify_with_runner(
+            &VerifyOptions {
+                config_path: cfg_path.clone(),
+                format: VerifyFormat::Json,
+                seed_override: None,
+            },
+            &runner,
+        );
+        assert_eq!(out_inc.exit_code, ExitCode::InsufficientCases);
+
+        // 4. Auto mode exceeding threshold -> falls back to random and succeeds Exit 0
+        let auto_toml = orig_toml.replacen(
+            "[verification]\n",
+            "[verification]\nmode = \"auto\"\nexhaustive_threshold = 5\n",
+            1,
+        );
+        fs::write(&cfg_path, &auto_toml).unwrap();
+        run_gen_tests(&GenTestsOptions {
+            config_path: cfg_path.clone(),
+            check: false,
+        })
+        .unwrap();
+        let d_auto = ir_digest;
+        let cov_auto = make_cov(
+            RuntimeVerificationMode::Auto,
+            ExecutionMode::Random,
+            Some("configured input space (8) exceeds exhaustive_threshold (5)"),
+        );
+        *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+            let rid = &envs["LEAN_BRIDGE_RUN_ID"];
+            let rec = CompletionRecord {
+                schema_version: RECORD_SCHEMA_VERSION,
+                target_id: "Counter".to_owned(),
+                run_id: rid.clone(),
+                ir_digest: d_auto.clone(),
+                exit_code: 0,
+                passed: true,
+                fixture_cases_executed: 1,
+                random_valid_cases_executed: 10,
+                random_rejected_cases: 0,
+                exhaustive_valid_cases_executed: 0,
+                exhaustive_rejected_cases: 0,
+                event_counts: BTreeMap::from([("Inc".to_owned(), 5), ("Dec".to_owned(), 5)]),
+                result_counts: ResultCounts {
+                    ok: 8,
+                    err: 2,
+                    panic: 0,
+                },
+                duration_ms: 9,
+                seed: 42,
+                rng_algorithm: "ChaCha".to_owned(),
+                failure_code: None,
+                case_file: None,
+                coverage: Some(cov_auto.clone()),
+            };
+            write_json_atomic(&completion_json_path(art_dir, rid).unwrap(), &rec).unwrap();
+            ok_capture("", "")
+        }));
+        let out_auto = run_verify_with_runner(
+            &VerifyOptions {
+                config_path: cfg_path,
+                format: VerifyFormat::Json,
+                seed_override: None,
+            },
+            &runner,
+        );
+        assert_eq!(out_auto.exit_code, ExitCode::Success);
+        assert!(out_auto
+            .report
+            .conformance
+            .unwrap()
+            .coverage
+            .unwrap()
+            .domain_scope
+            .fallback_reason
+            .is_some());
+        drop(tmp);
     }
 }

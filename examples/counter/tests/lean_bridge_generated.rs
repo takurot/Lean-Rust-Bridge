@@ -9,6 +9,8 @@ const __LB_PROPTEST_CASES: ::std::primitive::u32 = 1000;
 const __LB_MAX_REJECTS: ::std::primitive::u32 = 10000;
 const __LB_MAX_SHRINK_ITERS: ::std::primitive::u32 = 1024;
 const __LB_SEED: ::std::primitive::u64 = 42u64;
+const __LB_VERIFICATION_MODE: &str = "random";
+const __LB_EXHAUSTIVE_THRESHOLD: ::std::primitive::u64 = 100000u64;
 const __LB_ORACLE_TIMEOUT_MS: ::std::primitive::u64 = 5000u64;
 const __LB_TEST_TIMEOUT_MS: ::std::primitive::u64 = 120000u64;
 
@@ -219,6 +221,43 @@ fn event_strategy() -> ::proptest::strategy::BoxedStrategy<__LbEvent> {
     __lb_strategy_Event()
 }
 
+fn __lb_enum_State() -> ::std::boxed::Box<dyn ::std::iter::Iterator<Item = __LbModel_State>> {
+    ::std::boxed::Box::new({::std::boxed::Box::new(0u8..=3u8).map(move |__lb_f0| __LbModel_State { count: __lb_f0 })}) as ::std::boxed::Box<dyn ::std::iter::Iterator<Item = __LbModel_State>>
+}
+
+fn __lb_enum_Event() -> ::std::boxed::Box<dyn ::std::iter::Iterator<Item = __LbModel_Event>> {
+    ::std::boxed::Box::new((0usize..2).flat_map(|__lb_idx| -> ::std::boxed::Box<dyn ::std::iter::Iterator<Item = __LbModel_Event>> {
+        match __lb_idx {
+            0 => ::std::boxed::Box::new(::std::iter::once(__LbModel_Event::Inc)),
+            1 => ::std::boxed::Box::new(::std::iter::once(__LbModel_Event::Dec)),
+            _ => ::std::unreachable!(),
+        }
+    }))
+}
+
+fn __lb_coverage_spec(
+    requested_mode: ::lean_bridge_runtime::coverage::VerificationMode,
+    exhaustive_threshold: ::std::primitive::u64,
+) -> ::lean_bridge_runtime::coverage::CoverageSpec {
+    let mut configured_ranges = ::std::collections::BTreeMap::new();
+    configured_ranges.insert("State.count".to_owned(), (0u64, 3u64));
+    ::lean_bridge_runtime::coverage::CoverageSpec {
+        requested_mode,
+        exhaustive_threshold,
+        event_tags: ::std::vec!["Inc".to_owned(), "Dec".to_owned()],
+        error_tags: ::std::vec!["Full".to_owned(), "Empty".to_owned()],
+        error_struct_name: ::std::option::Option::None,
+        state_type_name: "State".to_owned(),
+        state_schema: ::std::option::Option::Some(::lean_bridge_runtime::coverage::DomainSchema::Struct { fields: ::std::vec![("count".to_owned(), ::lean_bridge_runtime::coverage::DomainSchema::Uint { min: 0u64, max: 3u64, boundaries: ::std::vec![0u64, 1u64, 2u64, 3u64] })] }),
+        configured_state_space: ::std::option::Option::Some(4u128),
+        configured_event_space: ::std::option::Option::Some(2u128),
+        configured_input_space: ::std::option::Option::Some(8u128),
+        configured_ranges,
+        unbounded_fields: ::std::vec![],
+    }
+}
+
+
 fn __lb_opt_env_utf8(name: &str) -> ::std::option::Option<::std::string::String> {
     match ::std::env::var(name) {
         ::std::result::Result::Ok(raw) => ::std::option::Option::Some(raw),
@@ -287,6 +326,8 @@ fn __lb_write_exit6_completion(
             fixture_cases_executed: prev.fixture_cases_executed,
             random_valid_cases_executed: prev.random_valid_cases_executed,
             random_rejected_cases: prev.random_rejected_cases,
+            exhaustive_valid_cases_executed: prev.exhaustive_valid_cases_executed,
+            exhaustive_rejected_cases: prev.exhaustive_rejected_cases,
             event_counts: prev.event_counts.clone(),
             result_counts: prev.result_counts.clone(),
             duration_ms: prev.duration_ms,
@@ -294,6 +335,7 @@ fn __lb_write_exit6_completion(
             rng_algorithm: prev.rng_algorithm.clone(),
             failure_code: ::std::option::Option::None,
             case_file: ::std::option::Option::None,
+            coverage: ::std::option::Option::None,
         },
         ::std::option::Option::None => ::lean_bridge_runtime::record::CompletionRecord {
             schema_version: ::lean_bridge_runtime::record::RECORD_SCHEMA_VERSION,
@@ -305,6 +347,8 @@ fn __lb_write_exit6_completion(
             fixture_cases_executed: 0,
             random_valid_cases_executed: 0,
             random_rejected_cases: 0,
+            exhaustive_valid_cases_executed: 0,
+            exhaustive_rejected_cases: 0,
             event_counts: ::std::collections::BTreeMap::new(),
             result_counts: ::lean_bridge_runtime::record::ResultCounts::default(),
             duration_ms: 0,
@@ -312,6 +356,7 @@ fn __lb_write_exit6_completion(
             rng_algorithm: "ChaCha".to_owned(),
             failure_code: ::std::option::Option::None,
             case_file: ::std::option::Option::None,
+            coverage: ::std::option::Option::None,
         },
     };
     if let ::std::result::Result::Ok(path) =
@@ -353,6 +398,26 @@ fn lean_bridge_conformance() {
         .unwrap_or(__LB_ORACLE_TIMEOUT_MS);
     let test_timeout_ms = __lb_parse_opt_pos_u64("LEAN_BRIDGE_TEST_TIMEOUT_MS")
         .unwrap_or(__LB_TEST_TIMEOUT_MS);
+    let verification_mode = match __lb_opt_env_utf8("LEAN_BRIDGE_VERIFICATION_MODE") {
+        ::std::option::Option::Some(raw) => {
+            match ::lean_bridge_runtime::coverage::VerificationMode::parse_str(&raw) {
+                ::std::result::Result::Ok(m) => m,
+                ::std::result::Result::Err(err) => {
+                    panic!("[lean-bridge exit=4] invalid LEAN_BRIDGE_VERIFICATION_MODE='{raw}': {err}");
+                }
+            }
+        }
+        ::std::option::Option::None => {
+            match ::lean_bridge_runtime::coverage::VerificationMode::parse_str(__LB_VERIFICATION_MODE) {
+                ::std::result::Result::Ok(m) => m,
+                ::std::result::Result::Err(err) => {
+                    panic!("[lean-bridge exit=4] invalid __LB_VERIFICATION_MODE: {err}");
+                }
+            }
+        }
+    };
+    let exhaustive_threshold = __lb_parse_opt_pos_u64("LEAN_BRIDGE_EXHAUSTIVE_THRESHOLD")
+        .unwrap_or(__LB_EXHAUSTIVE_THRESHOLD);
     let replay_file = __lb_opt_env_path("LEAN_BRIDGE_REPLAY_FILE");
 
     let base_dir = match __lb_opt_env_path("LEAN_BRIDGE_BASE_DIR") {
@@ -443,13 +508,18 @@ fn lean_bridge_conformance() {
             harness_cfg.seed = seed;
             harness_cfg.artifact_dir = artifact_dir.clone();
             harness_cfg.dependency_versions = dep_versions;
+            harness_cfg.coverage_spec = ::std::option::Option::Some(
+                __lb_coverage_spec(verification_mode, exhaustive_threshold),
+            );
 
             let strategy = (state_strategy(), event_strategy());
-            ::lean_bridge_runtime::harness::run_harness(
+            ::lean_bridge_runtime::harness::run_harness_with_enumerator(
                 &harness_cfg,
                 &__LbCodec,
                 &mut oracle,
                 strategy,
+                || __lb_enum_State(),
+                || __lb_enum_Event(),
                 __lb_transition,
             )
         }

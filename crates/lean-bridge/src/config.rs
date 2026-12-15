@@ -4,6 +4,7 @@ use crate::ident::{
     is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_module_path,
     is_valid_target_id_ident,
 };
+use lean_bridge_runtime::coverage::{VerificationMode, DEFAULT_EXHAUSTIVE_THRESHOLD};
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::strict_json::parse_u64_str;
 use serde::de::{self, SeqAccess, Visitor};
@@ -131,6 +132,9 @@ pub struct GenerationConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct VerificationConfig {
     pub oracle_mode: String,
+    pub mode: VerificationMode,
+    #[serde(deserialize_with = "deserialize_u64_flex")]
+    pub exhaustive_threshold: u64,
     pub proptest_cases: u32,
     pub max_rejects: u32,
     #[serde(deserialize_with = "deserialize_u64_flex")]
@@ -143,6 +147,8 @@ impl Default for VerificationConfig {
     fn default() -> Self {
         Self {
             oracle_mode: "bridge".to_owned(),
+            mode: VerificationMode::Random,
+            exhaustive_threshold: DEFAULT_EXHAUSTIVE_THRESHOLD,
             proptest_cases: 1000,
             max_rejects: 10_000,
             seed: 42,
@@ -291,6 +297,13 @@ impl Config {
                 "verification.proptest_cases",
                 "proptest_cases must be greater than 0",
                 "set `proptest_cases` to a positive integer such as 1000",
+            ));
+        }
+        if self.verification.exhaustive_threshold == 0 {
+            return Err(err(
+                "verification.exhaustive_threshold",
+                "exhaustive_threshold must be greater than 0",
+                "set `exhaustive_threshold` to a positive integer such as 100000",
             ));
         }
         if self.verification.oracle_timeout_ms == 0 {
@@ -658,5 +671,29 @@ seed = "18446744073709551615"
         fs::write(&bad_utf8, [0xFF, 0xFE, 0x00]).unwrap();
         let utf8_err = LoadedConfig::load_from_file(&bad_utf8).unwrap_err();
         assert_eq!(utf8_err.exit_code(), ExitCode::ConfigOrSyntaxError);
+    }
+
+    #[test]
+    fn parses_verification_mode_and_exhaustive_threshold_flexibly() {
+        let base_default = Config::parse_str(VALID_TOML, Path::new("lean-bridge.toml")).unwrap();
+        assert_eq!(base_default.verification.mode, VerificationMode::Random);
+        assert_eq!(base_default.verification.exhaustive_threshold, 100_000);
+
+        let auto_toml = VALID_TOML.replacen(
+            "seed = 42",
+            "seed = 42\nmode = \"auto\"\nexhaustive_threshold = \"50000\"",
+            1,
+        );
+        let parsed = Config::parse_str(&auto_toml, Path::new("lean-bridge.toml")).unwrap();
+        assert_eq!(parsed.verification.mode, VerificationMode::Auto);
+        assert_eq!(parsed.verification.exhaustive_threshold, 50_000);
+
+        for bad in [
+            VALID_TOML.replacen("seed = 42", "seed = 42\nmode = \"magic\"", 1),
+            VALID_TOML.replacen("seed = 42", "seed = 42\nexhaustive_threshold = 0", 1),
+        ] {
+            let err = Config::parse_str(&bad, Path::new("lean-bridge.toml")).unwrap_err();
+            assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
+        }
     }
 }
