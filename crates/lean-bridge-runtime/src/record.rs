@@ -1,5 +1,6 @@
 //! Counterexample (`case.json`) and completion record schemas, atomic persistence, and verification.
 
+use crate::coverage::CoverageReport;
 use crate::oracle::ExitCode;
 use crate::strict_json::{parse_strict, u64_str, StrictJsonError};
 use crate::value::{CanonicalResult, ConformanceFailureCode};
@@ -66,6 +67,7 @@ impl From<ConformanceFailureCode> for HarnessFailureCode {
 pub enum CaseStage {
     Fixtures,
     Proptest,
+    Exhaustive,
 }
 
 /// State/Event pair captured for a regression or generated test input.
@@ -161,6 +163,10 @@ pub struct CompletionRecord {
     pub fixture_cases_executed: usize,
     pub random_valid_cases_executed: usize,
     pub random_rejected_cases: usize,
+    #[serde(default)]
+    pub exhaustive_valid_cases_executed: usize,
+    #[serde(default)]
+    pub exhaustive_rejected_cases: usize,
     pub event_counts: BTreeMap<String, usize>,
     pub result_counts: ResultCounts,
     pub duration_ms: u64,
@@ -169,6 +175,8 @@ pub struct CompletionRecord {
     pub rng_algorithm: String,
     pub failure_code: Option<HarnessFailureCode>,
     pub case_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<CoverageReport>,
 }
 
 /// Errors raised during artifact ID validation, serialization, atomic writes, or completion checks.
@@ -453,6 +461,8 @@ mod tests {
             fixture_cases_executed: 2,
             random_valid_cases_executed: 100,
             random_rejected_cases: 5,
+            exhaustive_valid_cases_executed: 0,
+            exhaustive_rejected_cases: 0,
             event_counts: BTreeMap::from([("Inc".to_owned(), 52), ("Dec".to_owned(), 50)]),
             result_counts: ResultCounts {
                 ok: 90,
@@ -464,6 +474,7 @@ mod tests {
             rng_algorithm: "ChaCha".to_owned(),
             failure_code: None,
             case_file: None,
+            coverage: None,
         }
     }
 
@@ -524,6 +535,12 @@ mod tests {
 
         let roundtrip: CounterexampleRecord = parse_strict(&json_str).unwrap();
         assert_eq!(roundtrip, record);
+
+        // Legacy completion.json without P2-7 fields still deserializes cleanly
+        let legacy = r#"{"schema_version":1,"target_id":"Counter","run_id":"1","ir_digest":"abc","exit_code":0,"passed":true,"fixture_cases_executed":2,"random_valid_cases_executed":10,"random_rejected_cases":0,"event_counts":{},"result_counts":{"ok":12,"err":0,"panic":0},"duration_ms":1,"seed":"42","rng_algorithm":"ChaCha","failure_code":null,"case_file":null}"#;
+        let legacy_parsed: CompletionRecord = parse_strict(legacy).unwrap();
+        assert_eq!(legacy_parsed.exhaustive_valid_cases_executed, 0);
+        assert_eq!(legacy_parsed.coverage, None);
 
         let tmp_case = TestTempDir::new("p1-6a-case-verify");
         let cpath = case_json_path(tmp_case.path(), "17").unwrap();

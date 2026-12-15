@@ -8,6 +8,7 @@ use crate::ir::{
     normalize_source_rel_path, IrDocument, IrPrimitive, IrTypeDef, IrTypeKind, IrTypeRef,
 };
 use crate::sync_engine::{ManagedFile, MarkerKind};
+use lean_bridge_runtime::coverage::{CoverageSpec, DomainSchema, VerificationMode};
 use lean_bridge_runtime::oracle::ExitCode;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -93,7 +94,17 @@ pub fn generate_rust_test_file(
         state_ty,
         event_ty,
     );
-    render_conformance_test(&mut out, &event_tags);
+    let coverage_spec = compute_coverage_spec(ir, config)?;
+    render_enumerators(
+        &mut out,
+        &ordered_types,
+        &type_map,
+        &config.generation.ranges,
+        state_ty,
+        event_ty,
+    );
+    render_coverage_spec_fn(&mut out, &coverage_spec);
+    render_conformance_test(&mut out, &event_tags, state_ty, event_ty);
 
     Ok(ManagedFile {
         content: out.into_bytes(),
@@ -126,9 +137,13 @@ fn validate_inputs_for_test_gen(
             ir.transition.name
         )));
     }
-    if config.verification.oracle_timeout_ms == 0 || config.verification.test_timeout_ms == 0 {
+    if config.verification.oracle_timeout_ms == 0
+        || config.verification.test_timeout_ms == 0
+        || config.verification.exhaustive_threshold == 0
+    {
         return Err(TestGenError::InvalidInput(
-            "verification oracle_timeout_ms and test_timeout_ms must be > 0".to_owned(),
+            "verification exhaustive_threshold, oracle_timeout_ms, and test_timeout_ms must be > 0"
+                .to_owned(),
         ));
     }
 
@@ -203,7 +218,195 @@ fn validate_inputs_for_test_gen(
     }
 
     validate_ranges(&type_map, &config.generation.ranges)?;
+    let cov_spec = compute_coverage_spec(ir, config)?;
+    if config.verification.mode == VerificationMode::Exhaustive {
+        cov_spec
+            .resolve_execution_mode()
+            .map_err(TestGenError::InvalidInput)?;
+    }
     Ok(())
+}
+
+/// Computes exact `u128` configured input-domain cardinality, recursive [`DomainSchema`],
+/// boundary targets, and unbounded field paths from Normalized IR and `lean-bridge.toml`.
+pub fn compute_coverage_spec(
+    ir: &IrDocument,
+    config: &Config,
+) -> Result<CoverageSpec, TestGenError> {
+    let type_map: BTreeMap<&str, &IrTypeDef> =
+        ir.types.iter().map(|t| (t.name.as_str(), t)).collect();
+    for role in [
+        ir.transition.state_type.as_str(),
+        ir.transition.event_type.as_str(),
+        ir.transition.error_type.as_str(),
+    ] {
+        if !type_map.contains_key(role) {
+            return Err(TestGenError::UnknownModelReference(role.to_owned()));
+        }
+    }
+    let _ = topological_sort_types(&ir.types)?;
+
+    let mut unbounded_fields = Vec::new();
+    let (state_schema, state_space) = build_type_domain(
+        &IrTypeRef::Model(ir.transition.state_type.clone()),
+        None,
+        &ir.transition.state_type,
+        &type_map,
+        &config.generation.ranges,
+        &mut unbounded_fields,
+    );
+
+    let event_def = type_map[ir.transition.event_type.as_str()];
+    let mut event_unbounded = Vec::new();
+    let (_, event_space) = build_type_domain(
+        &IrTypeRef::Model(ir.transition.event_type.clone()),
+        None,
+        &ir.transition.event_type,
+        &type_map,
+        &config.generation.ranges,
+        &mut event_unbounded,
+    );
+    unbounded_fields.extend(event_unbounded);
+
+    let event_tags = match &event_def.kind {
+        IrTypeKind::Enum { variants } => variants.iter().map(|v| v.name.clone()).collect(),
+        IrTypeKind::Struct { .. } => {
+            return Err(TestGenError::InvalidInput(format!(
+                "Event type '{}' must be an enum",
+                ir.transition.event_type
+            )));
+        }
+    };
+
+    let (error_tags, error_struct_name) = match &type_map[ir.transition.error_type.as_str()].kind {
+        IrTypeKind::Enum { variants } => (variants.iter().map(|v| v.name.clone()).collect(), None),
+        IrTypeKind::Struct { .. } => (
+            vec![ir.transition.error_type.clone()],
+            Some(ir.transition.error_type.clone()),
+        ),
+    };
+
+    let configured_input_space = opt_checked_mul(state_space, event_space);
+    let configured_ranges = config
+        .generation
+        .ranges
+        .iter()
+        .map(|(k, r)| (k.clone(), (r.min, r.max)))
+        .collect();
+
+    Ok(CoverageSpec {
+        requested_mode: config.verification.mode,
+        exhaustive_threshold: config.verification.exhaustive_threshold,
+        event_tags,
+        error_tags,
+        error_struct_name,
+        state_type_name: ir.transition.state_type.clone(),
+        state_schema: Some(state_schema),
+        configured_state_space: state_space,
+        configured_event_space: event_space,
+        configured_input_space,
+        configured_ranges,
+        unbounded_fields,
+    })
+}
+
+fn opt_checked_mul(a: Option<u128>, b: Option<u128>) -> Option<u128> {
+    a?.checked_mul(b?)
+}
+
+fn opt_checked_add(a: Option<u128>, b: Option<u128>) -> Option<u128> {
+    a?.checked_add(b?)
+}
+
+fn build_type_domain(
+    ty_ref: &IrTypeRef,
+    custom_range: Option<RangeSpec>,
+    path: &str,
+    type_map: &BTreeMap<&str, &IrTypeDef>,
+    ranges: &BTreeMap<String, RangeSpec>,
+    unbounded_out: &mut Vec<String>,
+) -> (DomainSchema, Option<u128>) {
+    match ty_ref {
+        IrTypeRef::Primitive(IrPrimitive::Bool) => (DomainSchema::Bool, Some(2)),
+        IrTypeRef::Primitive(prim) => {
+            let max_allowed = prim.max_uint_value().expect("uint primitive");
+            let (min, max) = match custom_range {
+                Some(r) => (r.min, r.max),
+                None => {
+                    unbounded_out.push(path.to_owned());
+                    (0, max_allowed)
+                }
+            };
+            let boundaries = collect_uint_boundaries(*prim, min, max);
+            let card = u128::from(max - min).checked_add(1);
+            (
+                DomainSchema::Uint {
+                    min,
+                    max,
+                    boundaries,
+                },
+                card,
+            )
+        }
+        IrTypeRef::Model(name) => match &type_map[name.as_str()].kind {
+            IrTypeKind::Struct { fields } => {
+                let mut total: Option<u128> = Some(1);
+                let mut schema_fields = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let range_key = format!("{name}.{}", field.name);
+                    let field_range = ranges.get(&range_key).copied();
+                    let field_path = format!("{path}.{}", field.name);
+                    let (sub_schema, sub_card) = build_type_domain(
+                        &field.ty,
+                        field_range,
+                        &field_path,
+                        type_map,
+                        ranges,
+                        unbounded_out,
+                    );
+                    total = opt_checked_mul(total, sub_card);
+                    schema_fields.push((field.name.clone(), sub_schema));
+                }
+                (
+                    DomainSchema::Struct {
+                        fields: schema_fields,
+                    },
+                    total,
+                )
+            }
+            IrTypeKind::Enum { variants } => {
+                let mut total: Option<u128> = Some(0);
+                let mut schema_variants = Vec::with_capacity(variants.len());
+                for variant in variants {
+                    match &variant.payload {
+                        None => {
+                            total = opt_checked_add(total, Some(1));
+                            schema_variants.push((variant.name.clone(), None));
+                        }
+                        Some(payload) => {
+                            let v_path = format!("{path}::{}", variant.name);
+                            let (sub_schema, sub_card) = build_type_domain(
+                                payload,
+                                None,
+                                &v_path,
+                                type_map,
+                                ranges,
+                                unbounded_out,
+                            );
+                            total = opt_checked_add(total, sub_card);
+                            schema_variants.push((variant.name.clone(), Some(sub_schema)));
+                        }
+                    }
+                }
+                (
+                    DomainSchema::Enum {
+                        variants: schema_variants,
+                    },
+                    total,
+                )
+            }
+        },
+    }
 }
 
 fn validate_module_path_segments(module_path: &str) -> Result<(), TestGenError> {
@@ -389,6 +592,16 @@ fn render_baked_constants(
         out,
         "const __LB_SEED: ::std::primitive::u64 = {}u64;",
         config.verification.seed
+    );
+    let _ = writeln!(
+        out,
+        "const __LB_VERIFICATION_MODE: &str = {:?};",
+        config.verification.mode.as_str()
+    );
+    let _ = writeln!(
+        out,
+        "const __LB_EXHAUSTIVE_THRESHOLD: ::std::primitive::u64 = {}u64;",
+        config.verification.exhaustive_threshold
     );
     let _ = writeln!(
         out,
@@ -1058,7 +1271,264 @@ fn render_tuple_strategy_and_pattern(exprs: &[String], var_offset: usize) -> (St
     )
 }
 
-fn render_conformance_test(out: &mut String, event_tags: &[&str]) {
+fn collect_reachable_types<'a>(
+    type_map: &BTreeMap<&'a str, &'a IrTypeDef>,
+    roots: &[&'a str],
+) -> BTreeSet<&'a str> {
+    let mut visited = BTreeSet::new();
+    let mut stack: Vec<&str> = roots.to_vec();
+    while let Some(name) = stack.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        if let Some(ty) = type_map.get(name) {
+            match &ty.kind {
+                IrTypeKind::Struct { fields } => {
+                    for f in fields {
+                        if let IrTypeRef::Model(dep) = &f.ty {
+                            stack.push(dep.as_str());
+                        }
+                    }
+                }
+                IrTypeKind::Enum { variants } => {
+                    for v in variants {
+                        if let Some(IrTypeRef::Model(dep)) = &v.payload {
+                            stack.push(dep.as_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn render_enumerators(
+    out: &mut String,
+    ordered_types: &[&IrTypeDef],
+    type_map: &BTreeMap<&str, &IrTypeDef>,
+    ranges: &BTreeMap<String, RangeSpec>,
+    state_ty: &str,
+    event_ty: &str,
+) {
+    let reachable = collect_reachable_types(type_map, &[state_ty, event_ty]);
+    for &ty in ordered_types {
+        if !reachable.contains(ty.name.as_str()) {
+            continue;
+        }
+        let model_ty = format!("__LbModel_{}", ty.name);
+        let _ = writeln!(
+            out,
+            "fn __lb_enum_{}() -> ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>> {{",
+            ty.name
+        );
+        match &ty.kind {
+            IrTypeKind::Struct { fields } => {
+                let body = render_struct_enum_level(&ty.name, &model_ty, fields, ranges, 0);
+                let _ = writeln!(out, "    {body}");
+            }
+            IrTypeKind::Enum { variants } => {
+                let n = variants.len();
+                let _ = writeln!(
+                    out,
+                    "    ::std::boxed::Box::new((0usize..{n}).flat_map(|__lb_idx| -> ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>> {{"
+                );
+                out.push_str("        match __lb_idx {\n");
+                for (idx, variant) in variants.iter().enumerate() {
+                    match &variant.payload {
+                        None => {
+                            let _ = writeln!(
+                                out,
+                                "            {idx} => ::std::boxed::Box::new(::std::iter::once({model_ty}::{})),",
+                                variant.name
+                            );
+                        }
+                        Some(payload) => {
+                            let p_enum = render_type_ref_enum_expr(payload, None);
+                            let _ = writeln!(
+                                out,
+                                "            {idx} => ::std::boxed::Box::new({p_enum}.map({model_ty}::{})),",
+                                variant.name
+                            );
+                        }
+                    }
+                }
+                out.push_str("            _ => ::std::unreachable!(),\n        }\n    }))\n");
+            }
+        }
+        out.push_str("}\n\n");
+    }
+}
+
+fn render_type_ref_enum_expr(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>) -> String {
+    match ty_ref {
+        IrTypeRef::Primitive(IrPrimitive::Bool) => {
+            "::std::boxed::Box::new([false, true].into_iter())".to_owned()
+        }
+        IrTypeRef::Primitive(prim) => {
+            let suffix = prim.rust_name();
+            let max_allowed = prim.max_uint_value().expect("integer primitive");
+            let (min, max) = match custom_range {
+                Some(r) => (r.min, r.max),
+                None => (0, max_allowed),
+            };
+            format!("::std::boxed::Box::new({min}{suffix}..={max}{suffix})")
+        }
+        IrTypeRef::Model(name) => format!("__lb_enum_{name}()"),
+    }
+}
+
+fn render_struct_enum_level(
+    struct_name: &str,
+    model_ty: &str,
+    fields: &[crate::ir::IrStructField],
+    ranges: &BTreeMap<String, RangeSpec>,
+    idx: usize,
+) -> String {
+    let field = &fields[idx];
+    let range_key = format!("{struct_name}.{}", field.name);
+    let custom_range = ranges.get(&range_key).copied();
+    let iter_expr = render_type_ref_enum_expr(&field.ty, custom_range);
+
+    let mut clones = String::new();
+    for j in 0..idx {
+        let _ = write!(
+            clones,
+            "let __lb_f{j} = ::std::clone::Clone::clone(&__lb_f{j}); "
+        );
+    }
+
+    if idx + 1 == fields.len() {
+        let mut ctor_fields = String::new();
+        for (j, f) in fields.iter().enumerate() {
+            if j > 0 {
+                ctor_fields.push_str(", ");
+            }
+            if j == idx {
+                let _ = write!(ctor_fields, "{}: __lb_f{j}", f.name);
+            } else {
+                let _ = write!(
+                    ctor_fields,
+                    "{}: ::std::clone::Clone::clone(&__lb_f{j})",
+                    f.name
+                );
+            }
+        }
+        format!(
+            "::std::boxed::Box::new({{{clones}{iter_expr}.map(move |__lb_f{idx}| {model_ty} {{ {ctor_fields} }})}}) as ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>>"
+        )
+    } else {
+        let inner = render_struct_enum_level(struct_name, model_ty, fields, ranges, idx + 1);
+        format!(
+            "::std::boxed::Box::new({{{clones}{iter_expr}.flat_map(move |__lb_f{idx}| {inner})}}) as ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>>"
+        )
+    }
+}
+
+fn render_coverage_spec_fn(out: &mut String, spec: &CoverageSpec) {
+    let state_schema_expr = match &spec.state_schema {
+        Some(s) => format!(
+            "::std::option::Option::Some({})",
+            render_domain_schema_expr(s)
+        ),
+        None => "::std::option::Option::None".to_owned(),
+    };
+    let state_space_expr = match spec.configured_state_space {
+        Some(n) => format!("::std::option::Option::Some({n}u128)"),
+        None => "::std::option::Option::None".to_owned(),
+    };
+    let event_space_expr = match spec.configured_event_space {
+        Some(n) => format!("::std::option::Option::Some({n}u128)"),
+        None => "::std::option::Option::None".to_owned(),
+    };
+    let input_space_expr = match spec.configured_input_space {
+        Some(n) => format!("::std::option::Option::Some({n}u128)"),
+        None => "::std::option::Option::None".to_owned(),
+    };
+    let event_tags_expr: Vec<String> = spec
+        .event_tags
+        .iter()
+        .map(|t| format!("{t:?}.to_owned()"))
+        .collect();
+    let error_tags_expr: Vec<String> = spec
+        .error_tags
+        .iter()
+        .map(|t| format!("{t:?}.to_owned()"))
+        .collect();
+    let err_struct_expr = match &spec.error_struct_name {
+        Some(s) => format!("::std::option::Option::Some({s:?}.to_owned())"),
+        None => "::std::option::Option::None".to_owned(),
+    };
+    let unbounded_expr: Vec<String> = spec
+        .unbounded_fields
+        .iter()
+        .map(|f| format!("{f:?}.to_owned()"))
+        .collect();
+
+    out.push_str(
+        "fn __lb_coverage_spec(\n    requested_mode: ::lean_bridge_runtime::coverage::VerificationMode,\n    exhaustive_threshold: ::std::primitive::u64,\n) -> ::lean_bridge_runtime::coverage::CoverageSpec {\n",
+    );
+    out.push_str("    let mut configured_ranges = ::std::collections::BTreeMap::new();\n");
+    for (k, (min, max)) in &spec.configured_ranges {
+        let _ = writeln!(
+            out,
+            "    configured_ranges.insert({k:?}.to_owned(), ({min}u64, {max}u64));"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "    ::lean_bridge_runtime::coverage::CoverageSpec {{\n        requested_mode,\n        exhaustive_threshold,\n        event_tags: ::std::vec![{}],\n        error_tags: ::std::vec![{}],\n        error_struct_name: {err_struct_expr},\n        state_type_name: {:?}.to_owned(),\n        state_schema: {state_schema_expr},\n        configured_state_space: {state_space_expr},\n        configured_event_space: {event_space_expr},\n        configured_input_space: {input_space_expr},\n        configured_ranges,\n        unbounded_fields: ::std::vec![{}],\n    }}\n}}\n\n",
+        event_tags_expr.join(", "),
+        error_tags_expr.join(", "),
+        spec.state_type_name,
+        unbounded_expr.join(", "),
+    );
+}
+
+fn render_domain_schema_expr(schema: &DomainSchema) -> String {
+    match schema {
+        DomainSchema::Bool => "::lean_bridge_runtime::coverage::DomainSchema::Bool".to_owned(),
+        DomainSchema::Uint {
+            min,
+            max,
+            boundaries,
+        } => {
+            let b_lits: Vec<String> = boundaries.iter().map(|b| format!("{b}u64")).collect();
+            format!(
+                "::lean_bridge_runtime::coverage::DomainSchema::Uint {{ min: {min}u64, max: {max}u64, boundaries: ::std::vec![{}] }}",
+                b_lits.join(", ")
+            )
+        }
+        DomainSchema::Struct { fields } => {
+            let f_exprs: Vec<String> = fields
+                .iter()
+                .map(|(k, sub)| format!("({k:?}.to_owned(), {})", render_domain_schema_expr(sub)))
+                .collect();
+            format!(
+                "::lean_bridge_runtime::coverage::DomainSchema::Struct {{ fields: ::std::vec![{}] }}",
+                f_exprs.join(", ")
+            )
+        }
+        DomainSchema::Enum { variants } => {
+            let v_exprs: Vec<String> = variants
+                .iter()
+                .map(|(tag, opt_sub)| match opt_sub {
+                    None => format!("({tag:?}.to_owned(), ::std::option::Option::None)"),
+                    Some(sub) => format!(
+                        "({tag:?}.to_owned(), ::std::option::Option::Some({}))",
+                        render_domain_schema_expr(sub)
+                    ),
+                })
+                .collect();
+            format!(
+                "::lean_bridge_runtime::coverage::DomainSchema::Enum {{ variants: ::std::vec![{}] }}",
+                v_exprs.join(", ")
+            )
+        }
+    }
+}
+
+fn render_conformance_test(out: &mut String, event_tags: &[&str], state_ty: &str, event_ty: &str) {
     let tags_literal: Vec<String> = event_tags
         .iter()
         .map(|t| format!("{t:?}.to_owned()"))
@@ -1133,6 +1603,8 @@ fn __lb_write_exit6_completion(
             fixture_cases_executed: prev.fixture_cases_executed,
             random_valid_cases_executed: prev.random_valid_cases_executed,
             random_rejected_cases: prev.random_rejected_cases,
+            exhaustive_valid_cases_executed: prev.exhaustive_valid_cases_executed,
+            exhaustive_rejected_cases: prev.exhaustive_rejected_cases,
             event_counts: prev.event_counts.clone(),
             result_counts: prev.result_counts.clone(),
             duration_ms: prev.duration_ms,
@@ -1140,6 +1612,7 @@ fn __lb_write_exit6_completion(
             rng_algorithm: prev.rng_algorithm.clone(),
             failure_code: ::std::option::Option::None,
             case_file: ::std::option::Option::None,
+            coverage: ::std::option::Option::None,
         },
         ::std::option::Option::None => ::lean_bridge_runtime::record::CompletionRecord {
             schema_version: ::lean_bridge_runtime::record::RECORD_SCHEMA_VERSION,
@@ -1151,6 +1624,8 @@ fn __lb_write_exit6_completion(
             fixture_cases_executed: 0,
             random_valid_cases_executed: 0,
             random_rejected_cases: 0,
+            exhaustive_valid_cases_executed: 0,
+            exhaustive_rejected_cases: 0,
             event_counts: ::std::collections::BTreeMap::new(),
             result_counts: ::lean_bridge_runtime::record::ResultCounts::default(),
             duration_ms: 0,
@@ -1158,6 +1633,7 @@ fn __lb_write_exit6_completion(
             rng_algorithm: "ChaCha".to_owned(),
             failure_code: ::std::option::Option::None,
             case_file: ::std::option::Option::None,
+            coverage: ::std::option::Option::None,
         },
     };
     if let ::std::result::Result::Ok(path) =
@@ -1199,6 +1675,26 @@ fn lean_bridge_conformance() {
         .unwrap_or(__LB_ORACLE_TIMEOUT_MS);
     let test_timeout_ms = __lb_parse_opt_pos_u64("LEAN_BRIDGE_TEST_TIMEOUT_MS")
         .unwrap_or(__LB_TEST_TIMEOUT_MS);
+    let verification_mode = match __lb_opt_env_utf8("LEAN_BRIDGE_VERIFICATION_MODE") {
+        ::std::option::Option::Some(raw) => {
+            match ::lean_bridge_runtime::coverage::VerificationMode::parse_str(&raw) {
+                ::std::result::Result::Ok(m) => m,
+                ::std::result::Result::Err(err) => {
+                    panic!("[lean-bridge exit=4] invalid LEAN_BRIDGE_VERIFICATION_MODE='{raw}': {err}");
+                }
+            }
+        }
+        ::std::option::Option::None => {
+            match ::lean_bridge_runtime::coverage::VerificationMode::parse_str(__LB_VERIFICATION_MODE) {
+                ::std::result::Result::Ok(m) => m,
+                ::std::result::Result::Err(err) => {
+                    panic!("[lean-bridge exit=4] invalid __LB_VERIFICATION_MODE: {err}");
+                }
+            }
+        }
+    };
+    let exhaustive_threshold = __lb_parse_opt_pos_u64("LEAN_BRIDGE_EXHAUSTIVE_THRESHOLD")
+        .unwrap_or(__LB_EXHAUSTIVE_THRESHOLD);
     let replay_file = __lb_opt_env_path("LEAN_BRIDGE_REPLAY_FILE");
 
     let base_dir = match __lb_opt_env_path("LEAN_BRIDGE_BASE_DIR") {
@@ -1296,15 +1792,24 @@ fn lean_bridge_conformance() {
             harness_cfg.seed = seed;
             harness_cfg.artifact_dir = artifact_dir.clone();
             harness_cfg.dependency_versions = dep_versions;
+            harness_cfg.coverage_spec = ::std::option::Option::Some(
+                __lb_coverage_spec(verification_mode, exhaustive_threshold),
+            );
 
             let strategy = (state_strategy(), event_strategy());
-            ::lean_bridge_runtime::harness::run_harness(
+            ::lean_bridge_runtime::harness::run_harness_with_enumerator(
                 &harness_cfg,
                 &__LbCodec,
                 &mut oracle,
                 strategy,
-                __lb_transition,
-            )
+"#,
+    );
+    let _ = writeln!(
+        out,
+        "                || __lb_enum_{state_ty}(),\n                || __lb_enum_{event_ty}(),\n                __lb_transition,"
+    );
+    out.push_str(
+        r#"            )
         }
     };
 
@@ -1571,5 +2076,55 @@ mod tests {
 
         bad_cfg.verification.oracle_timeout_ms = 0;
         assert!(generate_rust_test_file(&ir, &sample_digest(), &bad_cfg).is_err());
+    }
+
+    #[test]
+    fn compute_coverage_spec_handles_u64_max_struct_error_overflow_and_enumerators() {
+        let mut ir = sample_ir();
+        ir.types[0] = IrTypeDef {
+            name: "State".to_owned(),
+            kind: IrTypeKind::Struct {
+                fields: vec![IrStructField {
+                    name: "big".to_owned(),
+                    ty: IrTypeRef::Primitive(IrPrimitive::U64),
+                }],
+            },
+        };
+        ir.types[2] = IrTypeDef {
+            name: "Error".to_owned(),
+            kind: IrTypeKind::Struct {
+                fields: vec![IrStructField {
+                    name: "code".to_owned(),
+                    ty: IrTypeRef::Primitive(IrPrimitive::U8),
+                }],
+            },
+        };
+        let mut cfg = sample_config();
+        cfg.generation.ranges.insert(
+            "State.big".to_owned(),
+            RangeSpec {
+                min: 0,
+                max: u64::MAX,
+            },
+        );
+        let spec = compute_coverage_spec(&ir, &cfg).unwrap();
+        assert_eq!(spec.configured_state_space, Some(u128::from(u64::MAX) + 1));
+        assert_eq!(spec.configured_event_space, Some(2));
+        assert_eq!(spec.error_struct_name.as_deref(), Some("Error"));
+        assert_eq!(spec.error_tags, vec!["Error".to_owned()]);
+
+        let src = String::from_utf8(
+            generate_rust_test_file(&ir, &sample_digest(), &cfg)
+                .unwrap()
+                .content,
+        )
+        .unwrap();
+        assert!(src.contains("fn __lb_enum_State()"));
+        assert!(src.contains("fn __lb_coverage_spec("));
+        assert!(src.contains("__lb_enum_State()"));
+        assert!(src.contains("__lb_enum_Event()"));
+
+        cfg.verification.mode = VerificationMode::Exhaustive;
+        assert!(generate_rust_test_file(&ir, &sample_digest(), &cfg).is_err());
     }
 }

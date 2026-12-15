@@ -385,6 +385,8 @@ impl VerifyRunner for StubConformanceRunner {
                     fixture_cases_executed: 0,
                     random_valid_cases_executed: 0,
                     random_rejected_cases: 0,
+                    exhaustive_valid_cases_executed: 0,
+                    exhaustive_rejected_cases: 0,
                     event_counts: BTreeMap::new(),
                     result_counts: Default::default(),
                     duration_ms: 1,
@@ -392,6 +394,7 @@ impl VerifyRunner for StubConformanceRunner {
                     rng_algorithm: "ChaCha".to_owned(),
                     failure_code: None,
                     case_file: None,
+                    coverage: None,
                 };
                 fs::write(
                     run_dir.join("completion.json"),
@@ -865,6 +868,8 @@ fn acceptance_counter_a01_a02_a03_a05_a07_a08_a10_runtime() {
         fixture_cases_executed: 8,
         random_valid_cases_executed: 1000,
         random_rejected_cases: 0,
+        exhaustive_valid_cases_executed: 0,
+        exhaustive_rejected_cases: 0,
         event_counts: BTreeMap::new(),
         result_counts: Default::default(),
         duration_ms: 1,
@@ -872,6 +877,7 @@ fn acceptance_counter_a01_a02_a03_a05_a07_a08_a10_runtime() {
         rng_algorithm: "ChaCha".to_owned(),
         failure_code: None,
         case_file: None,
+        coverage: None,
     };
     fs::write(
         stale_dir.join("completion.json"),

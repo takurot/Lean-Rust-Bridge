@@ -538,17 +538,29 @@ fn reconcile_stage6(
         fixture_cases_executed: completion.fixture_cases_executed,
         random_valid_cases_executed: completion.random_valid_cases_executed,
         random_rejected_cases: completion.random_rejected_cases,
+        exhaustive_valid_cases_executed: completion.exhaustive_valid_cases_executed,
+        exhaustive_rejected_cases: completion.exhaustive_rejected_cases,
         event_counts: completion.event_counts.clone(),
         result_counts: completion.result_counts.clone(),
         duration_ms: completion.duration_ms,
+        coverage: completion.coverage.clone(),
     };
 
     let stage_aligned_count = match saved.stage {
         CaseStage::Fixtures => {
-            completion.fixture_cases_executed == 1 && completion.random_valid_cases_executed == 0
+            completion.fixture_cases_executed == 1
+                && completion.random_valid_cases_executed == 0
+                && completion.exhaustive_valid_cases_executed == 0
         }
         CaseStage::Proptest => {
-            completion.fixture_cases_executed == 0 && completion.random_valid_cases_executed == 1
+            completion.fixture_cases_executed == 0
+                && completion.random_valid_cases_executed == 1
+                && completion.exhaustive_valid_cases_executed == 0
+        }
+        CaseStage::Exhaustive => {
+            completion.fixture_cases_executed == 0
+                && completion.random_valid_cases_executed == 0
+                && completion.exhaustive_valid_cases_executed == 1
         }
     };
 
@@ -577,6 +589,7 @@ fn reconcile_stage6(
                 && !case_path.exists()
                 && stage_aligned_count
                 && completion.random_rejected_cases == 0
+                && completion.exhaustive_rejected_cases == 0
                 && completion.result_counts.panic == 0
                 && completion.result_counts.ok + completion.result_counts.err == 1;
 
@@ -624,6 +637,7 @@ fn reconcile_stage6(
                 && completion.case_file.is_some()
                 && stage_aligned_count
                 && completion.random_rejected_cases == 0
+                && completion.exhaustive_rejected_cases == 0
                 && total_outcomes == 1;
 
             if !consistent_prefix {
@@ -977,9 +991,10 @@ fn render_human_report(report: &ReplayReport) -> String {
     if let Some(conf) = &report.conformance {
         let _ = writeln!(
             out,
-            "Replay conformance: fixtures={}, random_valid={}, rejected={}, results={{ok:{}, err:{}, panic:{}}}",
+            "Replay conformance: fixtures={}, random_valid={}, exhaustive_valid={}, rejected={}, results={{ok:{}, err:{}, panic:{}}}",
             conf.fixture_cases_executed,
             conf.random_valid_cases_executed,
+            conf.exhaustive_valid_cases_executed,
             conf.random_rejected_cases,
             conf.result_counts.ok,
             conf.result_counts.err,
@@ -1364,6 +1379,8 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                 fixture_cases_executed: 0,
                 random_valid_cases_executed: 1,
                 random_rejected_cases: 0,
+                exhaustive_valid_cases_executed: 0,
+                exhaustive_rejected_cases: 0,
                 event_counts: BTreeMap::from([("Inc".to_owned(), 1)]),
                 result_counts: ResultCounts {
                     ok: 0,
@@ -1375,6 +1392,7 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                 rng_algorithm: "CustomTestRng".to_owned(),
                 failure_code: None,
                 case_file: None,
+                coverage: None,
             };
             write_json_atomic(&completion_json_path(art_dir, run_id).unwrap(), &comp).unwrap();
             ok_capture("test lean_bridge_conformance ... ok\n", "")
@@ -1501,6 +1519,8 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                     fixture_cases_executed: 1,
                     random_valid_cases_executed: 0,
                     random_rejected_cases: 0,
+                    exhaustive_valid_cases_executed: 0,
+                    exhaustive_rejected_cases: 0,
                     event_counts: BTreeMap::from([("Inc".to_owned(), 1)]),
                     result_counts: counts,
                     duration_ms: 4,
@@ -1508,6 +1528,7 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                     rng_algorithm: "CustomTestRng".to_owned(),
                     failure_code: Some(replayed_code),
                     case_file: Some(new_case_path.display().to_string()),
+                    coverage: None,
                 };
                 write_json_atomic(&completion_json_path(art_dir, run_id).unwrap(), &comp).unwrap();
                 CommandCaptureResult {
@@ -1797,6 +1818,8 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                     fixture_cases_executed: usize::from(wrong_count),
                     random_valid_cases_executed: if wrong_count { 0 } else { 1 },
                     random_rejected_cases: 0,
+                    exhaustive_valid_cases_executed: 0,
+                    exhaustive_rejected_cases: 0,
                     event_counts: BTreeMap::new(),
                     result_counts: ResultCounts {
                         ok: 1,
@@ -1808,6 +1831,7 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                     rng_algorithm: "CustomTestRng".to_owned(),
                     failure_code: None,
                     case_file: None,
+                    coverage: None,
                 };
                 write_json_atomic(&completion_json_path(art_dir, run_id).unwrap(), &comp).unwrap();
                 ok_capture("", "")
@@ -1843,6 +1867,8 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                     fixture_cases_executed: 0,
                     random_valid_cases_executed: 0,
                     random_rejected_cases: 0,
+                    exhaustive_valid_cases_executed: 0,
+                    exhaustive_rejected_cases: 0,
                     event_counts: BTreeMap::new(),
                     result_counts: ResultCounts::default(),
                     duration_ms: 1,
@@ -1850,6 +1876,7 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                     rng_algorithm: "CustomTestRng".to_owned(),
                     failure_code: None,
                     case_file: None,
+                    coverage: None,
                 };
                 write_json_atomic(&completion_json_path(art_dir, run_id).unwrap(), &comp).unwrap();
                 CommandCaptureResult {
@@ -1890,6 +1917,8 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                     fixture_cases_executed: 0,
                     random_valid_cases_executed: 0,
                     random_rejected_cases: 0,
+                    exhaustive_valid_cases_executed: 0,
+                    exhaustive_rejected_cases: 0,
                     event_counts: BTreeMap::new(),
                     result_counts: ResultCounts::default(),
                     duration_ms: 1,
@@ -1897,6 +1926,7 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
                     rng_algorithm: "CustomTestRng".to_owned(),
                     failure_code: None,
                     case_file: None,
+                    coverage: None,
                 };
                 write_json_atomic(&completion_json_path(art_dir, run_id).unwrap(), &comp).unwrap();
                 ok_capture("", "")
@@ -1995,6 +2025,111 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
         assert_eq!(
             outcome.report.diagnostics[0].code,
             "REPLAY_RECORD_WRITE_FAILED"
+        );
+    }
+
+    #[test]
+    fn replay_supports_exhaustive_stage_and_rejects_rejected_cases() {
+        let (_tmp, root, meta) = setup_synced_counter_project("p2-7-replay-exh");
+        let (target_id, ir_digest) = parse_meta(&meta);
+        let saved_path = root.join("target/lean-bridge/run-prev/case.json");
+        write_sample_case(
+            &saved_path,
+            target_id,
+            "prev",
+            ir_digest,
+            CaseStage::Exhaustive,
+            HarnessFailureCode::ResultTagMismatch,
+            None,
+            55,
+        );
+
+        // 1. Healthy exhaustive replay (exhaustive_valid == 1, rejected == 0) -> Exit 0
+        let runner = MockRunner::passing(target_id);
+        let td1 = target_id.to_owned();
+        let dg1 = ir_digest.to_owned();
+        *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+            let run_id = &envs["LEAN_BRIDGE_RUN_ID"];
+            let comp = CompletionRecord {
+                schema_version: RECORD_SCHEMA_VERSION,
+                target_id: td1.clone(),
+                run_id: run_id.clone(),
+                ir_digest: dg1.clone(),
+                exit_code: 0,
+                passed: true,
+                fixture_cases_executed: 0,
+                random_valid_cases_executed: 0,
+                random_rejected_cases: 0,
+                exhaustive_valid_cases_executed: 1,
+                exhaustive_rejected_cases: 0,
+                event_counts: BTreeMap::new(),
+                result_counts: ResultCounts {
+                    ok: 1,
+                    err: 0,
+                    panic: 0,
+                },
+                duration_ms: 1,
+                seed: 55,
+                rng_algorithm: "CustomTestRng".to_owned(),
+                failure_code: None,
+                case_file: None,
+                coverage: None,
+            };
+            write_json_atomic(&completion_json_path(art_dir, run_id).unwrap(), &comp).unwrap();
+            ok_capture("", "")
+        }));
+        let ok_out = run_replay_with_runner(
+            &ReplayOptions {
+                case_file: saved_path.clone(),
+                config_path: root.join("lean-bridge.toml"),
+                format: VerifyFormat::Human,
+            },
+            &runner,
+        );
+        assert_eq!(ok_out.exit_code, ExitCode::Success, "{}", ok_out.stdout);
+        assert!(ok_out.report.resolved);
+
+        // 2. Contradiction: exhaustive_rejected_cases != 0 on Exit 0 -> Exit 6
+        let td2 = target_id.to_owned();
+        let dg2 = ir_digest.to_owned();
+        *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+            let run_id = &envs["LEAN_BRIDGE_RUN_ID"];
+            let comp = CompletionRecord {
+                schema_version: RECORD_SCHEMA_VERSION,
+                target_id: td2.clone(),
+                run_id: run_id.clone(),
+                ir_digest: dg2.clone(),
+                exit_code: 0,
+                passed: true,
+                fixture_cases_executed: 0,
+                random_valid_cases_executed: 0,
+                random_rejected_cases: 0,
+                exhaustive_valid_cases_executed: 1,
+                exhaustive_rejected_cases: 1,
+                event_counts: BTreeMap::new(),
+                result_counts: ResultCounts::default(),
+                duration_ms: 1,
+                seed: 55,
+                rng_algorithm: "CustomTestRng".to_owned(),
+                failure_code: None,
+                case_file: None,
+                coverage: None,
+            };
+            write_json_atomic(&completion_json_path(art_dir, run_id).unwrap(), &comp).unwrap();
+            ok_capture("", "")
+        }));
+        let bad_out = run_replay_with_runner(
+            &ReplayOptions {
+                case_file: saved_path,
+                config_path: root.join("lean-bridge.toml"),
+                format: VerifyFormat::Json,
+            },
+            &runner,
+        );
+        assert_eq!(bad_out.exit_code, ExitCode::RuntimeOrIpcError);
+        assert_eq!(
+            bad_out.report.diagnostics[0].code,
+            "COMPLETION_INCONSISTENT"
         );
     }
 }

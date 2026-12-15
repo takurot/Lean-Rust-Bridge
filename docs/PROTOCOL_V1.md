@@ -134,3 +134,34 @@ If all four pass, the transition conforms (`ConformanceComparison::Match`).
   - Otherwise returns `OracleError::Timeout`.
 - **Poison & Reap**: Any fatal IPC, write, timeout, EOF, or protocol/self-consistency error kills and reaps the child process, joins the reader/stderr threads, captures bounded `stderr` after reaping, and marks the client `poisoned` so subsequent calls fail cleanly instead of reading a desynchronized stream.
 - **Graceful shutdown**: `OracleClient::shutdown()` closes `stdin`, polls `try_wait()` up to `min(config.timeout, 2s)`, and kills/reaps returning `ErrorKind::TimedOut` if the child fails to exit cleanly within the grace period.
+
+---
+
+## 7. Artifact Record Schemas (`completion.json`, `case.json`, `verify.json`)
+
+### 7.1 `CaseStage` (`case.json`)
+
+Counterexample records (`CounterexampleRecord.stage`) identify which verification phase triggered the failure:
+- `"fixtures"`: Regression fixtures loaded from `target.cases_file`.
+- `"proptest"`: Randomized property-based testing (`mode = "random"` or `mode = "auto"` fallback).
+- `"exhaustive"`: Streaming full-domain scan within `[generation.ranges]` (`mode = "exhaustive"` or `mode = "auto"` at/below `exhaustive_threshold`).
+
+### 7.2 `CompletionRecord` (`completion.json`) & `verify.json` `conformance`
+
+In addition to `fixture_cases_executed`, `random_valid_cases_executed`, and `random_rejected_cases`, `CompletionRecord` and `verify.json` (`conformance`) carry additive `#[serde(default)]` fields for exhaustive execution and coverage telemetry:
+
+- `exhaustive_valid_cases_executed` (`usize`): Valid `(state, event)` inputs verified in streaming exhaustive mode (`0` in `random` mode).
+- `exhaustive_rejected_cases` (`usize`): Pairs skipped during streaming exhaustive enumeration because `inv(state)` returned `false` (`0` in `random` mode).
+- `coverage` (`Option<CoverageReport>`): Computed on harness completion when `CoverageSpec` is present (`null` on early failure before the execution phase).
+  - `total_valid_cases_executed` (`usize`): Distinct valid `(state, event)` executions across random or exhaustive phases.
+  - `unique_states` (`usize`), `unique_inputs` (`usize`): Distinct pre-states and `(state, event)` pairs encountered among valid cases.
+  - `states`, `events`, `transitions`, `errors`, `boundaries` (`CoverageDimension`):
+    - `covered` (`usize`), `total` (`Option<String>`, `u128` decimal string; `null` when structurally unbounded or unknown pre-execution), `pct_bps` (`Option<u32>`, floor basis points `0..=10_000`), `pct_display` (`Option<String>`, e.g. `"100.00%"`).
+    - Boundary points evaluate extremal `min`/`max` per unsigned integer field in valid executed states (`total` is `null` if any valid state has no finite boundary sample or unbounded dimensions).
+  - `error_counts` (`BTreeMap<String, usize>`): Per-variant hit counts for `Result::Err` outputs observed from either the Rust implementation or Lean oracle.
+  - `domain_scope` (`DomainScope`):
+    - `requested_mode` (`"random" | "auto" | "exhaustive"`), `effective_mode` (`"random" | "exhaustive"`), `exhaustive_threshold` (`u64` canonical decimal string), `fallback_reason` (`Option<String>`).
+    - `configured_state_space`, `configured_event_space`, `configured_input_space`, `valid_state_space_in_domain`, `valid_input_space_in_domain` (`Option<String>`, exact `u128` decimal strings when finite & non-overflowing).
+    - `configured_ranges` (`BTreeMap<String, [String; 2]>`), `unbounded_fields` (`Vec<String>`).
+    - `exhaustive_within_configured_domain` (`bool`): `true` **only** when `effective_mode == "exhaustive"` AND verification completed cleanly (`Exit 0`).
+    - `scope_disclaimer` (`String`): Explicit reminder that percentages and `exhaustive_within_configured_domain` apply **only** to `[generation.ranges]` and that values outside configured bounds or `inv`-rejected states remain unverified.
