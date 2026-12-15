@@ -153,12 +153,12 @@ In addition to `fixture_cases_executed`, `random_valid_cases_executed`, and `ran
 - `exhaustive_valid_cases_executed` (`usize`): Valid `(state, event)` inputs verified in streaming exhaustive mode (`0` in `random` mode).
 - `exhaustive_rejected_cases` (`usize`): Pairs skipped during streaming exhaustive enumeration because `inv(state)` returned `false` (`0` in `random` mode).
 - `coverage` (`Option<CoverageReport>`): Computed on harness completion when `CoverageSpec` is present (`null` on early failure before the execution phase).
-  - `total_valid_cases_executed` (`usize`): Distinct valid `(state, event)` executions across random or exhaustive phases.
+  - `total_valid_cases_executed` (`usize`): Total valid `(state, event)` executions across fixture, random, and exhaustive phases (including duplicate random draws).
   - `unique_states` (`usize`), `unique_inputs` (`usize`): Distinct pre-states and `(state, event)` pairs encountered among valid cases.
   - `states`, `events`, `transitions`, `errors`, `boundaries` (`CoverageDimension`):
     - `covered` (`usize`), `total` (`Option<String>`, `u128` decimal string; `null` when structurally unbounded or unknown pre-execution), `pct_bps` (`Option<u32>`, floor basis points `0..=10_000`), `pct_display` (`Option<String>`, e.g. `"100.00%"`).
-    - Boundary points evaluate extremal `min`/`max` per unsigned integer field in valid executed states (`total` is `null` if any valid state has no finite boundary sample or unbounded dimensions).
-  - `error_counts` (`BTreeMap<String, usize>`): Per-variant hit counts for `Result::Err` outputs observed from either the Rust implementation or Lean oracle.
+    - Boundary points evaluate per-field boundary values within `[generation.ranges]` (`min`, `min+1`, `max-1`, `max`, canonical integer powers such as `{0, 1, 255, 256, 65535, 65536}` and JS safe-integer boundaries for `u64`, plus `true`/`false` for booleans; `total` is `null` if no finite boundary targets are configured).
+  - `error_counts` (`BTreeMap<String, usize>`): Per-variant hit counts for `Result::Err` outputs observed from the Rust implementation under test.
   - `domain_scope` (`DomainScope`):
     - `requested_mode` (`"random" | "auto" | "exhaustive"`), `effective_mode` (`"random" | "exhaustive"`), `exhaustive_threshold` (`u64` canonical decimal string), `fallback_reason` (`Option<String>`).
     - `configured_state_space`, `configured_event_space`, `configured_input_space`, `valid_state_space_in_domain`, `valid_input_space_in_domain` (`Option<String>`, exact `u128` decimal strings when finite & non-overflowing).

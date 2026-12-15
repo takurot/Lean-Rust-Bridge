@@ -203,6 +203,8 @@ struct RunCounters {
     exhaustive_valid_states_total: usize,
     exhaustive_valid_states_new: usize,
     exhaustive_valid_inputs_new: usize,
+    exhaustive_in_domain_states_new: usize,
+    exhaustive_in_domain_inputs_new: usize,
     exhaustive_scan_completed: bool,
     boundary_hits: BTreeSet<String>,
 }
@@ -286,6 +288,9 @@ impl RunCounters {
         }
         if !self.fixture_states.contains(can_state) {
             self.exhaustive_valid_states_new += 1;
+            if in_dom {
+                self.exhaustive_in_domain_states_new += 1;
+            }
         }
         in_dom
     }
@@ -297,9 +302,6 @@ impl RunCounters {
         can_state: &CanonicalValue,
         can_event: &CanonicalValue,
     ) {
-        if !state_in_dom {
-            return;
-        }
         let is_new = !state_seen_in_fixtures
             || !self
                 .fixture_inputs
@@ -307,6 +309,9 @@ impl RunCounters {
                 .any(|(fs, fe)| fs == can_state && fe == can_event);
         if is_new {
             self.exhaustive_valid_inputs_new += 1;
+            if state_in_dom {
+                self.exhaustive_in_domain_inputs_new += 1;
+            }
         }
     }
 
@@ -322,9 +327,10 @@ impl RunCounters {
             + self.exhaustive_valid_cases_executed;
         let unique_states = self.unique_states.len() + self.exhaustive_valid_states_new;
         let unique_inputs = self.unique_inputs.len() + self.exhaustive_valid_inputs_new;
-        let states_covered = self.in_domain_states_random.len() + self.exhaustive_valid_states_new;
+        let states_covered =
+            self.in_domain_states_random.len() + self.exhaustive_in_domain_states_new;
         let transitions_covered =
-            self.in_domain_inputs_random.len() + self.exhaustive_valid_inputs_new;
+            self.in_domain_inputs_random.len() + self.exhaustive_in_domain_inputs_new;
         let events_covered = spec
             .event_tags
             .iter()
@@ -2786,7 +2792,7 @@ mod tests {
         assert_eq!(cov_zero.states.pct_bps, None);
 
         // 6. Exhaustive bug detection -> Exit 3, CaseStage::Exhaustive, and clean replay
-        let mut cfg_bug = base_config(&tmp, "cov-exh-bug", valid_cases);
+        let mut cfg_bug = base_config(&tmp, "cov-exh-bug", valid_cases.clone());
         cfg_bug.coverage_spec = Some(counter_coverage_spec(
             VerificationMode::Exhaustive,
             20,
@@ -2797,7 +2803,7 @@ mod tests {
             &cfg_bug,
             &CounterCodec,
             &mut oracle,
-            empty_strat,
+            empty_strat.clone(),
             || Box::new((0u8..=3).map(|count| DomainState { count })),
             event_enum,
             |s, e| match e {
@@ -2833,5 +2839,27 @@ mod tests {
                 .exhaustive_valid_cases_executed,
             1
         );
+
+        // 7. Exhaustive mode with `state_schema: None` still tracks `unique_states`/`unique_inputs`
+        //    while keeping in-domain `states.covered` / `transitions.covered` symmetric (0).
+        let mut cfg_unbounded_exh = base_config(&tmp, "cov-exh-noschema", valid_cases);
+        let mut spec_noschema = counter_coverage_spec(VerificationMode::Exhaustive, 20, 0, 3);
+        spec_noschema.state_schema = None;
+        cfg_unbounded_exh.coverage_spec = Some(spec_noschema);
+        let rep_noschema = run_harness_with_enumerator(
+            &cfg_unbounded_exh,
+            &CounterCodec,
+            &mut oracle,
+            empty_strat,
+            || Box::new((0u8..=3).map(|count| DomainState { count })),
+            event_enum,
+            healthy_step,
+        );
+        assert_eq!(rep_noschema.exit_code, ExitCode::Success);
+        let cov_ns = rep_noschema.completion.unwrap().coverage.unwrap();
+        assert_eq!(cov_ns.unique_states, 4);
+        assert_eq!(cov_ns.unique_inputs, 8);
+        assert_eq!(cov_ns.states.covered, 0);
+        assert_eq!(cov_ns.transitions.covered, 0);
     }
 }

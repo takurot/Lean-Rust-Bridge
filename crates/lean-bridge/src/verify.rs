@@ -1046,14 +1046,6 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
     // Stage 5: Execute compiled conformance binary & reconcile results
     report.stages.conformance = StageStatus::Failed;
     report.failed_stage = Some("conformance".to_owned());
-    let envs = build_base_test_envs(&stage_cfg, &stage_aud, &run_id, effective_seed);
-    let test_run = runner.run_test_binary(
-        &test_exe,
-        &stage_cfg.loaded.base_dir,
-        &envs,
-        stage_cfg.loaded.config.verification.test_timeout_ms,
-    );
-
     let expected_cov_spec =
         match compute_coverage_spec(&stage_cfg.extracted.ir, &stage_cfg.loaded.config) {
             Ok(spec) => spec,
@@ -1086,7 +1078,10 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
                 column: None,
                 code: "EXHAUSTIVE_THRESHOLD_EXCEEDED".to_owned(),
                 reason,
-                hint: Some("lower `[generation.ranges]`, raise `exhaustive_threshold`, or set `mode = \"auto\"`".to_owned()),
+                hint: Some(
+                    "lower `[generation.ranges]`, raise `exhaustive_threshold`, or set `mode = \"auto\"`"
+                        .to_owned(),
+                ),
             });
             return finalize_verify(
                 opts,
@@ -1097,6 +1092,14 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
             );
         }
     };
+
+    let envs = build_base_test_envs(&stage_cfg, &stage_aud, &run_id, effective_seed);
+    let test_run = runner.run_test_binary(
+        &test_exe,
+        &stage_cfg.loaded.base_dir,
+        &envs,
+        stage_cfg.loaded.config.verification.test_timeout_ms,
+    );
 
     let final_exit = reconcile_stage5(
         opts,

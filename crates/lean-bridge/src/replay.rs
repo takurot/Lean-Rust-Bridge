@@ -991,11 +991,12 @@ fn render_human_report(report: &ReplayReport) -> String {
     if let Some(conf) = &report.conformance {
         let _ = writeln!(
             out,
-            "Replay conformance: fixtures={}, random_valid={}, exhaustive_valid={}, rejected={}, results={{ok:{}, err:{}, panic:{}}}",
+            "Replay conformance: fixtures={}, random_valid={}, random_rejected={}, exhaustive_valid={}, exhaustive_rejected={}, results={{ok:{}, err:{}, panic:{}}}",
             conf.fixture_cases_executed,
             conf.random_valid_cases_executed,
-            conf.exhaustive_valid_cases_executed,
             conf.random_rejected_cases,
+            conf.exhaustive_valid_cases_executed,
+            conf.exhaustive_rejected_cases,
             conf.result_counts.ok,
             conf.result_counts.err,
             conf.result_counts.panic
