@@ -978,6 +978,7 @@ serde = {{ version = "1", features = ["derive"] }}
         "name": "reject_max", "state": fixture_max, "event": {"tag": "Reject"},
         "expected": {"err": {"tag": "Code", "value": {"tag": "Some", "value": fixture_max["big"]}}}
     });
+    fs::create_dir_all(tmp.path().join("lean-bridge")).unwrap();
     fs::write(
         tmp.path().join("lean-bridge/cases.jsonl"),
         format!("{stay}\n{stay_max}\n{reject}\n"),
