@@ -832,3 +832,203 @@ end Spec
         Err(StrictJsonError::Schema(_))
     ));
 }
+
+#[test]
+fn e2e_signed_and_nested_options_verify_and_reject_invalid_wire_values() {
+    let _guard = LEAN_BUILD_MUTEX
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let cfg = r#"schema_version = 1
+
+[project]
+rust_manifest = "Cargo.toml"
+lean_dir = "spec"
+generated_tests_path = "tests/lean_bridge_generated.rs"
+
+[target]
+id = "Counter"
+source = "src/counter.rs"
+module = "counter"
+transition = "step"
+cases_file = "lean-bridge/cases.jsonl"
+
+[verification]
+proptest_cases = 64
+seed = 42
+"#;
+    let source = r#"/// @lean_bridge model
+#[derive(Debug, Clone)]
+pub struct State {
+    pub small: i8,
+    pub medium: i16,
+    pub large: i32,
+    pub big: i64,
+    pub nested: ::core::option::Option<Option<Detail>>,
+    pub raw: Option<u64>,
+}
+
+/// @lean_bridge model
+#[derive(Debug, Clone)]
+pub struct Detail {
+    pub signed: i64,
+}
+
+/// @lean_bridge model
+#[derive(Debug, Clone)]
+pub enum Event { Stay, Reject }
+
+/// @lean_bridge model
+#[derive(Debug, Clone)]
+pub enum Error { Code(Option<i64>) }
+
+/// @lean_bridge transition
+pub fn step(s: State, e: Event) -> Result<State, Error> {
+    match e {
+        Event::Stay => Ok(s),
+        Event::Reject => Err(Error::Code(Some(s.big))),
+    }
+}
+"#;
+    let (tmp, spec_dir, ir_digest) = setup_synced_project(
+        "signed-option-e2e",
+        "signed-option-e2e",
+        "src/counter.rs",
+        source,
+        cfg,
+        "Counter",
+    );
+
+    let models = r#"import Generated.Counter
+
+namespace Spec
+
+def initial : State :=
+  { small := 0, medium := 0, large := 0, big := 0, nested := none, raw := none }
+
+def inv (_ : State) : Bool := true
+
+def step : Step
+  | s, .Stay => .ok s
+  | s, .Reject => .error (.Code (some s.big))
+
+def post (s : State) (e : Event) (r : Except Error State) : Bool :=
+  match e, r with
+  | .Stay, .ok t => decide (t = s)
+  | .Reject, .error (.Code code) => decide (code = some s.big)
+  | _, _ => false
+
+end Spec
+"#;
+    let proofs = r#"import Generated.Goals
+
+namespace Spec
+
+theorem init_ok : InitGoal := by
+  rfl
+
+theorem step_ok : StepGoal := by
+  intro s e _hs
+  cases e <;> simp [step, inv, validResult, post]
+
+end Spec
+"#;
+    fs::write(spec_dir.join("Models/Counter.lean"), models).unwrap();
+    fs::write(spec_dir.join("Proofs/Counter.lean"), proofs).unwrap();
+
+    let runtime = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("lean-bridge-runtime");
+    fs::write(
+        tmp.path().join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "signed-option-e2e"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dev-dependencies]
+lean-bridge-runtime = {{ path = {runtime:?} }}
+proptest = "1"
+serde = {{ version = "1", features = ["derive"] }}
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(tmp.path().join("src/lib.rs"), "pub mod counter;\n").unwrap();
+    let cfg_path = tmp.path().join("lean-bridge.toml");
+    let fixture_min = serde_json::json!({
+        "small": "-128", "medium": "-32768", "large": "-2147483648", "big": "-9223372036854775808",
+        "nested": {"tag": "Some", "value": {"tag": "None"}}, "raw": {"tag": "None"}
+    });
+    let fixture_max = serde_json::json!({
+        "small": "127", "medium": "32767", "large": "2147483647", "big": "9223372036854775807",
+        "nested": {"tag": "Some", "value": {"tag": "Some", "value": {"signed": "-1"}}},
+        "raw": {"tag": "Some", "value": "18446744073709551615"}
+    });
+    let stay = serde_json::json!({
+        "name": "stay_min", "state": fixture_min, "event": {"tag": "Stay"}, "expected": {"ok": fixture_min}
+    });
+    let reject = serde_json::json!({
+        "name": "reject_max", "state": fixture_max, "event": {"tag": "Reject"},
+        "expected": {"err": {"tag": "Code", "value": {"tag": "Some", "value": fixture_max["big"]}}}
+    });
+    fs::write(
+        tmp.path().join("lean-bridge/cases.jsonl"),
+        format!("{stay}\n{reject}\n"),
+    )
+    .unwrap();
+
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(tmp.path())
+        .output()
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    let bin = env!("CARGO_BIN_EXE_lean-bridge");
+    let generated = Command::new(bin)
+        .args(["gen-tests", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert!(generated.status.success(), "{generated:?}");
+    let verified = Command::new(bin)
+        .args(["verify", "--format", "json", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        verified.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&verified.stdout),
+        String::from_utf8_lossy(&verified.stderr),
+    );
+
+    let oracle_bin = spec_dir.join(".lake/build/bin/oracle");
+    let handshake = serde_json::json!({
+        "v": 1, "id": 0, "op": "handshake", "target": "Counter", "ir_digest": ir_digest
+    });
+    for bad in [
+        serde_json::json!("9223372036854775808"),
+        serde_json::json!("-9223372036854775809"),
+        serde_json::json!("-0"),
+        serde_json::json!("+1"),
+        serde_json::json!("00"),
+        serde_json::json!(0),
+    ] {
+        let mut state = fixture_min.clone();
+        state["big"] = bad;
+        let request = serde_json::json!({"v": 1, "id": 1, "op": "validate", "state": state});
+        let (code, stdout, stderr) =
+            run_raw_oracle(&oracle_bin, &format!("{handshake}\n{request}\n"));
+        assert_eq!(code, Some(6), "{request}: {stdout}\n{stderr}");
+        assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
+    }
+}

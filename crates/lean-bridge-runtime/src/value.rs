@@ -17,6 +17,10 @@ pub enum CanonicalValue {
     U16(u16),
     U32(u32),
     U64(u64),
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
     Struct(BTreeMap<String, CanonicalValue>),
     Enum {
         tag: String,
@@ -25,7 +29,7 @@ pub enum CanonicalValue {
 }
 
 impl CanonicalValue {
-    /// Converts this value into a canonical `serde_json::Value` with string-encoded unsigned ints.
+    /// Converts this value into a canonical `serde_json::Value` with string-encoded integers.
     pub fn to_json_value(&self) -> serde_json::Value {
         match self {
             Self::Bool(b) => serde_json::Value::Bool(*b),
@@ -33,6 +37,10 @@ impl CanonicalValue {
             Self::U16(n) => serde_json::Value::String(n.to_string()),
             Self::U32(n) => serde_json::Value::String(n.to_string()),
             Self::U64(n) => serde_json::Value::String(n.to_string()),
+            Self::I8(n) => serde_json::Value::String(n.to_string()),
+            Self::I16(n) => serde_json::Value::String(n.to_string()),
+            Self::I32(n) => serde_json::Value::String(n.to_string()),
+            Self::I64(n) => serde_json::Value::String(n.to_string()),
             Self::Struct(fields) => {
                 let mut map = serde_json::Map::with_capacity(fields.len());
                 for (k, v) in fields {
@@ -60,6 +68,10 @@ impl Serialize for CanonicalValue {
             Self::U16(n) => serializer.serialize_str(&n.to_string()),
             Self::U32(n) => serializer.serialize_str(&n.to_string()),
             Self::U64(n) => serializer.serialize_str(&n.to_string()),
+            Self::I8(n) => serializer.serialize_str(&n.to_string()),
+            Self::I16(n) => serializer.serialize_str(&n.to_string()),
+            Self::I32(n) => serializer.serialize_str(&n.to_string()),
+            Self::I64(n) => serializer.serialize_str(&n.to_string()),
             Self::Struct(fields) => {
                 let mut map = serializer.serialize_map(Some(fields.len()))?;
                 for (k, v) in fields {
@@ -162,6 +174,30 @@ impl ToCanonicalValue for u32 {
 impl ToCanonicalValue for u64 {
     fn to_canonical_value(&self) -> CanonicalValue {
         CanonicalValue::U64(*self)
+    }
+}
+
+impl ToCanonicalValue for i8 {
+    fn to_canonical_value(&self) -> CanonicalValue {
+        CanonicalValue::I8(*self)
+    }
+}
+
+impl ToCanonicalValue for i16 {
+    fn to_canonical_value(&self) -> CanonicalValue {
+        CanonicalValue::I16(*self)
+    }
+}
+
+impl ToCanonicalValue for i32 {
+    fn to_canonical_value(&self) -> CanonicalValue {
+        CanonicalValue::I32(*self)
+    }
+}
+
+impl ToCanonicalValue for i64 {
+    fn to_canonical_value(&self) -> CanonicalValue {
+        CanonicalValue::I64(*self)
     }
 }
 

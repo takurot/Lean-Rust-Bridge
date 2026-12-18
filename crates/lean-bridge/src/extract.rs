@@ -450,7 +450,7 @@ pub fn extract_from_str(
         crate_name: ctx.crate_name.clone(),
         module_path: format!("{}::{}", ctx.crate_name, ctx.module),
         source_rel_path: norm_path,
-        mapping_rules: IrMappingRules::mvp_v1(),
+        mapping_rules: IrMappingRules::for_types(&ir_types),
         types: ir_types,
         transition: ir_transition
             .expect("validated transition must exist when diagnostics are empty"),
@@ -1108,7 +1108,9 @@ fn scan_nested_items_and_macros(path: &str, items: &[Item], diags: &mut Vec<Extr
 fn collect_file_symbols(items: &[Item]) -> FileSymbols {
     let mut type_aliases = HashSet::new();
     let mut shadowed_std = HashSet::new();
-    let shadowable = ["Result", "bool", "u8", "u16", "u32", "u64"];
+    let shadowable = [
+        "Result", "Option", "bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64",
+    ];
 
     for item in items {
         match item {
@@ -1145,6 +1147,14 @@ fn collect_file_symbols(items: &[Item]) -> FileSymbols {
     }
 }
 
+fn std_generic_module(name: &str) -> Option<&'static str> {
+    match name {
+        "Result" => Some("result"),
+        "Option" => Some("option"),
+        _ => None,
+    }
+}
+
 fn collect_shadowed_use(
     tree: &UseTree,
     prefix: &mut Vec<String>,
@@ -1158,9 +1168,9 @@ fn collect_shadowed_use(
         }
         UseTree::Name(n) => {
             let name = n.ident.to_string();
-            if name == "Result" {
-                let is_std = prefix.as_slice() == ["std", "result"]
-                    || prefix.as_slice() == ["core", "result"];
+            if let Some(module) = std_generic_module(&name) {
+                let is_std =
+                    prefix.as_slice() == ["std", module] || prefix.as_slice() == ["core", module];
                 if !is_std {
                     shadowed_std.insert(name);
                 }
@@ -1168,10 +1178,10 @@ fn collect_shadowed_use(
         }
         UseTree::Rename(r) => {
             let alias = r.rename.to_string();
-            if alias == "Result" {
-                let is_std = (prefix.as_slice() == ["std", "result"]
-                    || prefix.as_slice() == ["core", "result"])
-                    && r.ident == "Result";
+            if let Some(module) = std_generic_module(&alias) {
+                let is_std = (prefix.as_slice() == ["std", module]
+                    || prefix.as_slice() == ["core", module])
+                    && r.ident == alias;
                 if !is_std {
                     shadowed_std.insert(alias);
                 }
@@ -1636,7 +1646,7 @@ fn resolve_field_or_payload_type(
             path,
             Some(ty.span()),
             "UNSUPPORTED_TYPE",
-            "only plain named primitives (`bool`, `u8`..`u64`) and registered models are supported",
+            "expected a supported primitive, `Option<T>`, or registered model",
             "replace references, tuples, slices, or arrays with supported MVP types",
         ));
         return None;
@@ -1649,6 +1659,60 @@ fn resolve_field_or_payload_type(
             "NESTED_RESULT",
             "`Result<T, E>` is only supported as the top-level return type of the transition function",
             "move `Result` to the transition return type only",
+        ));
+        return None;
+    }
+
+    let segments = tp
+        .path
+        .segments
+        .iter()
+        .map(|segment| segment.ident.to_string())
+        .collect::<Vec<_>>();
+    let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
+    let unqualified_option = segments == ["Option"] && tp.path.leading_colon.is_none();
+    let qualified_option = matches!(segments.as_slice(), ["std" | "core", "option", "Option"]);
+    if tp.qself.is_none()
+        && (unqualified_option || qualified_option)
+        && tp
+            .path
+            .segments
+            .iter()
+            .rev()
+            .skip(1)
+            .all(|segment| matches!(segment.arguments, PathArguments::None))
+    {
+        if unqualified_option && symbols.shadowed_std.contains("Option") {
+            diags.push(make_diag(
+                path,
+                Some(ty.span()),
+                "SHADOWED_STD_TYPE",
+                "standard type `Option` is shadowed by a local declaration in this file",
+                "refer to `::core::option::Option` or rename the local declaration",
+            ));
+            return None;
+        }
+        let last = tp.path.segments.last().expect("Option path has a segment");
+        if let PathArguments::AngleBracketed(args) = &last.arguments {
+            if args.args.len() == 1 {
+                if let Some(GenericArgument::Type(inner)) = args.args.first() {
+                    return resolve_field_or_payload_type(
+                        path,
+                        inner,
+                        model_indices,
+                        symbols,
+                        diags,
+                    )
+                    .map(|inner| IrTypeRef::Option(Box::new(inner)));
+                }
+            }
+        }
+        diags.push(make_diag(
+            path,
+            Some(ty.span()),
+            "UNSUPPORTED_TYPE",
+            "`Option` requires exactly one supported type argument",
+            "write `Option<T>` with a supported field or payload type",
         ));
         return None;
     }
@@ -1717,7 +1781,7 @@ fn resolve_field_or_payload_type(
             Some(ident.span()),
             "UNSUPPORTED_TYPE",
             format!("type `{name}` is not supported in MVP"),
-            "use `bool`, `u8`, `u16`, `u32`, `u64`, or a registered `@lean_bridge model`",
+            "use `bool`, a supported integer, `Option<T>`, or a registered `@lean_bridge model`",
         ));
         return None;
     }
@@ -1736,9 +1800,13 @@ fn parse_primitive(name: &str) -> Option<IrPrimitive> {
     match name {
         "bool" => Some(IrPrimitive::Bool),
         "u8" => Some(IrPrimitive::U8),
+        "i8" => Some(IrPrimitive::I8),
         "u16" => Some(IrPrimitive::U16),
+        "i16" => Some(IrPrimitive::I16),
         "u32" => Some(IrPrimitive::U32),
+        "i32" => Some(IrPrimitive::I32),
         "u64" => Some(IrPrimitive::U64),
+        "i64" => Some(IrPrimitive::I64),
         _ => None,
     }
 }
@@ -1748,10 +1816,6 @@ fn is_known_unsupported_std_type(name: &str) -> bool {
         name,
         "usize"
             | "isize"
-            | "i8"
-            | "i16"
-            | "i32"
-            | "i64"
             | "i128"
             | "u128"
             | "f32"
@@ -1759,7 +1823,6 @@ fn is_known_unsupported_std_type(name: &str) -> bool {
             | "char"
             | "str"
             | "String"
-            | "Option"
             | "Vec"
             | "Box"
             | "Rc"
@@ -1794,6 +1857,16 @@ fn validate_transition_signature(
                     p.rust_name()
                 ),
                 "pass a `@lean_bridge model` struct or enum as the first parameter",
+            ));
+            None
+        }
+        Some(IrTypeRef::Option(_)) => {
+            diags.push(make_diag(
+                path,
+                Some(trans.arg1.span()),
+                "INVALID_ROLE_TYPE",
+                "transition role cannot use `Option` directly",
+                "pass a registered model as the first parameter",
             ));
             None
         }
@@ -1835,6 +1908,16 @@ fn validate_transition_signature(
             ));
             None
         }
+        Some(IrTypeRef::Option(_)) => {
+            diags.push(make_diag(
+                path,
+                Some(trans.arg2.span()),
+                "INVALID_EVENT_TYPE",
+                "transition role cannot use `Option` directly",
+                "pass a registered enum model as the second parameter",
+            ));
+            None
+        }
         None => None,
     };
 
@@ -1869,6 +1952,16 @@ fn validate_transition_signature(
                     p.rust_name()
                 ),
                 "use a `@lean_bridge model` enum or struct for the error type",
+            ));
+            None
+        }
+        Some(IrTypeRef::Option(_)) => {
+            diags.push(make_diag(
+                path,
+                Some(err_ty.span()),
+                "INVALID_ROLE_TYPE",
+                "transition role cannot use `Option` directly",
+                "use a registered model for the error type",
             ));
             None
         }
@@ -2033,23 +2126,7 @@ fn detect_cycles(
 ) {
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     for t in ir_types {
-        let mut deps = Vec::new();
-        match &t.kind {
-            IrTypeKind::Struct { fields } => {
-                for f in fields {
-                    if let IrTypeRef::Model(m) = &f.ty {
-                        deps.push(m.as_str());
-                    }
-                }
-            }
-            IrTypeKind::Enum { variants } => {
-                for v in variants {
-                    if let Some(IrTypeRef::Model(m)) = &v.payload {
-                        deps.push(m.as_str());
-                    }
-                }
-            }
-        }
+        let deps = t.type_refs().filter_map(IrTypeRef::model_name).collect();
         adj.insert(t.name.as_str(), deps);
     }
 

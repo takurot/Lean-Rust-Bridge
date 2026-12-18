@@ -86,12 +86,27 @@ pub enum DomainSchema {
         max: u64,
         boundaries: Vec<u64>,
     },
+    Int {
+        min: i64,
+        max: i64,
+        boundaries: Vec<i64>,
+    },
     Struct {
         fields: Vec<(String, DomainSchema)>,
     },
     Enum {
         variants: Vec<(String, Option<DomainSchema>)>,
     },
+}
+
+fn signed_value(value: &CanonicalValue) -> Option<i64> {
+    match value {
+        CanonicalValue::I8(n) => Some(i64::from(*n)),
+        CanonicalValue::I16(n) => Some(i64::from(*n)),
+        CanonicalValue::I32(n) => Some(i64::from(*n)),
+        CanonicalValue::I64(n) => Some(*n),
+        _ => None,
+    }
 }
 
 impl DomainSchema {
@@ -109,6 +124,9 @@ impl DomainSchema {
                 (*min..=*max).contains(&u64::from(*n))
             }
             (Self::Uint { min, max, .. }, CanonicalValue::U64(n)) => (*min..=*max).contains(n),
+            (Self::Int { min, max, .. }, value) => {
+                signed_value(value).is_some_and(|n| (*min..=*max).contains(&n))
+            }
             (Self::Struct { fields }, CanonicalValue::Struct(map)) => {
                 fields.len() == map.len()
                     && fields
@@ -134,6 +152,7 @@ impl DomainSchema {
         match self {
             Self::Bool => 2,
             Self::Uint { boundaries, .. } => boundaries.len(),
+            Self::Int { boundaries, .. } => boundaries.len(),
             Self::Struct { fields } => fields.iter().map(|(_, s)| s.total_boundary_targets()).sum(),
             Self::Enum { variants } => variants
                 .iter()
@@ -173,6 +192,11 @@ impl DomainSchema {
             }
             (Self::Uint { boundaries, .. }, CanonicalValue::U64(n)) => {
                 if boundaries.contains(n) {
+                    hits.insert(format!("{path}={n}"));
+                }
+            }
+            (Self::Int { boundaries, .. }, value) => {
+                if let Some(n) = signed_value(value).filter(|n| boundaries.contains(n)) {
                     hits.insert(format!("{path}={n}"));
                 }
             }

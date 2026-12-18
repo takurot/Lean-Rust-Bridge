@@ -28,6 +28,14 @@ Every line received from the oracle MUST satisfy all checks in
 3. **No duplicate object keys** at any nesting depth (checked prior to `serde` struct decoding).
 4. **No unknown fields**: all protocol frames and `Wire*` decoders reject unknown object keys.
 
+Signed model fields and payloads use JSON strings matching `0` or `-?[1-9][0-9]*`.
+The decoder checks the declared integer width before constructing the value.
+For example, an `i64` accepts `"-9223372036854775808"` and rejects `"-0"`, `"+1"`, and `"9223372036854775808"`.
+
+`Option<T>` uses `{"tag":"None"}` or `{"tag":"Some","value":...}`.
+The `Some` value uses the codec for `T`, including when `T` is itself an option.
+An option field must be present, and JSON null is not an option encoding.
+
 ---
 
 ## 3. Envelope, Versioning, and Request IDs

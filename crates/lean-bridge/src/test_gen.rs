@@ -328,6 +328,35 @@ fn build_type_domain(
 ) -> (DomainSchema, Option<u128>) {
     match ty_ref {
         IrTypeRef::Primitive(IrPrimitive::Bool) => (DomainSchema::Bool, Some(2)),
+        IrTypeRef::Option(inner) => {
+            let (schema, count) = build_type_domain(
+                inner,
+                None,
+                &format!("{path}::Some"),
+                type_map,
+                ranges,
+                unbounded_out,
+            );
+            (
+                DomainSchema::Enum {
+                    variants: vec![("None".to_owned(), None), ("Some".to_owned(), Some(schema))],
+                },
+                opt_checked_add(count, Some(1)),
+            )
+        }
+        IrTypeRef::Primitive(prim) if prim.signed_bounds().is_some() => {
+            let (min, max) = prim.signed_bounds().expect("signed primitive");
+            unbounded_out.push(path.to_owned());
+            let card = (i128::from(max) - i128::from(min) + 1).cast_unsigned();
+            (
+                DomainSchema::Int {
+                    min,
+                    max,
+                    boundaries: signed_boundaries(min, max).to_vec(),
+                },
+                Some(card),
+            )
+        }
         IrTypeRef::Primitive(prim) => {
             let max_allowed = prim.max_uint_value().expect("uint primitive");
             let (min, max) = match custom_range {
@@ -507,17 +536,11 @@ fn topological_sort_types(types: &[IrTypeDef]) -> Result<Vec<&IrTypeDef>, TestGe
 
     for (u, ty) in types.iter().enumerate() {
         let mut deps = BTreeSet::new();
-        let refs: Vec<&IrTypeRef> = match &ty.kind {
-            IrTypeKind::Struct { fields } => fields.iter().map(|f| &f.ty).collect(),
-            IrTypeKind::Enum { variants } => {
-                variants.iter().filter_map(|v| v.payload.as_ref()).collect()
-            }
-        };
-        for ty_ref in refs {
-            if let IrTypeRef::Model(dep_name) = ty_ref {
+        for ty_ref in ty.type_refs() {
+            if let Some(dep_name) = ty_ref.model_name() {
                 let &dep_idx = name_to_idx
-                    .get(dep_name.as_str())
-                    .ok_or_else(|| TestGenError::UnknownModelReference(dep_name.clone()))?;
+                    .get(dep_name)
+                    .ok_or_else(|| TestGenError::UnknownModelReference(dep_name.to_owned()))?;
                 if dep_idx == u {
                     return Err(TestGenError::CyclicTypes(ty.name.clone()));
                 }
@@ -736,17 +759,65 @@ fn render_wire_codecs(
 fn render_wire_field_type(ty_ref: &IrTypeRef) -> String {
     match ty_ref {
         IrTypeRef::Primitive(p) => format!("::std::primitive::{}", p.rust_name()),
+        IrTypeRef::Option(inner) => format!(
+            "::lean_bridge_runtime::strict_json::WireOption<{}>",
+            render_nested_wire_field_type(inner)
+        ),
         IrTypeRef::Model(name) => format!("__LbWire_{name}"),
     }
 }
 
-fn render_uint_serde_mod(prim: IrPrimitive) -> Option<&'static str> {
+fn render_nested_wire_field_type(ty_ref: &IrTypeRef) -> String {
+    let field = render_wire_field_type(ty_ref);
+    match ty_ref {
+        IrTypeRef::Primitive(p) if *p != IrPrimitive::Bool => {
+            format!("::lean_bridge_runtime::strict_json::WireDecimal<{field}>")
+        }
+        _ => field,
+    }
+}
+
+fn render_encode_option(inner: &IrTypeRef, input: &str) -> String {
+    let value = match inner {
+        IrTypeRef::Primitive(IrPrimitive::Bool) => "*__lb_item".to_owned(),
+        IrTypeRef::Primitive(_) => {
+            "::lean_bridge_runtime::strict_json::WireDecimal(*__lb_item)".to_owned()
+        }
+        IrTypeRef::Model(name) => format!("__lb_encode_{name}(__lb_item)"),
+        IrTypeRef::Option(sub) => render_encode_option(sub, "__lb_item"),
+    };
+    format!("::lean_bridge_runtime::strict_json::WireOption(({input}).as_ref().map(|__lb_item| {value}))")
+}
+
+fn render_decode_option(inner: &IrTypeRef, input: &str) -> String {
+    match inner {
+        IrTypeRef::Primitive(IrPrimitive::Bool) => format!("({input}).0"),
+        IrTypeRef::Primitive(_) => format!("({input}).0.as_ref().map(|__lb_item| __lb_item.0)"),
+        IrTypeRef::Model(name) => {
+            format!("({input}).0.as_ref().map(__lb_decode_{name}).transpose()?")
+        }
+        IrTypeRef::Option(sub) if sub.model_name().is_some() => {
+            let value = render_decode_option(sub, "__lb_item");
+            format!("({input}).0.as_ref().map(|__lb_item| -> ::std::result::Result<_, ::std::string::String> {{ ::std::result::Result::Ok({value}) }}).transpose()?")
+        }
+        IrTypeRef::Option(sub) => {
+            let value = render_decode_option(sub, "__lb_item");
+            format!("({input}).0.as_ref().map(|__lb_item| {value})")
+        }
+    }
+}
+
+fn render_decimal_serde_mod(prim: IrPrimitive) -> Option<&'static str> {
     match prim {
         IrPrimitive::Bool => None,
         IrPrimitive::U8 => Some("::lean_bridge_runtime::strict_json::u8_str"),
+        IrPrimitive::I8 => Some("::lean_bridge_runtime::strict_json::i8_str"),
         IrPrimitive::U16 => Some("::lean_bridge_runtime::strict_json::u16_str"),
+        IrPrimitive::I16 => Some("::lean_bridge_runtime::strict_json::i16_str"),
         IrPrimitive::U32 => Some("::lean_bridge_runtime::strict_json::u32_str"),
+        IrPrimitive::I32 => Some("::lean_bridge_runtime::strict_json::i32_str"),
         IrPrimitive::U64 => Some("::lean_bridge_runtime::strict_json::u64_str"),
+        IrPrimitive::I64 => Some("::lean_bridge_runtime::strict_json::i64_str"),
     }
 }
 
@@ -764,7 +835,7 @@ fn render_struct_wire_type(
     let _ = writeln!(out, "struct {wire_name} {{");
     for field in fields {
         if let IrTypeRef::Primitive(prim) = field.ty {
-            if let Some(serde_mod) = render_uint_serde_mod(prim) {
+            if let Some(serde_mod) = render_decimal_serde_mod(prim) {
                 let _ = writeln!(out, "    #[serde(with = \"{serde_mod}\")]");
             }
         }
@@ -808,6 +879,10 @@ fn render_struct_wire_type(
             IrTypeRef::Primitive(_) => {
                 let _ = writeln!(out, "        {name}: __lb_v.{name},", name = field.name);
             }
+            IrTypeRef::Option(inner) => {
+                let expr = render_encode_option(inner, &format!("&__lb_v.{}", field.name));
+                let _ = writeln!(out, "        {}: {expr},", field.name);
+            }
             IrTypeRef::Model(dep) => {
                 let _ = writeln!(
                     out,
@@ -830,6 +905,10 @@ fn render_struct_wire_type(
         match &field.ty {
             IrTypeRef::Primitive(_) => {
                 let _ = writeln!(out, "        {name}: __lb_w.{name},", name = field.name);
+            }
+            IrTypeRef::Option(inner) => {
+                let expr = render_decode_option(inner, &format!("&__lb_w.{}", field.name));
+                let _ = writeln!(out, "        {}: {expr},", field.name);
             }
             IrTypeRef::Model(dep) => {
                 let _ = writeln!(
@@ -900,7 +979,7 @@ fn render_enum_wire_type(
                 );
             }
             Some(IrTypeRef::Primitive(prim)) => {
-                let serde_mod = render_uint_serde_mod(*prim).expect("non-bool primitive");
+                let serde_mod = render_decimal_serde_mod(*prim).expect("non-bool primitive");
                 let _ = writeln!(
                     out,
                     "            Self::__LbV{idx}(__lb_p) => {{\n                struct __LbSerUint<'a>(&'a ::std::primitive::{});\n                impl ::serde::Serialize for __LbSerUint<'_> {{\n                    fn serialize<S2: ::serde::Serializer>(&self, s2: S2) -> ::std::result::Result<S2::Ok, S2::Error> {{ {serde_mod}::serialize(self.0, s2) }}\n                }}\n                ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: __LbSerUint(__lb_p) }}, __lb_ser)\n            }}",
@@ -908,7 +987,7 @@ fn render_enum_wire_type(
                     variant.name
                 );
             }
-            Some(IrTypeRef::Model(_)) => {
+            Some(IrTypeRef::Model(_) | IrTypeRef::Option(_)) => {
                 let _ = writeln!(
                     out,
                     "            Self::__LbV{idx}(__lb_p) => ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: __lb_p }}, __lb_ser),",
@@ -940,13 +1019,10 @@ fn render_enum_wire_type(
                 );
             }
             Some(IrTypeRef::Primitive(prim)) if *prim != IrPrimitive::Bool => {
-                let parse_fn = match prim {
-                    IrPrimitive::U8 => "::lean_bridge_runtime::strict_json::parse_u8_str",
-                    IrPrimitive::U16 => "::lean_bridge_runtime::strict_json::parse_u16_str",
-                    IrPrimitive::U32 => "::lean_bridge_runtime::strict_json::parse_u32_str",
-                    IrPrimitive::U64 => "::lean_bridge_runtime::strict_json::parse_u64_str",
-                    IrPrimitive::Bool => unreachable!(),
-                };
+                let parse_fn = format!(
+                    "::lean_bridge_runtime::strict_json::parse_{}_str",
+                    prim.rust_name()
+                );
                 out.push_str(
                     "                let (_, __lb_raw) = __lb_w.expect_payload::<::std::string::String>().map_err(::serde::de::Error::custom)?;\n",
                 );
@@ -1031,6 +1107,14 @@ fn render_enum_wire_type(
                     variant.name
                 );
             }
+            Some(IrTypeRef::Option(inner)) => {
+                let expr = render_encode_option(inner, "__lb_p");
+                let _ = writeln!(
+                    out,
+                    "        {domain_path}::{}(__lb_p) => {wire_name}::__LbV{idx}({expr}),",
+                    variant.name
+                );
+            }
             Some(IrTypeRef::Model(dep)) => {
                 let _ = writeln!(
                     out,
@@ -1064,6 +1148,10 @@ fn render_enum_wire_type(
                     "        {wire_name}::__LbV{idx}(__lb_p) => ::std::result::Result::Ok({domain_path}::{}(*__lb_p)),",
                     variant.name
                 );
+            }
+            Some(IrTypeRef::Option(inner)) => {
+                let expr = render_decode_option(inner, "__lb_p");
+                let _ = writeln!(out, "        {wire_name}::__LbV{idx}(__lb_p) => ::std::result::Result::Ok({domain_path}::{}({expr})),", variant.name);
             }
             Some(IrTypeRef::Model(dep)) => {
                 let _ = writeln!(
@@ -1171,6 +1259,10 @@ fn render_variant_strategy(enum_name: &str, variant: &crate::ir::IrEnumVariant) 
 fn render_type_ref_strategy(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>) -> String {
     match ty_ref {
         IrTypeRef::Primitive(prim) => render_primitive_strategy(*prim, custom_range),
+        IrTypeRef::Option(inner) => format!(
+            "::proptest::strategy::Strategy::boxed(::proptest::option::of({}))",
+            render_type_ref_strategy(inner, None)
+        ),
         IrTypeRef::Model(name) => format!("__lb_strategy_{name}()"),
     }
 }
@@ -1181,6 +1273,17 @@ fn render_primitive_strategy(prim: IrPrimitive, custom_range: Option<RangeSpec>)
     }
 
     let suffix = prim.rust_name();
+    if let Some((min, max)) = prim.signed_bounds() {
+        let boundaries = signed_boundaries(min, max)
+            .iter()
+            .map(|n| format!("{n}{suffix}"))
+            .collect::<Vec<_>>();
+        return render_weighted_integer_strategy(
+            &format!("::proptest::num::{suffix}::ANY"),
+            &boundaries,
+        );
+    }
+
     let max_allowed = prim.max_uint_value().expect("integer primitive");
     let (min, max) = match custom_range {
         Some(r) => (r.min, r.max),
@@ -1195,19 +1298,28 @@ fn render_primitive_strategy(prim: IrPrimitive, custom_range: Option<RangeSpec>)
 
     let boundaries = collect_uint_boundaries(prim, min, max);
     let boundary_lits: Vec<String> = boundaries.iter().map(|b| format!("{b}{suffix}")).collect();
+    let uniform_strat = if min == 0 && max == max_allowed {
+        format!("::proptest::num::{suffix}::ANY")
+    } else {
+        format!("{min}{suffix}..={max}{suffix}")
+    };
+    render_weighted_integer_strategy(&uniform_strat, &boundary_lits)
+}
+
+fn render_weighted_integer_strategy(uniform: &str, boundaries: &[String]) -> String {
     let boundary_strat = format!(
         "::proptest::strategy::Strategy::boxed(::proptest::sample::select(::std::vec![{}]))",
-        boundary_lits.join(", ")
+        boundaries.join(", ")
     );
-    let uniform_strat = if min == 0 && max == max_allowed {
-        format!("::proptest::strategy::Strategy::boxed(::proptest::num::{suffix}::ANY)")
-    } else {
-        format!("::proptest::strategy::Strategy::boxed({min}{suffix}..={max}{suffix})")
-    };
+    let uniform_strat = format!("::proptest::strategy::Strategy::boxed({uniform})");
 
     format!(
         "::proptest::strategy::Strategy::boxed(::proptest::strategy::Union::new_weighted(::std::vec![(3u32, {uniform_strat}), (1u32, {boundary_strat})]))"
     )
+}
+
+fn signed_boundaries(min: i64, max: i64) -> [i64; 7] {
+    [min, min + 1, -1, 0, 1, max - 1, max]
 }
 
 fn collect_uint_boundaries(prim: IrPrimitive, min: u64, max: u64) -> Vec<u64> {
@@ -1282,22 +1394,7 @@ fn collect_reachable_types<'a>(
             continue;
         }
         if let Some(ty) = type_map.get(name) {
-            match &ty.kind {
-                IrTypeKind::Struct { fields } => {
-                    for f in fields {
-                        if let IrTypeRef::Model(dep) = &f.ty {
-                            stack.push(dep.as_str());
-                        }
-                    }
-                }
-                IrTypeKind::Enum { variants } => {
-                    for v in variants {
-                        if let Some(IrTypeRef::Model(dep)) = &v.payload {
-                            stack.push(dep.as_str());
-                        }
-                    }
-                }
-            }
+            stack.extend(ty.type_refs().filter_map(IrTypeRef::model_name));
         }
     }
     visited
@@ -1364,6 +1461,14 @@ fn render_type_ref_enum_expr(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>
     match ty_ref {
         IrTypeRef::Primitive(IrPrimitive::Bool) => {
             "::std::boxed::Box::new([false, true].into_iter())".to_owned()
+        }
+        IrTypeRef::Option(inner) => {
+            let inner = render_type_ref_enum_expr(inner, None);
+            format!("::std::boxed::Box::new(::std::iter::once(::std::option::Option::None).chain({inner}.map(::std::option::Option::Some)))")
+        }
+        IrTypeRef::Primitive(prim) if prim.signed_bounds().is_some() => {
+            let suffix = prim.rust_name();
+            format!("::std::boxed::Box::new(::std::primitive::{suffix}::MIN..=::std::primitive::{suffix}::MAX)")
         }
         IrTypeRef::Primitive(prim) => {
             let suffix = prim.rust_name();
@@ -1497,6 +1602,17 @@ fn render_domain_schema_expr(schema: &DomainSchema) -> String {
             format!(
                 "::lean_bridge_runtime::coverage::DomainSchema::Uint {{ min: {min}u64, max: {max}u64, boundaries: ::std::vec![{}] }}",
                 b_lits.join(", ")
+            )
+        }
+        DomainSchema::Int {
+            min,
+            max,
+            boundaries,
+        } => {
+            let boundaries: Vec<String> = boundaries.iter().map(|n| format!("{n}i64")).collect();
+            format!(
+                "::lean_bridge_runtime::coverage::DomainSchema::Int {{ min: {min}i64, max: {max}i64, boundaries: ::std::vec![{}] }}",
+                boundaries.join(", ")
             )
         }
         DomainSchema::Struct { fields } => {

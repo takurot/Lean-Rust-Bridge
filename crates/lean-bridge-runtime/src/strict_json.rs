@@ -1,6 +1,9 @@
-//! Strict JSON validation and canonical unsigned integer parsing.
+//! Strict JSON validation and canonical integer parsing.
 
+use crate::protocol::{WireEnum, WirePayloadEnum, WireUnitEnum};
+use crate::value::{CanonicalValue, ToCanonicalValue};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashSet;
 use std::str::FromStr;
 use thiserror::Error;
@@ -30,6 +33,9 @@ pub enum StrictJsonError {
         ty: &'static str,
         reason: String,
     },
+    /// Signed integer string violated canonical base-10 rules or bit-width bounds.
+    #[error("invalid canonical signed integer string '{value}' for {ty}")]
+    InvalidInt { value: String, ty: &'static str },
 }
 
 /// Validates JSON strictly without deserializing into a target Rust type.
@@ -43,7 +49,7 @@ pub fn parse_strict<T: DeserializeOwned>(input: &str) -> Result<T, StrictJsonErr
     serde_json::from_str::<T>(input).map_err(|e| StrictJsonError::Schema(e.to_string()))
 }
 
-macro_rules! define_uint_serde_mod {
+macro_rules! define_decimal_serde_mod {
     ($mod_name:ident, $ty:ty, $parse_fn:ident, $ty_name:literal) => {
         /// Serde helper (`#[serde(with = "...")]`) enforcing canonical decimal string encoding.
         pub mod $mod_name {
@@ -58,17 +64,13 @@ macro_rules! define_uint_serde_mod {
             pub fn deserialize<'de, D: Deserializer<'de>>(
                 deserializer: D,
             ) -> Result<$ty, D::Error> {
-                struct CanonicalUintVisitor;
+                struct CanonicalDecimalVisitor;
 
-                impl<'de> de::Visitor<'de> for CanonicalUintVisitor {
+                impl<'de> de::Visitor<'de> for CanonicalDecimalVisitor {
                     type Value = $ty;
 
                     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                        write!(
-                            f,
-                            "a canonical unsigned base-10 string representing {}",
-                            $ty_name
-                        )
+                        write!(f, "a canonical base-10 string representing {}", $ty_name)
                     }
 
                     fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
@@ -76,16 +78,16 @@ macro_rules! define_uint_serde_mod {
                     }
                 }
 
-                deserializer.deserialize_str(CanonicalUintVisitor)
+                deserializer.deserialize_str(CanonicalDecimalVisitor)
             }
         }
     };
 }
 
-define_uint_serde_mod!(u8_str, u8, parse_u8_str, "u8");
-define_uint_serde_mod!(u16_str, u16, parse_u16_str, "u16");
-define_uint_serde_mod!(u32_str, u32, parse_u32_str, "u32");
-define_uint_serde_mod!(u64_str, u64, parse_u64_str, "u64");
+define_decimal_serde_mod!(u8_str, u8, parse_u8_str, "u8");
+define_decimal_serde_mod!(u16_str, u16, parse_u16_str, "u16");
+define_decimal_serde_mod!(u32_str, u32, parse_u32_str, "u32");
+define_decimal_serde_mod!(u64_str, u64, parse_u64_str, "u64");
 
 /// Validates canonical unsigned base-10 representation (`"0"` or `[1-9][0-9]*`) and parses `u8`.
 pub fn parse_u8_str(s: &str) -> Result<u8, StrictJsonError> {
@@ -105,6 +107,118 @@ pub fn parse_u32_str(s: &str) -> Result<u32, StrictJsonError> {
 /// Validates canonical unsigned base-10 representation and parses `u64`.
 pub fn parse_u64_str(s: &str) -> Result<u64, StrictJsonError> {
     parse_canonical_uint(s, "u64")
+}
+
+fn parse_canonical_int<T: FromStr>(s: &str, ty: &'static str) -> Result<T, StrictJsonError> {
+    let magnitude = s.strip_prefix('-').unwrap_or(s);
+    let invalid = || StrictJsonError::InvalidInt {
+        value: s.to_owned(),
+        ty,
+    };
+    if magnitude.is_empty()
+        || !magnitude.bytes().all(|b| b.is_ascii_digit())
+        || (magnitude.starts_with('0') && s != "0")
+    {
+        return Err(invalid());
+    }
+    s.parse().map_err(|_| invalid())
+}
+
+macro_rules! define_signed_codec {
+    ($mod_name:ident, $ty:ty, $parse_fn:ident, $ty_name:literal) => {
+        /// Parses a canonical signed base-10 string within the target integer range.
+        pub fn $parse_fn(s: &str) -> Result<$ty, StrictJsonError> {
+            parse_canonical_int(s, $ty_name)
+        }
+        define_decimal_serde_mod!($mod_name, $ty, $parse_fn, $ty_name);
+    };
+}
+
+define_signed_codec!(i8_str, i8, parse_i8_str, "i8");
+define_signed_codec!(i16_str, i16, parse_i16_str, "i16");
+define_signed_codec!(i32_str, i32, parse_i32_str, "i32");
+define_signed_codec!(i64_str, i64, parse_i64_str, "i64");
+
+/// A canonical base-10 string codec for integers inside generic wire containers.
+pub struct WireDecimal<T>(pub T);
+
+macro_rules! impl_wire_decimal {
+    ($($ty:ty => $module:ident),+ $(,)?) => {$(
+        impl Serialize for WireDecimal<$ty> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                $module::serialize(&self.0, serializer)
+            }
+        }
+        impl<'de> Deserialize<'de> for WireDecimal<$ty> {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                $module::deserialize(deserializer).map(Self)
+            }
+        }
+    )+};
+}
+
+impl_wire_decimal!(
+    u8 => u8_str, u16 => u16_str, u32 => u32_str, u64 => u64_str,
+    i8 => i8_str, i16 => i16_str, i32 => i32_str, i64 => i64_str,
+);
+
+impl<T: ToCanonicalValue> ToCanonicalValue for WireDecimal<T> {
+    fn to_canonical_value(&self) -> CanonicalValue {
+        self.0.to_canonical_value()
+    }
+}
+
+/// Explicit tagged option encoding. This type must be present in a containing object.
+pub struct WireOption<T>(pub Option<T>);
+
+impl<T: Serialize> Serialize for WireOption<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match &self.0 {
+            None => WireUnitEnum {
+                tag: "None".to_owned(),
+            }
+            .serialize(serializer),
+            Some(value) => WirePayloadEnum {
+                tag: "Some".to_owned(),
+                value,
+            }
+            .serialize(serializer),
+        }
+    }
+}
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for WireOption<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error as _;
+
+        let wire = WireEnum::deserialize(deserializer)?;
+        match wire.tag.as_str() {
+            "None" => wire
+                .expect_unit()
+                .map(|_| Self(None))
+                .map_err(D::Error::custom),
+            "Some" => wire
+                .expect_payload()
+                .map(|(_, value)| Self(Some(value)))
+                .map_err(D::Error::custom),
+            tag => Err(D::Error::unknown_variant(tag, &["None", "Some"])),
+        }
+    }
+}
+
+impl<T: ToCanonicalValue> ToCanonicalValue for WireOption<T> {
+    fn to_canonical_value(&self) -> CanonicalValue {
+        match &self.0 {
+            None => CanonicalValue::Enum {
+                tag: "None".to_owned(),
+                value: None,
+            },
+            Some(value) => CanonicalValue::Enum {
+                tag: "Some".to_owned(),
+                value: Some(Box::new(value.to_canonical_value())),
+            },
+        }
+    }
 }
 
 fn parse_canonical_uint<T: FromStr>(s: &str, ty: &'static str) -> Result<T, StrictJsonError>
@@ -591,5 +705,45 @@ mod tests {
                 "expected schema error for {bad}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod extended_scalar_tests {
+    use super::*;
+
+    #[test]
+    fn signed_decimal_and_nested_option_wire_format() {
+        type State = WireOption<WireOption<WireDecimal<i64>>>;
+        for good in [
+            r#"{"tag":"None"}"#,
+            r#"{"tag":"Some","value":{"tag":"None"}}"#,
+            r#"{"tag":"Some","value":{"tag":"Some","value":"-9223372036854775808"}}"#,
+            r#"{"tag":"Some","value":{"tag":"Some","value":"9223372036854775807"}}"#,
+        ] {
+            let decoded: State = parse_strict(good).unwrap();
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), good);
+        }
+        for bad in [
+            r#"{"tag":"None","value":null}"#,
+            r#"{"tag":"Some"}"#,
+            r#"{"tag":"Some","value":null}"#,
+            r#"{"tag":"Some","tag":"None"}"#,
+        ] {
+            assert!(parse_strict::<State>(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            "-0",
+            "+0",
+            "00",
+            "-01",
+            "9223372036854775808",
+            "-9223372036854775809",
+            "１２",
+        ] {
+            assert!(parse_i64_str(bad).is_err(), "{bad}");
+        }
+        assert!(parse_strict::<WireDecimal<i8>>("128").is_err());
+        assert!(parse_strict::<WireDecimal<i8>>(r#""128""#).is_err());
     }
 }

@@ -213,17 +213,11 @@ fn topological_sort_types(types: &[IrTypeDef]) -> Result<Vec<&IrTypeDef>, LeanGe
 
     for (u, ty) in types.iter().enumerate() {
         let mut deps = BTreeSet::new();
-        let refs: Vec<&IrTypeRef> = match &ty.kind {
-            IrTypeKind::Struct { fields } => fields.iter().map(|f| &f.ty).collect(),
-            IrTypeKind::Enum { variants } => {
-                variants.iter().filter_map(|v| v.payload.as_ref()).collect()
-            }
-        };
-        for ty_ref in refs {
-            if let IrTypeRef::Model(dep_name) = ty_ref {
+        for ty_ref in ty.type_refs() {
+            if let Some(dep_name) = ty_ref.model_name() {
                 let &dep_idx = name_to_idx
-                    .get(dep_name.as_str())
-                    .ok_or_else(|| LeanGenError::UnknownModelReference(dep_name.clone()))?;
+                    .get(dep_name)
+                    .ok_or_else(|| LeanGenError::UnknownModelReference(dep_name.to_owned()))?;
                 if dep_idx == u {
                     return Err(LeanGenError::CyclicTypes(ty.name.clone()));
                 }
@@ -271,12 +265,16 @@ fn format_lean_type_ref(ty: &IrTypeRef, seen_field_names: &BTreeSet<&str>) -> St
     match ty {
         IrTypeRef::Primitive(p) => {
             let name = p.lean_name();
-            if seen_field_names.contains(name) {
+            if p.signed_bounds().is_some() || seen_field_names.contains(name) {
                 format!("_root_.{name}")
             } else {
                 name.to_owned()
             }
         }
+        IrTypeRef::Option(inner) => format!(
+            "(_root_.Option {})",
+            format_lean_type_ref(inner, seen_field_names)
+        ),
         IrTypeRef::Model(name) => {
             if seen_field_names.contains(name.as_str()) {
                 format!("_root_.Spec.{name}")
@@ -289,23 +287,17 @@ fn format_lean_type_ref(ty: &IrTypeRef, seen_field_names: &BTreeSet<&str>) -> St
 
 fn codec_decode_fn_for_ref(ty: &IrTypeRef) -> String {
     match ty {
-        IrTypeRef::Primitive(IrPrimitive::Bool) => "decodeBool".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U8) => "decodeUInt8".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U16) => "decodeUInt16".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U32) => "decodeUInt32".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U64) => "decodeUInt64".to_owned(),
+        IrTypeRef::Primitive(primitive) => format!("decode{}", primitive.lean_name()),
         IrTypeRef::Model(name) => format!("decodeType_{name}"),
+        IrTypeRef::Option(inner) => format!("(decodeOption {})", codec_decode_fn_for_ref(inner)),
     }
 }
 
 fn codec_encode_fn_for_ref(ty: &IrTypeRef) -> String {
     match ty {
-        IrTypeRef::Primitive(IrPrimitive::Bool) => "encodeBool".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U8) => "encodeUInt8".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U16) => "encodeUInt16".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U32) => "encodeUInt32".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U64) => "encodeUInt64".to_owned(),
+        IrTypeRef::Primitive(primitive) => format!("encode{}", primitive.lean_name()),
         IrTypeRef::Model(name) => format!("encodeType_{name}"),
+        IrTypeRef::Option(inner) => format!("(encodeOption {})", codec_encode_fn_for_ref(inner)),
     }
 }
 
@@ -629,6 +621,35 @@ def encodeUInt64 (v : UInt64) : Json :=
   Json.str (toString v.toNat)
 "#;
 
+const LEAN_SIGNED_CODEC: &str = r#"private def parseCanonicalInt (j : Json) (min max : Int) (tyName : String) :
+    Except String Int := do
+  let .str s := j | throw s!"{tyName} must be encoded as canonical decimal string"
+  if s.startsWith "-" then
+    let n ← parseCanonicalNat (s.drop 1).toString min.natAbs tyName
+    if n == 0 then throw s!"negative zero in {tyName} integer string"
+    return -(Int.ofNat n)
+  return Int.ofNat (← parseCanonicalNat s max.toNat tyName)
+
+"#;
+
+const LEAN_OPTION_CODEC: &str = r#"def decodeOption (decode : Json → Except String α) (j : Json) :
+    Except String (Option α) := do
+  let .obj obj := j | throw "expected option object"
+  match ← getField obj.toList "tag" with
+  | .str "None" =>
+    let _ ← expectExactFields j ["tag"]
+    return none
+  | .str "Some" =>
+    let fields ← expectExactFields j ["tag", "value"]
+    return some (← decode (← getField fields "value"))
+  | _ => throw "expected option tag 'None' or 'Some'"
+
+def encodeOption (encode : α → Json) : Option α → Json
+  | none => Json.mkObj [("tag", Json.str "None")]
+  | some value => Json.mkObj [("tag", Json.str "Some"), ("value", encode value)]
+
+"#;
+
 fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) -> String {
     let mut out = String::new();
     out.push_str(header);
@@ -676,6 +697,34 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
     out.push_str("end Spec\n\n");
     out.push_str(LEAN_BRIDGE_CODEC_PRELUDE);
     out.push('\n');
+
+    if ordered
+        .iter()
+        .flat_map(|ty| ty.type_refs())
+        .any(IrTypeRef::uses_signed_integer)
+    {
+        out.push_str(LEAN_SIGNED_CODEC);
+        for primitive in [
+            IrPrimitive::I8,
+            IrPrimitive::I16,
+            IrPrimitive::I32,
+            IrPrimitive::I64,
+        ] {
+            let name = primitive.lean_name();
+            let (min, max) = primitive.signed_bounds().expect("signed primitive");
+            let _ = writeln!(
+                out,
+                "def decode{name} (j : Json) : Except String {name} := do\n  return {name}.ofInt (← parseCanonicalInt j ({min}) {max} \"{name}\")\n\ndef encode{name} (v : {name}) : Json :=\n  Json.str (toString v.toInt)\n"
+            );
+        }
+    }
+    if ordered
+        .iter()
+        .flat_map(|ty| ty.type_refs())
+        .any(|ty| matches!(ty, IrTypeRef::Option(_)))
+    {
+        out.push_str(LEAN_OPTION_CODEC);
+    }
 
     for ty in ordered {
         let name = &ty.name;
@@ -1223,9 +1272,8 @@ fn render_placeholder_expr(
     }
     match ty_ref {
         IrTypeRef::Primitive(IrPrimitive::Bool) => "false".to_owned(),
-        IrTypeRef::Primitive(
-            IrPrimitive::U8 | IrPrimitive::U16 | IrPrimitive::U32 | IrPrimitive::U64,
-        ) => "0".to_owned(),
+        IrTypeRef::Primitive(_) => "0".to_owned(),
+        IrTypeRef::Option(_) => "none".to_owned(),
         IrTypeRef::Model(name) => {
             let Some(def) = type_map.get(name.as_str()) else {
                 return "sorry".to_owned();

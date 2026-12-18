@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 /// Current Normalized IR schema version.
 pub const IR_SCHEMA_VERSION: u32 = 1;
 
-/// Supported MVP scalar primitive types.
+/// Supported scalar primitive types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IrPrimitive {
@@ -16,6 +16,10 @@ pub enum IrPrimitive {
     U16,
     U32,
     U64,
+    I8,
+    I16,
+    I32,
+    I64,
 }
 
 impl IrPrimitive {
@@ -24,9 +28,13 @@ impl IrPrimitive {
         match self {
             Self::Bool => "Bool",
             Self::U8 => "UInt8",
+            Self::I8 => "Int8",
             Self::U16 => "UInt16",
+            Self::I16 => "Int16",
             Self::U32 => "UInt32",
+            Self::I32 => "Int32",
             Self::U64 => "UInt64",
+            Self::I64 => "Int64",
         }
     }
 
@@ -35,16 +43,31 @@ impl IrPrimitive {
         match self {
             Self::Bool => "bool",
             Self::U8 => "u8",
+            Self::I8 => "i8",
             Self::U16 => "u16",
+            Self::I16 => "i16",
             Self::U32 => "u32",
+            Self::I32 => "i32",
             Self::U64 => "u64",
+            Self::I64 => "i64",
+        }
+    }
+
+    /// Returns the inclusive bounds for signed integer primitives.
+    pub fn signed_bounds(self) -> Option<(i64, i64)> {
+        match self {
+            Self::I8 => Some((i64::from(i8::MIN), i64::from(i8::MAX))),
+            Self::I16 => Some((i64::from(i16::MIN), i64::from(i16::MAX))),
+            Self::I32 => Some((i64::from(i32::MIN), i64::from(i32::MAX))),
+            Self::I64 => Some((i64::MIN, i64::MAX)),
+            _ => None,
         }
     }
 
     /// Returns the inclusive upper bound for unsigned integer primitives (`None` for `bool`).
     pub fn max_uint_value(self) -> Option<u64> {
         match self {
-            Self::Bool => None,
+            Self::Bool | Self::I8 | Self::I16 | Self::I32 | Self::I64 => None,
             Self::U8 => Some(u8::MAX as u64),
             Self::U16 => Some(u16::MAX as u64),
             Self::U32 => Some(u32::MAX as u64),
@@ -97,12 +120,58 @@ impl IrMappingRules {
     }
 }
 
+impl IrMappingRules {
+    pub(crate) fn for_types(types: &[IrTypeDef]) -> Self {
+        let mut rules = Self::mvp_v1();
+        if types
+            .iter()
+            .flat_map(IrTypeDef::type_refs)
+            .any(IrTypeRef::uses_signed_integer)
+        {
+            rules.int_encoding = "canonical_decimal_string".to_owned();
+            rules.primitives.extend(
+                [
+                    IrPrimitive::I8,
+                    IrPrimitive::I16,
+                    IrPrimitive::I32,
+                    IrPrimitive::I64,
+                ]
+                .into_iter()
+                .map(|primitive| IrPrimitiveMapping {
+                    rust: primitive.rust_name().to_owned(),
+                    lean: primitive.lean_name().to_owned(),
+                }),
+            );
+        }
+        rules
+    }
+}
+
 /// Type reference inside a struct field or enum payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "name", rename_all = "snake_case")]
 pub enum IrTypeRef {
     Primitive(IrPrimitive),
     Model(String),
+    Option(Box<IrTypeRef>),
+}
+
+impl IrTypeRef {
+    pub(crate) fn model_name(&self) -> Option<&str> {
+        match self {
+            Self::Model(name) => Some(name),
+            Self::Option(inner) => inner.model_name(),
+            Self::Primitive(_) => None,
+        }
+    }
+
+    pub(crate) fn uses_signed_integer(&self) -> bool {
+        match self {
+            Self::Primitive(primitive) => primitive.signed_bounds().is_some(),
+            Self::Option(inner) => inner.uses_signed_integer(),
+            Self::Model(_) => false,
+        }
+    }
 }
 
 /// Named public struct field in source declaration order.
@@ -134,6 +203,19 @@ pub struct IrTypeDef {
     pub name: String,
     #[serde(flatten)]
     pub kind: IrTypeKind,
+}
+
+impl IrTypeDef {
+    pub(crate) fn type_refs(&self) -> Box<dyn Iterator<Item = &IrTypeRef> + '_> {
+        match &self.kind {
+            IrTypeKind::Struct { fields } => Box::new(fields.iter().map(|field| &field.ty)),
+            IrTypeKind::Enum { variants } => Box::new(
+                variants
+                    .iter()
+                    .filter_map(|variant| variant.payload.as_ref()),
+            ),
+        }
+    }
 }
 
 /// Extracted transition function signature.
