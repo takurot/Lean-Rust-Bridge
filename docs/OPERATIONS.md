@@ -71,6 +71,11 @@ Stage 4 of `lean-bridge verify` compiles integration tests with `cargo test --lo
   3. Runs `lean-bridge verify --format json --config examples/counter/lean-bridge.toml` (fixed `seed = 42`) and uploads the JSON report plus `examples/counter/target/lean-bridge/` artifacts.
 - **`a09-cross-os-compare` (`ubuntu-latest`)**: Downloads `a09-sha256-ubuntu-latest.txt` and `a09-sha256-macos-latest.txt`, validates all 5 expected paths are present, and runs `diff -u` to fail CI if Linux and macOS generated artifacts differ by a single byte (`A09`).
 
+For CI systems that ingest JUnit XML, use `lean-bridge verify --format junit > verify.xml`.
+The command still returns the verification exit code. Upload the report even if verification
+fails. The suite records each gate as a test case, marks gates that did not run as skipped,
+and includes the exit category and verification diagnostics on failures.
+
 ### 3.2 Nightly Randomized Seed CI ([`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml))
 - Runs daily at `03:00 UTC` (plus manual `workflow_dispatch` with an optional validated canonical unsigned 64-bit decimal `seed`).
 - Generates a fresh 64-bit random `SEED` (`secrets.randbits(64)`) when none is supplied and executes:

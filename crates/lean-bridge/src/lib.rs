@@ -7,6 +7,7 @@ pub mod gen_tests;
 pub mod ident;
 pub mod init;
 pub mod ir;
+mod junit;
 pub mod lean_gen;
 pub mod replay;
 pub mod spec_guard;
@@ -24,7 +25,7 @@ use crate::replay::{run_replay, ReplayOptions};
 use crate::spec_guard::{run_spec_guard, SpecGuardOptions};
 use crate::sync::{run_sync, SyncError, SyncOptions};
 use crate::verify::{run_verify, VerifyFormat, VerifyOptions};
-use clap::{error::ErrorKind, Parser, Subcommand};
+use clap::{error::ErrorKind, Parser, Subcommand, ValueEnum};
 use lean_bridge_runtime::oracle::ExitCode;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -40,6 +41,14 @@ use thiserror::Error;
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
+}
+
+/// Output formats exposed by the verify subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum VerifyOutputFormat {
+    Human,
+    Json,
+    Junit,
 }
 
 /// Supported CLI subcommands.
@@ -72,11 +81,11 @@ pub enum Commands {
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
     },
-    /// Run all 5 verification gates sequentially and emit human or single-JSON output.
+    /// Run all 5 verification gates sequentially and emit human, JSON, or JUnit output.
     Verify {
-        /// Output format (`human` or `json`).
-        #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
-        format: VerifyFormat,
+        /// Output format (`human`, `json`, or `junit`).
+        #[arg(long, value_enum, default_value_t = VerifyOutputFormat::Human)]
+        format: VerifyOutputFormat,
         /// Override `[verification].seed` for conformance testing without causing drift.
         #[arg(long, value_name = "U64")]
         seed: Option<String>,
@@ -222,16 +231,7 @@ where
         config,
     } = cli.command
     {
-        let out = run_verify(&VerifyOptions {
-            config_path: config,
-            format,
-            seed_override: seed,
-        });
-        return CliResponse {
-            exit_code: out.exit_code,
-            stdout: out.stdout,
-            stderr: out.stderr,
-        };
+        return execute_verify(config, format, seed);
     }
 
     if let Commands::Replay {
@@ -307,11 +307,7 @@ where
         config,
     } = cli.command
     {
-        let out = run_verify(&VerifyOptions {
-            config_path: config,
-            format,
-            seed_override: seed,
-        });
+        let out = execute_verify(config, format, seed);
         return if out.exit_code == ExitCode::Success {
             Ok(out.stdout)
         } else {
@@ -379,6 +375,30 @@ where
     }
 
     run_parsed_non_verify(cli.command)
+}
+
+fn execute_verify(
+    config: PathBuf,
+    format: VerifyOutputFormat,
+    seed: Option<String>,
+) -> CliResponse {
+    let out = run_verify(&VerifyOptions {
+        config_path: config,
+        format: match format {
+            VerifyOutputFormat::Human => VerifyFormat::Human,
+            VerifyOutputFormat::Json | VerifyOutputFormat::Junit => VerifyFormat::Json,
+        },
+        seed_override: seed,
+    });
+    let stdout = match format {
+        VerifyOutputFormat::Junit => junit::render(std::slice::from_ref(&out.report)),
+        _ => out.stdout,
+    };
+    CliResponse {
+        exit_code: out.exit_code,
+        stdout,
+        stderr: out.stderr,
+    }
 }
 
 fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
