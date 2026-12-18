@@ -122,6 +122,15 @@ fn rejects_multi_target_output_collisions_before_writing() {
     let error = cli(tmp.path(), &["sync"], 4);
     assert!(error.contains("generated_tests_path"), "{error}");
     assert!(!tmp.path().join("spec/counter/Generated").exists());
+
+    let guard = ["spec-guard", "--base-ref", "HEAD", "--format", "json"];
+    let report: Value = serde_json::from_str(&cli(tmp.path(), &guard, 4)).unwrap();
+    assert_eq!(report["exit_code"], 4);
+    assert_eq!(report["targets"][0]["failed_stage"], "config");
+    assert!(report["targets"][0]["diagnostics"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("unique Cargo integration test filename"));
 }
 
 #[cfg(unix)]

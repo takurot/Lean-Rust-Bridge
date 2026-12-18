@@ -91,6 +91,8 @@ jobs:
                   raise SystemExit(f"lean_dir escapes workspace: {lean_dir_raw}")
 
               toolchain_path = lean_dir_path / "lean-toolchain"
+              if toolchain_path.is_symlink() or ws not in toolchain_path.resolve().parents:
+                  raise SystemExit(f"invalid lean-toolchain path: {toolchain_path}")
               if toolchain_path.is_file():
                   toolchain_val = toolchain_path.read_text(encoding="utf-8").strip()
                   if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", toolchain_val):
