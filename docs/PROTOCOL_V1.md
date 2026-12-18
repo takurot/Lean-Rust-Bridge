@@ -164,6 +164,16 @@ Counterexample records (`CounterexampleRecord.stage`) identify which verificatio
 - `"fixtures"`: Regression fixtures loaded from `target.cases_file`.
 - `"proptest"`: Randomized property-based testing (`mode = "random"` or `mode = "auto"` fallback).
 - `"exhaustive"`: Streaming full-domain scan within `[generation.ranges]` (`mode = "exhaustive"` or `mode = "auto"` at/below `exhaustive_threshold`).
+- `"trace"`: Randomized event sequences. Each original or shrunk input stores the
+  starting state in `state` and an envelope in `event`. The envelope has exactly
+  `events` (a nonempty array of wire events), `on_error` (`"keep_state"` or `"stop"`),
+  `failed_step` (a zero-based index into `events`), and `step_state` (the wire state
+  immediately before the failing step).
+
+For trace runs, `random_valid_cases_executed` counts accepted sequences and
+`random_rejected_cases` counts invalid starting states. Event and result counts
+include the single-step fixtures and all executed trace steps outside shrinking.
+The harness omits `coverage` because its denominators describe single-step inputs.
 
 ### 7.2 `CompletionRecord` (`completion.json`) & `verify.json` `conformance`
 
