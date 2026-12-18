@@ -186,8 +186,7 @@ fn verifies_both_targets_and_keeps_drift_and_replay_local_to_one_target() {
     fs::write(&backup_src, faulty_src).unwrap();
     let report: Value = serde_json::from_str(&cli(root, &verify, 3)).unwrap();
     assert_eq!(report["targets"][0]["passed"], true);
-    let failure = &report["targets"][1]["failure"];
-    let case = failure["replay_file"].as_str().unwrap();
+    let case = report["targets"][1]["replay_file"].as_str().unwrap();
     assert!(case.starts_with("target/lean-bridge/Backup/"), "{case}");
     let replay = ["replay", case, "--format", "json"];
     let report: Value = serde_json::from_str(&cli(root, &replay, 3)).unwrap();
