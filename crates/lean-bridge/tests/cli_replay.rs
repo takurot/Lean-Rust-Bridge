@@ -364,6 +364,54 @@ fn cli_replay_end_to_end_reproduces_verifies_fix_and_detects_ir_drift_and_mismat
         "missing case file {orig_case_abs:?}"
     );
 
+    let snippet = |case: &Path| {
+        Command::new(bin)
+            .arg("lean-repro")
+            .arg(case)
+            .arg("--config")
+            .arg(&cfg_path)
+            .output()
+            .unwrap()
+    };
+    let lean_path = root.join("spec/Counterexample.lean");
+    let evaluate = |case: &Path| -> serde_json::Value {
+        let lean = snippet(case);
+        assert!(lean.status.success(), "{lean:?}");
+        fs::write(&lean_path, lean.stdout).unwrap();
+        let eval = Command::new("lake")
+            .args(["env", "lean"])
+            .arg(&lean_path)
+            .current_dir(root.join("spec"))
+            .output()
+            .unwrap();
+        assert!(eval.status.success(), "{eval:?}");
+        parse_strict(&String::from_utf8_lossy(&eval.stdout)).unwrap()
+    };
+    let evaluated = evaluate(&orig_case_abs);
+    assert_eq!(evaluated["expected"], verify_json["expected"]);
+    assert_eq!(evaluated["savedExpected"], verify_json["expected"]);
+    assert_eq!(evaluated["savedActual"], verify_json["actual"]);
+    assert_eq!(evaluated["valid"], true);
+    assert_eq!(evaluated["expectedPost"], true);
+
+    let mut panic_case: serde_json::Value =
+        parse_strict(&fs::read_to_string(&orig_case_abs).unwrap()).unwrap();
+    let message = "braces {expr} quote \" backslash \\ LF\n NUL\0 \u{5165}";
+    panic_case["expected"] = serde_json::Value::Null;
+    panic_case["actual"] = serde_json::json!({"panic": {"message": message}});
+    panic_case["failure_code"] = serde_json::json!("RUST_PANIC");
+    let synthetic_case = root.join("panic-case.json");
+    fs::write(&synthetic_case, serde_json::to_vec(&panic_case).unwrap()).unwrap();
+    let evaluated = evaluate(&synthetic_case);
+    assert_eq!(evaluated["savedActual"]["panic"]["message"], message);
+    assert!(evaluated["actualPost"].is_null());
+
+    panic_case["ir_digest"] = serde_json::json!("different-digest");
+    fs::write(&synthetic_case, serde_json::to_vec(&panic_case).unwrap()).unwrap();
+    let mismatch = snippet(&synthetic_case);
+    assert_eq!(mismatch.status.code(), Some(4));
+    assert!(mismatch.stdout.is_empty());
+
     // Snapshot hashes before replay
     let tracked = [
         orig_case_abs.clone(),

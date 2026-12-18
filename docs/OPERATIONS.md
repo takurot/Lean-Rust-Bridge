@@ -112,6 +112,19 @@ Both Rust (`cargo test` build scripts, procedural macros, target code, `.cargo/c
 
 ---
 
+To inspect a saved counterexample in Lean, run these commands from the target
+project root after building the generated Lean modules.
+
+```bash
+lean-bridge lean-repro path/to/case.json > spec/Counterexample.lean
+cd spec
+lake env lean Counterexample.lean
+```
+
+The output shows the current model's result, invariant and postcondition
+checks, and the saved expected and actual results. For a recorded Rust panic,
+`actualPost` is null because the transition returned no value.
+
 ## 4. AI Coding Agent Governance & Specification Protection
 
 When AI coding agents modify Rust implementations in a continuous verification loop, the **mathematical specification, fixtures, build TCB, and verification configuration are the trust anchor**. If an agent can simultaneously weaken Lean `inv`/`post` predicates, inject `sorry`/disallowed axioms, delete fixtures, or alter CI/Cargo runners, conformance failures can be silenced instead of fixed ([`docs/SPEC.md`](SPEC.md) §1, §5; [`docs/COMMENTS.md`](COMMENTS.md)).

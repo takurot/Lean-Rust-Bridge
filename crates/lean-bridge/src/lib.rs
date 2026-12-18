@@ -9,6 +9,7 @@ pub mod init;
 pub mod ir;
 mod junit;
 pub mod lean_gen;
+mod lean_repro;
 pub mod replay;
 pub mod spec_guard;
 pub mod sync;
@@ -101,6 +102,15 @@ pub enum Commands {
         /// Output format (`human` or `json`).
         #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
         format: VerifyFormat,
+        /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+    },
+    /// Print a Lean snippet that evaluates a saved counterexample.
+    LeanRepro {
+        /// Path to a saved case.json.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
         /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
@@ -429,6 +439,7 @@ fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
             })?;
             Ok(outcome.summary)
         }
+        Commands::LeanRepro { file, config } => lean_repro::run(&file, &config),
         Commands::Verify { .. } | Commands::Replay { .. } | Commands::SpecGuard { .. } => {
             unreachable!("handled by caller")
         }
