@@ -68,6 +68,35 @@ pub enum CaseStage {
     Fixtures,
     Proptest,
     Exhaustive,
+    Trace,
+}
+
+/// Maximum supported trace length, including for saved cases.
+pub const MAX_TRACE_EVENTS: usize = 64;
+
+/// How a trace proceeds after both transitions return the same error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TraceErrorPolicy {
+    KeepState,
+    Stop,
+}
+
+/// The event envelope used by trace counterexamples.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceInput<E> {
+    pub events: Vec<E>,
+    pub on_error: TraceErrorPolicy,
+    /// Zero-based index into events.
+    pub failed_step: usize,
+    pub step_state: serde_json::Value,
+}
+
+impl<E> TraceInput<E> {
+    pub fn has_valid_bounds(&self) -> bool {
+        self.events.len() <= MAX_TRACE_EVENTS && self.failed_step < self.events.len()
+    }
 }
 
 /// State/Event pair captured for a regression or generated test input.
@@ -412,6 +441,22 @@ pub fn load_counterexample_record(path: &Path) -> Result<CounterexampleRecord, R
             "unsupported schema_version {} (expected {RECORD_SCHEMA_VERSION})",
             record.schema_version
         )));
+    }
+    if record.stage == CaseStage::Trace {
+        let original: TraceInput<serde_json::Value> =
+            parse_strict(&record.original_input.event.to_string())?;
+        let shrunk: TraceInput<serde_json::Value> =
+            parse_strict(&record.shrunk_input.event.to_string())?;
+        if !original.has_valid_bounds()
+            || !shrunk.has_valid_bounds()
+            || original.on_error != shrunk.on_error
+            || record.fixture_expected.is_some()
+            || record.failure_code == HarnessFailureCode::FixtureModelMismatch
+        {
+            return Err(RecordError::CounterexampleMismatch(
+                "invalid trace length, failure index, error policy, or fixture metadata".to_owned(),
+            ));
+        }
     }
     Ok(record)
 }

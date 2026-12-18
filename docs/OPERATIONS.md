@@ -187,6 +187,34 @@ The output shows the current model's result, invariant and postcondition
 checks, and the saved expected and actual results. For a recorded Rust panic,
 `actualPost` is null because the transition returned no value.
 
+### Event trace verification
+
+Set the following in `lean-bridge.toml` and regenerate the Rust tests with
+`lean-bridge gen-tests`.
+
+```toml
+[verification.trace]
+max_events = 8
+on_error = "keep_state"
+```
+
+Trace verification supports random mode and a maximum length from 2 to 64
+events. Fixtures still run as single transitions. Each random trace starts from
+a generated state that passes Lean's invariant. The runner compares each step
+and only advances to a successful Rust state after Lean returns the same state.
+If both implementations return the same error, `keep_state` continues at the
+previous state and `stop` ends that trace.
+
+The random case count measures accepted traces. Event and result counts measure
+the steps that actually ran alongside the fixtures. Shrink attempts are excluded
+from these counts. The single-step coverage percentages are omitted for trace runs
+because their denominators describe the configured state/event pairs.
+
+Trace counterexamples store the starting state, original and shrunk event
+sequences, error policy, and the zero-based failing step and its intermediate
+state. Run `lean-bridge replay <case.json>` with the trace-enabled generated harness.
+Replay follows the policy saved in the counterexample.
+
 ## 4. AI Coding Agent Governance & Specification Protection
 
 When AI coding agents modify Rust implementations in a continuous verification loop, the **mathematical specification, fixtures, build TCB, and verification configuration are the trust anchor**. If an agent can simultaneously weaken Lean `inv`/`post` predicates, inject `sorry`/disallowed axioms, delete fixtures, or alter CI/Cargo runners, conformance failures can be silenced instead of fixed ([`docs/SPEC.md`](SPEC.md) §1, §5; [`docs/COMMENTS.md`](COMMENTS.md)).

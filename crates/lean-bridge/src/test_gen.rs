@@ -1,6 +1,6 @@
 //! Deterministic Rust integration test generator (`tests/lean_bridge_generated.rs`).
 
-use crate::config::{Config, RangeSpec};
+use crate::config::{Config, RangeSpec, TraceConfig};
 use crate::ident::{
     is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_module_path,
     is_valid_target_id_ident,
@@ -116,6 +116,7 @@ pub fn generate_rust_test_file(
         state_ty,
         event_ty,
         state_generator.as_deref(),
+        config.verification.trace,
     );
 
     Ok(ManagedFile {
@@ -241,6 +242,15 @@ fn validate_inputs_for_test_gen(
 
     validate_ranges(&type_map, &config.generation.ranges)?;
     let cov_spec = compute_coverage_spec(ir, config)?;
+    if let Some(trace) = config.verification.trace {
+        if !(2..=lean_bridge_runtime::record::MAX_TRACE_EVENTS).contains(&trace.max_events)
+            || config.verification.mode != VerificationMode::Random
+        {
+            return Err(TestGenError::InvalidInput(
+                "trace generation requires verification mode random and max_events between 2 and 64".to_owned(),
+            ));
+        }
+    }
     if config.verification.mode == VerificationMode::Exhaustive {
         cov_spec
             .resolve_execution_mode()
@@ -1903,6 +1913,7 @@ fn render_conformance_test(
     state_ty: &str,
     event_ty: &str,
     state_generator: Option<&str>,
+    trace: Option<TraceConfig>,
 ) {
     let tags_literal: Vec<String> = event_tags
         .iter()
@@ -2139,8 +2150,19 @@ fn lean_bridge_conformance() {
             replay_cfg.fallback_seed = seed;
             replay_cfg.artifact_dir = artifact_dir.clone();
             replay_cfg.dependency_versions = dep_versions;
-            ::lean_bridge_runtime::harness::run_replay(
-                &replay_cfg,
+"#,
+    );
+    let replay_fn = if trace.is_some() {
+        "run_replay_with_traces"
+    } else {
+        "run_replay"
+    };
+    let _ = writeln!(
+        out,
+        "            ::lean_bridge_runtime::harness::{replay_fn}("
+    );
+    out.push_str(
+        r#"                &replay_cfg,
                 &__LbCodec,
                 &mut oracle,
                 __lb_transition,
@@ -2167,7 +2189,33 @@ fn lean_bridge_conformance() {
             harness_cfg.seed = seed;
             harness_cfg.artifact_dir = artifact_dir.clone();
             harness_cfg.dependency_versions = dep_versions;
-            harness_cfg.coverage_spec = ::std::option::Option::Some(
+"#,
+    );
+    if let Some(trace) = trace {
+        use lean_bridge_runtime::record::TraceErrorPolicy;
+        let policy = match trace.on_error {
+            TraceErrorPolicy::KeepState => "KeepState",
+            TraceErrorPolicy::Stop => "Stop",
+        };
+        let state = state_generator.map_or_else(
+            || "state_strategy()".to_owned(),
+            |path| format!("::proptest::strategy::Strategy::boxed({path}())"),
+        );
+        let _ = writeln!(
+            out,
+            r#"            let strategy = ({state}, ::proptest::collection::vec(event_strategy(), 1..={}));
+            ::lean_bridge_runtime::harness::run_harness_with_traces(
+                &harness_cfg,
+                &__LbCodec,
+                &mut oracle,
+                strategy,
+                __lb_transition,
+                ::lean_bridge_runtime::record::TraceErrorPolicy::{policy},"#,
+            trace.max_events
+        );
+    } else {
+        out.push_str(
+            r#"            harness_cfg.coverage_spec = ::std::option::Option::Some(
                 __lb_coverage_spec(verification_mode, exhaustive_threshold),
             );
 
@@ -2196,11 +2244,12 @@ fn lean_bridge_conformance() {
                 &mut oracle,
                 strategy,
 "#,
-    );
-    let _ = writeln!(
+        );
+        let _ = writeln!(
         out,
         "                || __lb_enum_{state_ty}(),\n                || __lb_enum_{event_ty}(),\n                __lb_transition,"
     );
+    }
     out.push_str(
         r#"            )
         }

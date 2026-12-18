@@ -30,6 +30,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[path = "trace.rs"]
+mod trace;
+pub use trace::{run_harness_with_traces, run_replay_with_traces};
+
 /// Adapter mapping domain types (`Clone + Debug`) to strict wire types without hitting orphan rules.
 pub trait BridgeCodec {
     type State: Clone + std::fmt::Debug;
@@ -575,12 +579,16 @@ where
         config,
         codec,
         oracle,
-        strategy,
         None::<(
             &fn() -> Box<dyn Iterator<Item = C::State>>,
             &fn() -> Box<dyn Iterator<Item = C::Event>>,
         )>,
-        step_fn,
+        &step_fn,
+        |started_at, counters, mode, oracle| {
+            run_random_phase(
+                config, started_at, counters, mode, codec, oracle, strategy, &step_fn,
+            )
+        },
     )
 }
 
@@ -607,27 +615,36 @@ where
         config,
         codec,
         oracle,
-        strategy,
         Some((&state_enumerator, &event_enumerator)),
-        step_fn,
+        &step_fn,
+        |started_at, counters, mode, oracle| {
+            run_random_phase(
+                config, started_at, counters, mode, codec, oracle, strategy, &step_fn,
+            )
+        },
     )
 }
 
-fn run_harness_inner<C, O, S, F, SE, EE>(
+fn run_harness_inner<C, O, F, SE, EE, R>(
     config: &HarnessConfig,
     codec: &C,
     oracle: &mut O,
-    strategy: S,
     enumerators: Option<(&SE, &EE)>,
     step_fn: F,
+    random_phase: R,
 ) -> HarnessReport
 where
     C: BridgeCodec,
     O: OracleSession,
-    S: Strategy<Value = (C::State, C::Event)>,
     SE: Fn() -> Box<dyn Iterator<Item = C::State>>,
     EE: Fn() -> Box<dyn Iterator<Item = C::Event>>,
     F: Fn(C::State, C::Event) -> C::Output,
+    R: FnOnce(
+        Instant,
+        RunCounters,
+        Option<(ExecutionMode, Option<String>)>,
+        &mut O,
+    ) -> HarnessReport,
 {
     let started_at = Instant::now();
     if let Err(err) = validate_safe_artifact_id("target_id", &config.target_id)
@@ -926,16 +943,7 @@ where
         );
     }
 
-    run_random_phase(
-        config,
-        started_at,
-        counters,
-        resolved_mode,
-        codec,
-        oracle,
-        strategy,
-        step_fn,
-    )
+    random_phase(started_at, counters, resolved_mode, oracle)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1148,6 +1156,26 @@ where
     )
 }
 
+fn proptest_runner(config: &HarnessConfig) -> TestRunner {
+    let mut pt_cfg = ProptestConfig {
+        cases: config.proptest_cases,
+        max_local_rejects: config.max_rejects,
+        max_global_rejects: config.max_rejects,
+        failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
+        rng_algorithm: RngAlgorithm::ChaCha,
+        fork: false,
+        timeout: 0,
+        verbose: 0,
+        max_shrink_time: 0,
+        max_shrink_iters: config.max_shrink_iters,
+        ..ProptestConfig::default()
+    };
+    pt_cfg.source_file = None;
+
+    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &chacha_seed_bytes(config.seed));
+    TestRunner::new_with_rng(pt_cfg, rng)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_random_phase<C, O, S, F>(
     config: &HarnessConfig,
@@ -1178,23 +1206,7 @@ where
         );
     }
 
-    let mut pt_cfg = ProptestConfig {
-        cases: config.proptest_cases,
-        max_local_rejects: config.max_rejects,
-        max_global_rejects: config.max_rejects,
-        failure_persistence: Some(Box::new(FileFailurePersistence::Off)),
-        rng_algorithm: RngAlgorithm::ChaCha,
-        fork: false,
-        timeout: 0,
-        verbose: 0,
-        max_shrink_time: 0,
-        max_shrink_iters: config.max_shrink_iters,
-        ..ProptestConfig::default()
-    };
-    pt_cfg.source_file = None;
-
-    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &chacha_seed_bytes(config.seed));
-    let mut runner = TestRunner::new_with_rng(pt_cfg, rng);
+    let mut runner = proptest_runner(config);
 
     let loop_state = RefCell::new(ProptestLoopState {
         oracle,
@@ -1424,6 +1436,30 @@ where
     O: OracleSession,
     F: Fn(C::State, C::Event) -> C::Output,
 {
+    run_replay_inner(config, codec, oracle, step_fn, |_, _| {
+        Err((
+            ExitCode::ConfigOrSyntaxError,
+            "trace replay requires a trace-enabled generated harness".to_owned(),
+        ))
+    })
+}
+
+fn run_replay_inner<C, O, F, R>(
+    config: &ReplayConfig,
+    codec: &C,
+    oracle: &mut O,
+    step_fn: F,
+    run_trace: R,
+) -> HarnessReport
+where
+    C: BridgeCodec,
+    O: OracleSession,
+    F: Fn(C::State, C::Event) -> C::Output,
+    R: FnOnce(
+        &CounterexampleRecord,
+        &mut O,
+    ) -> Result<(RunCounters, Option<FailureSnapshot>), (ExitCode, String)>,
+{
     let started_at = Instant::now();
     if let Err(err) = validate_safe_artifact_id("target_id", &config.target_id)
         .and_then(|()| validate_safe_artifact_id("run_id", &config.run_id))
@@ -1518,6 +1554,36 @@ where
         );
     }
 
+    if saved.stage == CaseStage::Trace {
+        return match run_trace(&saved, oracle) {
+            Ok((counters, Some(failure))) => {
+                let mut rec = saved;
+                rec.run_id.clone_from(&config.run_id);
+                rec.shrunk_input = failure.input;
+                rec.expected = failure.expected;
+                rec.actual = failure.actual;
+                rec.invariant_passed = failure.invariant_passed;
+                rec.postcondition_passed = failure.postcondition_passed;
+                rec.failure_code = failure.failure_code;
+                rec.dependency_versions = build_dependency_versions(&config.dependency_versions);
+                let diagnostic = format!("replayed trace failed conformance: {}", rec.failure_code);
+                finalize_with_saved(
+                    counters,
+                    ExitCode::ConformanceFailure,
+                    Some(rec),
+                    diagnostic,
+                )
+            }
+            Ok((counters, None)) => finalize_with_saved(
+                counters,
+                ExitCode::Success,
+                None,
+                "replayed trace passed conformance".to_owned(),
+            ),
+            Err((code, diagnostic)) => finalize_with_saved(counters, code, None, diagnostic),
+        };
+    }
+
     let wire_state: C::WireState = match decode_strict_json_value(&saved.shrunk_input.state) {
         Ok(w) => w,
         Err(reason) => {
@@ -1597,6 +1663,7 @@ where
         CaseStage::Fixtures => counters.fixture_cases_executed = 1,
         CaseStage::Proptest => counters.random_valid_cases_executed = 1,
         CaseStage::Exhaustive => counters.exhaustive_valid_cases_executed = 1,
+        CaseStage::Trace => unreachable!("trace replay dispatched above"),
     }
     let tag = codec.event_tag(&wire_event).to_owned();
     *counters.event_counts.entry(tag).or_insert(0) += 1;

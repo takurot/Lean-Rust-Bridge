@@ -569,7 +569,7 @@ fn reconcile_stage6(
                 && completion.random_valid_cases_executed == 0
                 && completion.exhaustive_valid_cases_executed == 0
         }
-        CaseStage::Proptest => {
+        CaseStage::Proptest | CaseStage::Trace => {
             completion.fixture_cases_executed == 0
                 && completion.random_valid_cases_executed == 1
                 && completion.exhaustive_valid_cases_executed == 0
@@ -597,6 +597,24 @@ fn reconcile_stage6(
         }
     };
 
+    let total_outcomes = completion
+        .result_counts
+        .ok
+        .checked_add(completion.result_counts.err)
+        .and_then(|count| count.checked_add(completion.result_counts.panic));
+    let valid_outcome_count = if saved.stage == CaseStage::Trace {
+        let length = saved.shrunk_input.event["events"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let total_events = completion
+            .event_counts
+            .values()
+            .try_fold(0usize, |sum, n| sum.checked_add(*n));
+        total_outcomes.is_some_and(|n| (1..=length).contains(&n)) && total_outcomes == total_events
+    } else {
+        total_outcomes == Some(1)
+    };
+
     match completion.exit_code {
         0 => {
             let consistent = status_code == 0
@@ -608,7 +626,7 @@ fn reconcile_stage6(
                 && completion.random_rejected_cases == 0
                 && completion.exhaustive_rejected_cases == 0
                 && completion.result_counts.panic == 0
-                && completion.result_counts.ok + completion.result_counts.err == 1;
+                && valid_outcome_count;
 
             if !consistent {
                 diagnostics.push(VerifyDiagnostic {
@@ -645,9 +663,6 @@ fn reconcile_stage6(
             }
         }
         3 => {
-            let total_outcomes = completion.result_counts.ok
-                + completion.result_counts.err
-                + completion.result_counts.panic;
             let consistent_prefix = status_code != 0
                 && !completion.passed
                 && completion.failure_code.is_some()
@@ -655,7 +670,7 @@ fn reconcile_stage6(
                 && stage_aligned_count
                 && completion.random_rejected_cases == 0
                 && completion.exhaustive_rejected_cases == 0
-                && total_outcomes == 1;
+                && valid_outcome_count;
 
             if !consistent_prefix {
                 diagnostics.push(VerifyDiagnostic {
@@ -665,7 +680,7 @@ fn reconcile_stage6(
                     column: None,
                     code: "COMPLETION_INCONSISTENT".to_owned(),
                     reason: format!(
-                        "completion reported exit 3 but violated single-case replay invariants (status={status_code}, passed={}, fixtures={}, random_valid={}, rejected={}, total_outcomes={total_outcomes})",
+                        "completion reported exit 3 but violated single-case replay invariants (status={status_code}, passed={}, fixtures={}, random_valid={}, rejected={}, total_outcomes={total_outcomes:?})",
                         completion.passed,
                         completion.fixture_cases_executed,
                         completion.random_valid_cases_executed,
@@ -894,6 +909,35 @@ fn load_and_verify_replayed_case(
                 rec.stage, saved.stage
             ),
         ));
+    }
+    if rec.stage == CaseStage::Trace {
+        use lean_bridge_runtime::record::TraceInput;
+        let trace = |input: &serde_json::Value| -> TraceInput<serde_json::Value> {
+            serde_json::from_value(input.clone()).expect("trace envelope was validated on load")
+        };
+        let produced = trace(&rec.shrunk_input.event);
+        let requested = trace(&saved.shrunk_input.event);
+        if rec.shrunk_input.state != saved.shrunk_input.state
+            || produced.events != requested.events
+            || produced.on_error != requested.on_error
+        {
+            return Err((
+                "REPLAY_RECORD_INVALID",
+                "replayed trace changes the starting state, event sequence, or error policy"
+                    .to_owned(),
+            ));
+        }
+        let steps = completion
+            .result_counts
+            .ok
+            .checked_add(completion.result_counts.err)
+            .and_then(|count| count.checked_add(completion.result_counts.panic));
+        if steps != Some(produced.failed_step + 1) {
+            return Err((
+                "COMPLETION_INCONSISTENT",
+                "replayed trace step count disagrees with its failure index".to_owned(),
+            ));
+        }
     }
     Ok(rec)
 }
@@ -1357,6 +1401,75 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             dependency_versions: deps,
         };
         write_json_atomic(path, &rec).unwrap();
+    }
+
+    #[test]
+    fn trace_replay_rejects_changed_case_or_inconsistent_step_count() {
+        let temp = TestTempDir::new("trace-replay-record");
+        let case_path = temp.path().join("case.json");
+        write_sample_case(
+            &case_path,
+            "Counter",
+            "current",
+            "digest",
+            CaseStage::Proptest,
+            HarnessFailureCode::ResultTagMismatch,
+            None,
+            42,
+        );
+        let mut saved = load_counterexample_record(&case_path).unwrap();
+        saved.stage = CaseStage::Trace;
+        saved.shrunk_input.event = serde_json::json!({
+            "events": [{"tag": "Dec"}, {"tag": "Inc"}],
+            "on_error": "keep_state",
+            "failed_step": 1,
+            "step_state": {"count": "2"}
+        });
+        saved.original_input = saved.shrunk_input.clone();
+
+        let mut completion = CompletionRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            target_id: "Counter".to_owned(),
+            run_id: "current".to_owned(),
+            ir_digest: "digest".to_owned(),
+            exit_code: 3,
+            passed: false,
+            fixture_cases_executed: 0,
+            random_valid_cases_executed: 1,
+            random_rejected_cases: 0,
+            exhaustive_valid_cases_executed: 0,
+            exhaustive_rejected_cases: 0,
+            event_counts: BTreeMap::from([("Dec".to_owned(), 1), ("Inc".to_owned(), 1)]),
+            result_counts: ResultCounts {
+                ok: 1,
+                err: 1,
+                panic: 0,
+            },
+            duration_ms: 1,
+            seed: saved.seed,
+            rng_algorithm: saved.rng_algorithm.clone(),
+            failure_code: Some(saved.failure_code),
+            case_file: Some(case_path.display().to_string()),
+            coverage: None,
+        };
+        let verify = |completion: &CompletionRecord| {
+            load_and_verify_replayed_case(
+                &case_path, completion, "Counter", "current", "digest", &saved,
+            )
+        };
+        write_json_atomic(&case_path, &saved).unwrap();
+        assert!(verify(&completion).is_ok());
+
+        completion.result_counts.ok = 0;
+        assert_eq!(
+            verify(&completion).unwrap_err().0,
+            "COMPLETION_INCONSISTENT"
+        );
+
+        let mut changed = saved.clone();
+        changed.shrunk_input.event["events"][0]["tag"] = "Inc".into();
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
     }
 
     #[test]

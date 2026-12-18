@@ -130,11 +130,20 @@ pub struct GenerationConfig {
     pub max_lengths: BTreeMap<String, u32>,
 }
 
+/// Optional random event traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceConfig {
+    pub max_events: usize,
+    pub on_error: lean_bridge_runtime::record::TraceErrorPolicy,
+}
+
 /// `[verification]` section of `lean-bridge.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct VerificationConfig {
     pub oracle_mode: String,
+    pub trace: Option<TraceConfig>,
     pub mode: VerificationMode,
     #[serde(deserialize_with = "deserialize_u64_flex")]
     pub exhaustive_threshold: u64,
@@ -150,6 +159,7 @@ impl Default for VerificationConfig {
     fn default() -> Self {
         Self {
             oracle_mode: "bridge".to_owned(),
+            trace: None,
             mode: VerificationMode::Random,
             exhaustive_threshold: DEFAULT_EXHAUSTIVE_THRESHOLD,
             proptest_cases: 1000,
@@ -304,6 +314,23 @@ impl Config {
                 ),
                 "set `oracle_mode = \"bridge\"`",
             ));
+        }
+        if let Some(trace) = self.verification.trace {
+            use lean_bridge_runtime::record::MAX_TRACE_EVENTS;
+            if !(2..=MAX_TRACE_EVENTS).contains(&trace.max_events) {
+                return Err(err(
+                    "verification.trace.max_events",
+                    "trace length bound is outside the supported range",
+                    "set max_events between 2 and 64",
+                ));
+            }
+            if self.verification.mode != VerificationMode::Random {
+                return Err(err(
+                    "verification.mode",
+                    "trace testing requires random mode",
+                    "set mode = \"random\" with verification.trace",
+                ));
+            }
         }
         if self.verification.proptest_cases == 0 {
             return Err(err(
