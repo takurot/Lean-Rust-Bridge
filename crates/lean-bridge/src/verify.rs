@@ -381,6 +381,7 @@ pub(crate) struct StageConfigOk {
     pub(crate) cargo: CargoLibInfo,
     pub(crate) cargo_lock_path: PathBuf,
     pub(crate) extracted: ExtractedTarget,
+    pub(crate) known_tests: BTreeSet<String>,
 }
 
 pub(crate) struct StageAuditOk {
@@ -404,6 +405,7 @@ pub(crate) fn init_execution_record<R: VerifyRunner>(runner: &R) -> ExecutionRec
     }
 }
 
+#[cfg(test)]
 pub(crate) fn stage_config(
     config_path: &Path,
     report_target: &mut Option<String>,
@@ -411,7 +413,25 @@ pub(crate) fn stage_config(
     hashes: &mut ExecutionHashes,
     diagnostics: &mut Vec<VerifyDiagnostic>,
 ) -> Result<StageConfigOk, (ExitCode, Option<PathBuf>)> {
-    let loaded = match LoadedConfig::load_from_file(config_path) {
+    stage_target_config(
+        LoadedConfig::load_from_file(config_path),
+        None,
+        report_target,
+        report_ir_digest,
+        hashes,
+        diagnostics,
+    )
+}
+
+pub(crate) fn stage_target_config(
+    loaded: Result<LoadedConfig, ConfigError>,
+    known_tests: Option<&BTreeSet<String>>,
+    report_target: &mut Option<String>,
+    report_ir_digest: &mut Option<String>,
+    hashes: &mut ExecutionHashes,
+    diagnostics: &mut Vec<VerifyDiagnostic>,
+) -> Result<StageConfigOk, (ExitCode, Option<PathBuf>)> {
+    let loaded = match loaded {
         Ok(cfg) => cfg,
         Err(err) => {
             push_config_diagnostics("config", &err, diagnostics);
@@ -424,7 +444,10 @@ pub(crate) fn stage_config(
     hashes.target_source = hash_optional_file(&loaded.resolved.target_source);
     hashes.cases_file = hash_optional_file(&loaded.resolved.cases_file);
 
-    let artifact_dir = loaded.base_dir.join("target/lean-bridge");
+    let mut artifact_dir = loaded.base_dir.join("target/lean-bridge");
+    if known_tests.is_some() {
+        artifact_dir.push(&loaded.config.target.id);
+    }
     let cargo = match resolve_cargo_lib(&loaded.resolved.rust_manifest) {
         Ok(c) => c,
         Err(err) => {
@@ -472,6 +495,7 @@ pub(crate) fn stage_config(
         cargo,
         cargo_lock_path,
         extracted,
+        known_tests: known_tests.cloned().unwrap_or_default(),
     })
 }
 
@@ -483,7 +507,7 @@ pub(crate) fn stage_drift(
     let loaded = &stage_cfg.loaded;
     let extracted = &stage_cfg.extracted;
     let sync_res = run_sync_loaded(loaded, extracted, true);
-    let gen_res = run_gen_tests_loaded(loaded, extracted, true);
+    let gen_res = run_gen_tests_loaded(loaded, extracted, true, &stage_cfg.known_tests);
 
     let mut stage2_exit: Option<ExitCode> = None;
     let mut promote_exit = |code: ExitCode| {
@@ -914,6 +938,20 @@ pub(crate) fn build_base_test_envs(
 
 /// Runs the 5-stage `lean-bridge verify` pipeline against an arbitrary [`VerifyRunner`].
 pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R) -> VerifyOutcome {
+    run_verify_target(
+        opts,
+        runner,
+        LoadedConfig::load_from_file(&opts.config_path),
+        None,
+    )
+}
+
+pub(crate) fn run_verify_target<R: VerifyRunner>(
+    opts: &VerifyOptions,
+    runner: &R,
+    loaded: Result<LoadedConfig, ConfigError>,
+    known_tests: Option<&BTreeSet<String>>,
+) -> VerifyOutcome {
     let started_at = Instant::now();
     let run_id = generate_run_id();
 
@@ -966,8 +1004,9 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
         None => None,
     };
 
-    let stage_cfg = match stage_config(
-        &opts.config_path,
+    let stage_cfg = match stage_target_config(
+        loaded,
+        known_tests,
         &mut report.target,
         &mut report.ir_digest,
         &mut report.execution_record.hashes,
@@ -1549,8 +1588,7 @@ fn load_and_attach_counterexample(
         }
     }
 
-    let (replay_file, replay_command) =
-        build_replay_strings(&opts.config_path, loaded, run_id, case_path);
+    let (replay_file, replay_command) = build_replay_strings(&opts.config_path, case_path);
     report.failure = Some(FailureSummary {
         stage: rec.stage,
         code: rec.failure_code,
@@ -1585,26 +1623,15 @@ fn load_and_attach_counterexample(
     Ok(())
 }
 
-pub(crate) fn build_replay_strings(
-    config_path: &Path,
-    loaded: &LoadedConfig,
-    run_id: &str,
-    case_path: &Path,
-) -> (String, String) {
+pub(crate) fn build_replay_strings(config_path: &Path, case_path: &Path) -> (String, String) {
     let default_cfg = is_default_config_path(config_path);
-    let replay_file = if default_cfg {
-        format!("target/lean-bridge/run-{run_id}/case.json")
-    } else if let Ok(cwd) = env::current_dir() {
-        let abs_case = loaded
-            .base_dir
-            .join(format!("target/lean-bridge/run-{run_id}/case.json"));
-        abs_case
-            .strip_prefix(&cwd)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| case_path.display().to_string())
-    } else {
-        case_path.display().to_string()
-    };
+    let absolute_case = abs_path(case_path);
+    let replay_file = env::current_dir()
+        .ok()
+        .and_then(|cwd| absolute_case.strip_prefix(cwd).ok())
+        .unwrap_or(case_path)
+        .display()
+        .to_string();
 
     let replay_command = if default_cfg {
         format!("lean-bridge replay {}", shell_quote(&replay_file))

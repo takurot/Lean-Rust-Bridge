@@ -1,11 +1,12 @@
 //! Approved-specification change detection and protection gate (`lean-bridge spec-guard`).
 
-use crate::config::{Config, LoadedConfig};
+use crate::config::{parse_config_set, Config, ConfigError, LoadedConfig};
 use crate::ir::normalize_source_rel_path;
 use crate::verify::{
     expected_managed_rel_paths_from_config, generate_run_id, init_execution_record,
-    render_diagnostics, stage_audit, stage_config, stage_drift, AuditSummary, ExecutionHashes,
-    StageConfigOk, StageStatus, SystemVerifyRunner, VerifyDiagnostic, VerifyFormat, VerifyRunner,
+    render_diagnostics, stage_audit, stage_drift, stage_target_config, AuditSummary,
+    ExecutionHashes, StageConfigOk, StageStatus, SystemVerifyRunner, VerifyDiagnostic,
+    VerifyFormat, VerifyRunner,
 };
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::record::write_json_atomic;
@@ -132,6 +133,22 @@ pub fn run_spec_guard_with_runner<R: VerifyRunner>(
     opts: &SpecGuardOptions,
     runner: &R,
 ) -> SpecGuardOutcome {
+    run_spec_guard_target(
+        opts,
+        runner,
+        LoadedConfig::load_from_file(&opts.config_path),
+        None,
+        &[],
+    )
+}
+
+pub(crate) fn run_spec_guard_target<R: VerifyRunner>(
+    opts: &SpecGuardOptions,
+    runner: &R,
+    loaded: Result<LoadedConfig, ConfigError>,
+    known_tests: Option<&BTreeSet<String>>,
+    other_configs: &[Config],
+) -> SpecGuardOutcome {
     let started_at = Instant::now();
     let run_id = generate_run_id();
     let mut hashes = ExecutionHashes::default();
@@ -179,8 +196,9 @@ pub fn run_spec_guard_with_runner<R: VerifyRunner>(
     }
 
     let mut ir_digest = None;
-    let stage_cfg = match stage_config(
-        &opts.config_path,
+    let stage_cfg = match stage_target_config(
+        loaded,
+        known_tests,
         &mut report.target,
         &mut ir_digest,
         &mut hashes,
@@ -197,7 +215,7 @@ pub fn run_spec_guard_with_runner<R: VerifyRunner>(
     // Stage 2: Git diff, authority classification & weakening signals
     report.stages.diff = StageStatus::Failed;
     report.failed_stage = Some("diff".to_owned());
-    let diff_out = match stage_diff(&stage_cfg, &opts.base_ref, &mut report) {
+    let diff_out = match stage_diff(&stage_cfg, &opts.base_ref, other_configs, &mut report) {
         Ok(ok) => ok,
         Err(exit) => {
             return finalize_spec_guard(opts, started_at, report, Some(&artifact_dir), exit);
@@ -368,6 +386,7 @@ fn validate_base_ref_input(raw: &str) -> Result<(), String> {
 fn stage_diff(
     stage_cfg: &StageConfigOk,
     base_ref: &str,
+    other_configs: &[Config],
     report: &mut SpecGuardReport,
 ) -> Result<StageDiffOk, ExitCode> {
     let loaded = &stage_cfg.loaded;
@@ -378,14 +397,17 @@ fn stage_diff(
     let merge_base = resolve_merge_base(&layout.git_root, &base_commit, &mut report.diagnostics)?;
     report.merge_base = Some(merge_base.clone());
 
-    let base_config = load_base_config_if_present(
+    let base_configs = load_base_configs_if_present(
         &layout.git_root,
         &merge_base,
         &layout.config_rel,
         &mut report.diagnostics,
     )?;
 
-    let matcher = build_authority_matcher(&layout, stage_cfg, base_config.as_ref())?;
+    let configs = std::iter::once(&loaded.config)
+        .chain(other_configs)
+        .chain(&base_configs);
+    let matcher = build_authority_matcher(&layout, stage_cfg, configs)?;
     let changed_map =
         collect_changed_files(&layout, &matcher, &merge_base, &mut report.diagnostics)?;
 
@@ -450,7 +472,13 @@ fn stage_diff(
         &merge_base,
         &changed_map,
         loaded,
-        base_config.as_ref(),
+        base_configs
+            .iter()
+            .find(|config| config.target.id == loaded.config.target.id)
+            .or(match base_configs.as_slice() {
+                [config] if other_configs.is_empty() => Some(config),
+                _ => None,
+            }),
         &mut report.weakening_signals,
         &mut report.diagnostics,
     )?;
@@ -799,12 +827,12 @@ fn is_hex_oid(s: &str) -> bool {
     (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn load_base_config_if_present(
+fn load_base_configs_if_present(
     git_root: &Path,
     merge_base: &str,
     config_rel: &str,
     diagnostics: &mut Vec<VerifyDiagnostic>,
-) -> Result<Option<Config>, ExitCode> {
+) -> Result<Vec<Config>, ExitCode> {
     let spec = format!("{merge_base}:{config_rel}");
     let (exists_code, _, exists_err) = match run_git_str(git_root, &["cat-file", "-e", &spec]) {
         Ok(v) => v,
@@ -815,7 +843,7 @@ fn load_base_config_if_present(
     };
     if exists_code != Some(0) {
         let _ = exists_err;
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let (show_code, content, show_err) = match run_git_str(git_root, &["show", &spec]) {
@@ -834,8 +862,8 @@ fn load_base_config_if_present(
         return Err(ExitCode::ConfigOrSyntaxError);
     }
 
-    match Config::parse_str(&content, Path::new(&spec)) {
-        Ok(cfg) => Ok(Some(cfg)),
+    match parse_config_set(&content, Path::new(&spec)) {
+        Ok(configs) => Ok(configs),
         Err(err) => {
             diagnostics.push(git_diff_diag(
                 "INVALID_BASE_CONFIG",
@@ -890,10 +918,10 @@ fn join_repo_rel(base_rel: &str, sub_rel: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn build_authority_matcher(
+fn build_authority_matcher<'a>(
     layout: &RepoLayout,
     stage_cfg: &StageConfigOk,
-    base_config: Option<&Config>,
+    configs: impl IntoIterator<Item = &'a Config>,
 ) -> Result<AuthorityMatcher, ExitCode> {
     let mut m = AuthorityMatcher::default();
 
@@ -958,17 +986,9 @@ fn build_authority_matcher(
         }
     }
 
-    // Collect paths from BOTH current config and base config (prevents config-redirect bypass)
-    let mut configs = vec![(
-        &stage_cfg.loaded.config,
-        stage_cfg.extracted.ir.target_id.clone(),
-    )];
-    if let Some(base_cfg) = base_config {
-        configs.push((base_cfg, base_cfg.target.id.clone()));
-    }
-
-    for (cfg, target_id) in configs {
-        for rel in expected_managed_rel_paths_from_config(cfg, &target_id) {
+    // Include base paths so a config edit cannot redirect protection away from old files.
+    for cfg in configs {
+        for rel in expected_managed_rel_paths_from_config(cfg, &cfg.target.id) {
             if let Ok(repo_rel) = join_repo_rel(&layout.project_rel, &rel) {
                 m.generated_exact.insert(repo_rel.clone());
                 m.extra_untracked_scan_roots.push(repo_rel);

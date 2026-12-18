@@ -4,12 +4,13 @@ use crate::ident::{
     is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_module_path,
     is_valid_target_id_ident,
 };
+use crate::ir::normalize_source_rel_path;
 use lean_bridge_runtime::coverage::{VerificationMode, DEFAULT_EXHAUSTIVE_THRESHOLD};
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::strict_json::parse_u64_str;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -351,6 +352,10 @@ impl LoadedConfig {
             reason: e.to_string(),
         })?;
         let config = Config::parse_str(&content, config_path)?;
+        Ok(Self::from_config(config_path, config))
+    }
+
+    fn from_config(config_path: &Path, config: Config) -> Self {
         let base_dir = normalize_base_dir(config_path);
         let resolved = ResolvedPaths {
             rust_manifest: base_dir.join(&config.project.rust_manifest),
@@ -359,13 +364,268 @@ impl LoadedConfig {
             target_source: base_dir.join(&config.target.source),
             cases_file: base_dir.join(&config.target.cases_file),
         };
-        Ok(Self {
+        Self {
             config_path: config_path.to_path_buf(),
             base_dir,
             config,
             resolved,
-        })
+        }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiConfig {
+    schema_version: u32,
+    project: MultiProject,
+    #[serde(default)]
+    generation: GenerationConfig,
+    #[serde(default)]
+    verification: VerificationConfig,
+    targets: Vec<MultiEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiProject {
+    rust_manifest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiEntry {
+    id: String,
+    source: String,
+    module: String,
+    transition: String,
+    cases_file: String,
+    lean_dir: String,
+    generated_tests_path: String,
+    generation: Option<GenerationConfig>,
+    verification: Option<VerificationConfig>,
+}
+
+impl MultiConfig {
+    fn into_configs(self, path: &Path) -> Result<Vec<Config>, ConfigError> {
+        if self.targets.is_empty() {
+            return Err(multi_error(
+                path,
+                "targets",
+                "at least one [[targets]] entry is required",
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        let mut lean_dirs = BTreeSet::<String>::new();
+        let mut tests = BTreeSet::<String>::new();
+        let mut test_names = BTreeSet::new();
+        let mut cases = BTreeSet::new();
+        let mut configs = Vec::with_capacity(self.targets.len());
+
+        for entry in self.targets {
+            let mut config = Config {
+                schema_version: self.schema_version,
+                project: ProjectConfig {
+                    rust_manifest: self.project.rust_manifest.clone(),
+                    lean_dir: entry.lean_dir,
+                    generated_tests_path: entry.generated_tests_path,
+                },
+                target: TargetConfig {
+                    id: entry.id,
+                    source: entry.source,
+                    module: entry.module,
+                    transition: entry.transition,
+                    cases_file: entry.cases_file,
+                },
+                generation: entry.generation.unwrap_or_else(|| self.generation.clone()),
+                verification: entry
+                    .verification
+                    .unwrap_or_else(|| self.verification.clone()),
+            };
+
+            config.validate(path)?;
+            for (field, value) in [
+                ("lean_dir", &mut config.project.lean_dir),
+                (
+                    "generated_tests_path",
+                    &mut config.project.generated_tests_path,
+                ),
+                ("cases_file", &mut config.target.cases_file),
+                ("source", &mut config.target.source),
+            ] {
+                *value = normalize_source_rel_path(value)
+                    .map_err(|reason| multi_error(path, field, &reason))?;
+            }
+            let id = &config.target.id;
+            if !ids.insert(id.to_ascii_lowercase()) {
+                return Err(multi_error(path, "id", &format!("duplicate ID '{id}'")));
+            }
+            let dir = config.project.lean_dir.to_lowercase();
+            if lean_dirs.iter().any(|other| {
+                Path::new(other).starts_with(&dir) || Path::new(&dir).starts_with(other)
+            }) {
+                return Err(multi_error(
+                    path,
+                    "lean_dir",
+                    &format!("target '{id}' overlaps another target's Lean directory"),
+                ));
+            }
+            lean_dirs.insert(dir);
+            let test = config.project.generated_tests_path.to_lowercase();
+            let test_name = Path::new(&test).file_stem();
+            if tests.iter().any(|other| {
+                Path::new(other).starts_with(&test) || Path::new(&test).starts_with(other)
+            }) || !test_names.insert(test_name.expect("validated .rs path").to_owned())
+            {
+                return Err(multi_error(
+                    path,
+                    "generated_tests_path",
+                    &format!("target '{id}' needs a unique Cargo integration test filename"),
+                ));
+            }
+            tests.insert(test);
+            if !cases.insert(config.target.cases_file.to_lowercase()) {
+                return Err(multi_error(
+                    path,
+                    "cases_file",
+                    &format!("target '{id}' needs its own fixtures file"),
+                ));
+            }
+            configs.push(config);
+        }
+
+        for config in &configs {
+            let cases = config.target.cases_file.to_lowercase();
+            if lean_dirs.iter().any(|dir| {
+                let path = Path::new(&cases);
+                ["Generated", "Models", "Proofs", ".lake"]
+                    .into_iter()
+                    .any(|reserved| {
+                        path.starts_with(Path::new(dir).join(reserved.to_ascii_lowercase()))
+                    })
+                    || [
+                        "lakefile.lean",
+                        "lakefile.toml",
+                        "lake-manifest.json",
+                        "lean-toolchain",
+                    ]
+                    .into_iter()
+                    .any(|reserved| path == Path::new(dir).join(reserved))
+            }) {
+                return Err(multi_error(
+                    path,
+                    "cases_file",
+                    "fixtures must not overlap Lean sources, toolchain files, or build output",
+                ));
+            }
+            if tests.contains(&config.target.source.to_lowercase())
+                || tests.contains(&cases)
+                || lean_dirs.iter().any(|dir| {
+                    Path::new(&config.project.generated_tests_path.to_lowercase()).starts_with(dir)
+                })
+            {
+                return Err(multi_error(
+                    path,
+                    "generated_tests_path",
+                    "generated tests must not overlap target sources, fixtures, or Lean directories",
+                ));
+            }
+        }
+        Ok(configs)
+    }
+}
+
+fn multi_error(path: &Path, field: &str, reason: &str) -> ConfigError {
+    ConfigError::Validation {
+        path: path.to_owned(),
+        field: format!("targets.{field}"),
+        reason: reason.to_owned(),
+        hint: "use independent target IDs, Lake packages, integration tests and fixture paths"
+            .to_owned(),
+    }
+}
+
+/// Parses both config layouts for authority matching against a Git ref.
+pub(crate) fn parse_config_set(input: &str, path: &Path) -> Result<Vec<Config>, ConfigError> {
+    match toml::from_str::<toml::Table>(input) {
+        Ok(table) if table.contains_key("targets") => parse_multi_config(table, path),
+        _ => Config::parse_str(input, path).map(|cfg| vec![cfg]),
+    }
+}
+
+fn parse_multi_config(table: toml::Table, path: &Path) -> Result<Vec<Config>, ConfigError> {
+    let parsed: MultiConfig =
+        table
+            .try_into()
+            .map_err(|e: toml::de::Error| ConfigError::ParseToml {
+                path: path.to_owned(),
+                reason: e.to_string(),
+            })?;
+    parsed.into_configs(path)
+}
+
+pub(crate) struct MultiConfigSet {
+    pub(crate) targets: Vec<LoadedConfig>,
+    pub(crate) tests: BTreeSet<String>,
+}
+
+pub(crate) fn load_multi_config(path: &Path) -> Option<Result<MultiConfigSet, ConfigError>> {
+    let input = fs::read_to_string(path).ok()?;
+    let table: toml::Table = toml::from_str(&input).ok()?;
+    if !table.contains_key("targets") {
+        return None;
+    }
+    Some(parse_multi_config(table, path).and_then(|configs| {
+        let targets: Vec<_> = configs
+            .into_iter()
+            .map(|config| LoadedConfig::from_config(path, config))
+            .collect();
+        preflight_target_paths(&targets)?;
+        let tests = targets
+            .iter()
+            .map(|loaded| loaded.config.project.generated_tests_path.clone())
+            .collect();
+        Ok(MultiConfigSet { targets, tests })
+    }))
+}
+
+fn preflight_target_paths(targets: &[LoadedConfig]) -> Result<(), ConfigError> {
+    for loaded in targets {
+        let artifact_dir = format!("target/lean-bridge/{}", loaded.config.target.id);
+        for (field, rel) in [
+            ("lean_dir", &loaded.config.project.lean_dir),
+            (
+                "generated_tests_path",
+                &loaded.config.project.generated_tests_path,
+            ),
+            ("cases_file", &loaded.config.target.cases_file),
+            ("source", &loaded.config.target.source),
+            ("artifact_dir", &artifact_dir),
+        ] {
+            let mut absolute = loaded.base_dir.clone();
+            for component in Path::new(rel).components() {
+                absolute.push(component);
+                match fs::symlink_metadata(&absolute) {
+                    Ok(meta) if meta.is_symlink() => {
+                        return Err(multi_error(
+                            &loaded.config_path,
+                            field,
+                            &format!(
+                                "symbolic link '{}' in target '{}' layout",
+                                absolute.display(),
+                                loaded.config.target.id
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(multi_error(&loaded.config_path, field, &err.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_rel_path(source_label: &Path, field: &str, raw: &str) -> Result<(), ConfigError> {

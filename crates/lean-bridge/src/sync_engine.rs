@@ -179,6 +179,14 @@ struct NormalizedPlan {
 
 /// Executes deterministic verification (`check_mode = true`) or atomic file sync (`check_mode = false`).
 pub fn execute_sync(plan: &SyncPlan, check_mode: bool) -> Result<SyncReport, SyncEngineError> {
+    execute_sync_ignoring(plan, check_mode, &BTreeSet::new())
+}
+
+pub(crate) fn execute_sync_ignoring(
+    plan: &SyncPlan,
+    check_mode: bool,
+    known_other_paths: &BTreeSet<String>,
+) -> Result<SyncReport, SyncEngineError> {
     let base_meta = fs::metadata(&plan.base_dir).map_err(|e| SyncEngineError::Io {
         path: ".".to_owned(),
         reason: format!("failed to access base directory: {e}"),
@@ -246,7 +254,13 @@ pub fn execute_sync(plan: &SyncPlan, check_mode: bool) -> Result<SyncReport, Syn
 
     let mut extra_set = BTreeSet::new();
     for scan in &norm.managed_dirs {
-        collect_extra_managed(&plan.base_dir, scan, &norm.managed_files, &mut extra_set)?;
+        collect_extra_managed(
+            &plan.base_dir,
+            scan,
+            &norm.managed_files,
+            known_other_paths,
+            &mut extra_set,
+        )?;
     }
     report.extra_managed = extra_set.into_iter().collect();
 
@@ -507,6 +521,7 @@ fn collect_extra_managed(
     base_dir: &Path,
     scan: &ManagedDirScan,
     managed_files: &BTreeMap<String, ManagedFile>,
+    known_other_paths: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
 ) -> Result<(), SyncEngineError> {
     let abs_dir = if scan.rel_dir == "." {
@@ -519,7 +534,14 @@ fn collect_extra_managed(
     } else {
         scan.rel_dir.clone()
     };
-    scan_dir_recursive(&abs_dir, &prefix, scan.marker_kind, managed_files, out)
+    scan_dir_recursive(
+        &abs_dir,
+        &prefix,
+        scan.marker_kind,
+        managed_files,
+        known_other_paths,
+        out,
+    )
 }
 
 fn scan_dir_recursive(
@@ -527,6 +549,7 @@ fn scan_dir_recursive(
     rel_prefix: &str,
     marker_kind: MarkerKind,
     managed_files: &BTreeMap<String, ManagedFile>,
+    known_other_paths: &BTreeSet<String>,
     out: &mut BTreeSet<String>,
 ) -> Result<(), SyncEngineError> {
     let entries = match fs::read_dir(abs_dir) {
@@ -563,6 +586,9 @@ fn scan_dir_recursive(
         } else {
             format!("{rel_prefix}/{name}")
         };
+        if known_other_paths.contains(&child_rel) {
+            continue;
+        }
         let meta = fs::symlink_metadata(&child_abs).map_err(|e| SyncEngineError::Io {
             path: child_rel.clone(),
             reason: e.to_string(),
@@ -572,7 +598,14 @@ fn scan_dir_recursive(
             continue;
         }
         if meta.is_dir() {
-            scan_dir_recursive(&child_abs, &child_rel, marker_kind, managed_files, out)?;
+            scan_dir_recursive(
+                &child_abs,
+                &child_rel,
+                marker_kind,
+                managed_files,
+                known_other_paths,
+                out,
+            )?;
         } else if meta.is_file() && !managed_files.contains_key(&child_rel) {
             let prefix = read_prefix_bytes(&child_abs).map_err(|e| SyncEngineError::Io {
                 path: child_rel.clone(),

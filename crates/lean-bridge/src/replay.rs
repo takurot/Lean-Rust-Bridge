@@ -1,12 +1,13 @@
 //! `lean-bridge replay` 6-stage pipeline and single-JSON / human reporting (`docs/SPEC.md` §7.2 / §8).
 
+use crate::config::{ConfigError, LoadedConfig};
 use crate::verify::{
     abs_path, abs_path_string, build_base_test_envs, build_replay_strings,
     extract_test_failure_detail, generate_run_id, init_execution_record, render_diagnostics,
-    stage_audit, stage_config, stage_drift, stage_rust_build, AuditSummary, CommandCaptureResult,
-    ConformanceSummary, CounterexampleDetail, ExecutionRecord, FailureSummary, StageAuditOk,
-    StageConfigOk, StageStatus, SystemVerifyRunner, VerifyDiagnostic, VerifyFormat, VerifyRunner,
-    VERIFY_SCHEMA_VERSION,
+    stage_audit, stage_drift, stage_rust_build, stage_target_config, AuditSummary,
+    CommandCaptureResult, ConformanceSummary, CounterexampleDetail, ExecutionRecord,
+    FailureSummary, StageAuditOk, StageConfigOk, StageStatus, SystemVerifyRunner, VerifyDiagnostic,
+    VerifyFormat, VerifyRunner, VERIFY_SCHEMA_VERSION,
 };
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::record::{
@@ -15,6 +16,7 @@ use lean_bridge_runtime::record::{
     CompletionRecord, CounterexampleRecord, HarnessFailureCode, RecordError,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -103,6 +105,20 @@ pub fn run_replay(opts: &ReplayOptions) -> ReplayOutcome {
 
 /// Runs all 6 replay stages sequentially using an injectable command runner.
 pub fn run_replay_with_runner<R: VerifyRunner>(opts: &ReplayOptions, runner: &R) -> ReplayOutcome {
+    run_replay_target(
+        opts,
+        runner,
+        LoadedConfig::load_from_file(&opts.config_path),
+        None,
+    )
+}
+
+pub(crate) fn run_replay_target<R: VerifyRunner>(
+    opts: &ReplayOptions,
+    runner: &R,
+    loaded: Result<LoadedConfig, ConfigError>,
+    known_tests: Option<&BTreeSet<String>>,
+) -> ReplayOutcome {
     let started = Instant::now();
     let run_id = generate_run_id();
     let source_case_display = if opts.case_file.as_os_str().is_empty() {
@@ -138,8 +154,9 @@ pub fn run_replay_with_runner<R: VerifyRunner>(opts: &ReplayOptions, runner: &R)
 
     // Stage 1: Config & Lock
     report.stages.config = StageStatus::Failed;
-    let cfg = match stage_config(
-        &opts.config_path,
+    let cfg = match stage_target_config(
+        loaded,
+        known_tests,
         &mut report.target,
         &mut report.ir_digest,
         &mut report.execution_record.hashes,
@@ -682,8 +699,7 @@ fn reconcile_stage6(
                 }
             };
 
-            let (replay_file, replay_command) =
-                build_replay_strings(&opts.config_path, &cfg.loaded, run_id, &case_path);
+            let (replay_file, replay_command) = build_replay_strings(&opts.config_path, &case_path);
             let failure = FailureSummary {
                 stage: rec.stage,
                 code: rec.failure_code,
@@ -1951,7 +1967,7 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             let mut digest = None;
             let mut hashes = crate::verify::ExecutionHashes::default();
             let mut diags = Vec::new();
-            let mut cfg_ok = stage_config(
+            let mut cfg_ok = crate::verify::stage_config(
                 &root.join("lean-bridge.toml"),
                 &mut target,
                 &mut digest,

@@ -10,6 +10,7 @@ pub mod ir;
 mod junit;
 pub mod lean_gen;
 mod lean_repro;
+mod multi_target;
 pub mod replay;
 pub mod spec_guard;
 pub mod sync;
@@ -156,6 +157,8 @@ pub enum CliError {
     #[error(transparent)]
     GenTests(#[from] GenTestsError),
     #[error("{message}")]
+    MultiTargetFailure { code: ExitCode, message: String },
+    #[error("{message}")]
     VerifyFailure { code: ExitCode, message: String },
     #[error("{message}")]
     ReplayFailure { code: ExitCode, message: String },
@@ -182,7 +185,8 @@ impl CliError {
             Self::Extract(e) => e.exit_code(),
             Self::Sync(e) => e.exit_code(),
             Self::GenTests(e) => e.exit_code(),
-            Self::VerifyFailure { code, .. }
+            Self::MultiTargetFailure { code, .. }
+            | Self::VerifyFailure { code, .. }
             | Self::ReplayFailure { code, .. }
             | Self::SpecGuardFailure { code, .. } => *code,
         }
@@ -234,6 +238,10 @@ where
             }
         },
     };
+
+    if let Some(response) = multi_target::try_run_multi_command(&cli.command) {
+        return response;
+    }
 
     if let Commands::Verify {
         format,
@@ -310,6 +318,18 @@ where
             _ => return Err(CliError::Usage(err.to_string())),
         },
     };
+
+    if let Some(response) = multi_target::try_run_multi_command(&cli.command) {
+        return if response.exit_code == ExitCode::Success {
+            Ok(response.stdout)
+        } else {
+            let message = [response.stdout, response.stderr].concat();
+            Err(CliError::MultiTargetFailure {
+                code: response.exit_code,
+                message,
+            })
+        };
+    }
 
     if let Commands::Verify {
         format,

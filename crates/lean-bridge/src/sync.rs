@@ -64,6 +64,13 @@ impl SyncError {
 /// Runs config load, cargo resolution, Rust AST extraction, Lean generation, and deterministic file sync.
 pub fn run_sync(opts: &SyncOptions) -> Result<SyncOutcome, SyncError> {
     let loaded = LoadedConfig::load_from_file(&opts.config_path)?;
+    run_sync_target(&loaded, opts.check)
+}
+
+pub(crate) fn run_sync_target(
+    loaded: &LoadedConfig,
+    check: bool,
+) -> Result<SyncOutcome, SyncError> {
     let cargo = resolve_cargo_lib(&loaded.resolved.rust_manifest)?;
 
     let ctx = ExtractContext {
@@ -73,8 +80,8 @@ pub fn run_sync(opts: &SyncOptions) -> Result<SyncOutcome, SyncError> {
         source_rel_path: loaded.config.target.source.clone(),
     };
     let extracted = extract_from_file(&loaded.resolved.target_source, &ctx)?;
-    validate_config_against_ir(&loaded, &extracted)?;
-    run_sync_loaded(&loaded, &extracted, opts.check)
+    validate_config_against_ir(loaded, &extracted)?;
+    run_sync_loaded(loaded, &extracted, check)
 }
 
 /// Runs Lean generation and deterministic sync using an already-loaded config and extracted IR.

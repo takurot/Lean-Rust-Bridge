@@ -61,6 +61,68 @@ Stage 4 of `lean-bridge verify` compiles integration tests with `cargo test --lo
 
 ---
 
+### Verifying multiple targets in one Rust crate
+
+Use one `[[targets]]` entry per transition, with a shared Cargo manifest and
+distinct IDs, Lake package directories, generated integration tests, and
+fixtures files. Existing single-target configurations use `[target]` and
+keep their original report and artifact paths.
+
+```toml
+schema_version = 1
+
+[project]
+rust_manifest = "Cargo.toml"
+
+[verification]
+seed = 42
+
+[[targets]]
+id = "Orders"
+source = "src/orders.rs"
+module = "orders"
+transition = "step"
+cases_file = "cases/orders.jsonl"
+lean_dir = "spec/orders"
+generated_tests_path = "tests/orders_bridge.rs"
+
+[[targets]]
+id = "Inventory"
+source = "src/inventory.rs"
+module = "inventory"
+transition = "step"
+cases_file = "cases/inventory.jsonl"
+lean_dir = "spec/inventory"
+generated_tests_path = "tests/inventory_bridge.rs"
+
+[targets.generation.ranges]
+"State.stock" = [0, 8]
+```
+
+Paths are relative to `lean-bridge.toml`. Each Lake package needs a pinned
+`lean-toolchain` and its own `lakefile.toml`. Use the
+[counter Lake configuration](../examples/counter/spec/lakefile.toml) as a
+starting point and replace `Counter` in the library roots with the target ID.
+Both packages use `audit` and `oracle` as their local executable names.
+Use test paths Cargo discovers automatically, such as `tests/<name>.rs`,
+or register each custom path as a `[[test]]` with its filename stem as the name.
+A target can replace either shared defaults table with its own
+`[targets.generation]` or `[targets.verification]` table. Unspecified keys in
+a replacement table take the built-in defaults.
+
+Run `lean-bridge sync` and `lean-bridge gen-tests` once to generate files for
+all targets. Maintain each package's `Models/<id>.lean` and `Proofs/<id>.lean`
+before running `lean-bridge verify --format json`. The report has a `targets`
+array of individual reports in configuration order. Verification runs every
+target and returns the first failing target's exit code. Find `verify.json`,
+`completion.json`, and any saved `case.json` under
+`target/lean-bridge/<id>/run-<run_id>/`. Pass the saved case to
+`lean-bridge replay`, which selects the configured target by the case's ID.
+
+`spec-guard` checks each configured target and classifies changed files using
+the paths in both current and base configurations. Review its `targets` JSON
+array for per-target drift, audit results, and policy diagnostics.
+
 ## 3. GitHub Actions Workflows (`docs/SPEC.md` §8, §9)
 
 ### 3.1 PR & Push Deterministic CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))
