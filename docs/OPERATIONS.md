@@ -172,7 +172,7 @@ Both Rust (`cargo test` build scripts, procedural macros, target code, `.cargo/c
 - Pin third-party Actions and installer scripts (`elan-init.sh` with SHA-256 verification).
 - Pair PR verification with [`lean-bridge spec-guard`](#4-ai-coding-agent-governance--specification-protection) so initializer attributes/blocks (`initialize`, `@[init]`), build-runner TCB tampering, and unapproved specification changes fail before audit/test execution.
 
----
+### Lean counterexample reproduction
 
 To inspect a saved counterexample in Lean, run these commands from the target
 project root after building the generated Lean modules.
@@ -218,6 +218,8 @@ Trace counterexamples store the starting state, original and shrunk event
 sequences, error policy, and the zero-based failing step and its intermediate
 state. Run `lean-bridge replay <case.json>` with the trace-enabled generated harness.
 Replay follows the policy saved in the counterexample.
+
+---
 
 ## 4. AI Coding Agent Governance & Specification Protection
 
