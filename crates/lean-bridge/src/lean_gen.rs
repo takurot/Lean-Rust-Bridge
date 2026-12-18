@@ -970,6 +970,45 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
     out
 }
 
+const STRICT_LINE_READER: &str = r#"def readStrictLine (stream : IO.FS.Stream) : IO (Except String (Option String)) := do
+  let mut bytes := ByteArray.empty
+  for _ in [:maxLineBytes + 2] do
+    let next ← stream.read 1
+    if next.isEmpty || next[0]! == 0x0A then
+      if next.isEmpty && bytes.isEmpty then
+        return .ok none
+      let size := bytes.size
+      let endPos := if size > 0 && bytes[size - 1]! == 0x0D then size - 1 else size
+      if endPos > maxLineBytes then
+        return .error s!"request line exceeded {maxLineBytes} bytes"
+      return match String.fromUTF8? (bytes.extract 0 endPos) with
+      | some line => .ok (some line)
+      | none => .error "request line contains invalid UTF-8"
+    bytes := bytes.push next[0]!
+  return .error s!"request line exceeded {maxLineBytes} bytes"
+
+"#;
+
+const STRICT_READ_LOOP: &str = r#"  let read ← BridgeOracle.readStrictLine stdin
+  let line ← match read with
+    | .ok (some line) => pure line
+    | .ok none => return 0
+    | .error msg =>
+      stderr.putStrLn s!"oracle protocol error: {msg}"
+      stderr.flush
+      return 1
+"#;
+
+const LEGACY_READ_LOOP: &str = r#"  let raw ← stdin.getLine
+  if raw.isEmpty then
+    return 0
+  let line := BridgeOracle.stripOneNewline raw
+  if line.toUTF8.size > BridgeOracle.maxLineBytes then
+    stderr.putStrLn s!"oracle protocol error: request line exceeded {BridgeOracle.maxLineBytes} bytes"
+    stderr.flush
+    return 1
+"#;
+
 const ORACLE_TEMPLATE: &str = r#"__HEADER__import Generated.Goals
 import Lean.Data.Json
 
@@ -1079,18 +1118,10 @@ def handleLine (lastId : Option Nat) (line : String) : Except String HandleActio
     .ok (.respond (some id) resp)
   | other => .error s!"unknown op: {other}"
 
-end BridgeOracle
+__STRICT_LINE_READER__end BridgeOracle
 
 partial def loop (stdin stdout stderr : IO.FS.Stream) (lastId : Option Nat) : IO UInt32 := do
-  let raw ← stdin.getLine
-  if raw.isEmpty then
-    return 0
-  let line := BridgeOracle.stripOneNewline raw
-  if line.toUTF8.size > BridgeOracle.maxLineBytes then
-    stderr.putStrLn s!"oracle protocol error: request line exceeded {BridgeOracle.maxLineBytes} bytes"
-    stderr.flush
-    return 1
-  match BridgeOracle.handleLine lastId line with
+__READ_LOOP__  match BridgeOracle.handleLine lastId line with
   | .ok (.respond nextId resp) =>
     stdout.putStrLn resp.compress
     stdout.flush
@@ -1111,7 +1142,24 @@ def main : IO UInt32 := do
 "#;
 
 fn render_oracle_module(ir: &IrDocument, ir_digest: &str, header: &str) -> String {
+    let strict_utf8 = ir
+        .types
+        .iter()
+        .flat_map(IrTypeDef::type_refs)
+        .any(IrTypeRef::uses_collection);
     ORACLE_TEMPLATE
+        .replace(
+            "__STRICT_LINE_READER__",
+            if strict_utf8 { STRICT_LINE_READER } else { "" },
+        )
+        .replace(
+            "__READ_LOOP__",
+            if strict_utf8 {
+                STRICT_READ_LOOP
+            } else {
+                LEGACY_READ_LOOP
+            },
+        )
         .replace("__HEADER__", header)
         .replace("__TARGET__", &ir.target_id)
         .replace("__DIGEST__", ir_digest)

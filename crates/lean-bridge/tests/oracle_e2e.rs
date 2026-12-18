@@ -456,7 +456,7 @@ impl Serialize for DuplicateKeyStateWrapper<'_> {
     }
 }
 
-fn run_raw_oracle(oracle_bin: &Path, input: &str) -> (Option<i32>, String, String) {
+fn run_raw_oracle(oracle_bin: &Path, input: impl AsRef<[u8]>) -> (Option<i32>, String, String) {
     let mut child = Command::new(oracle_bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -465,7 +465,7 @@ fn run_raw_oracle(oracle_bin: &Path, input: &str) -> (Option<i32>, String, Strin
         .expect("spawn raw oracle");
     {
         let stdin = child.stdin.as_mut().unwrap();
-        stdin.write_all(input.as_bytes()).unwrap();
+        stdin.write_all(input.as_ref()).unwrap();
     }
     let out = child.wait_with_output().unwrap();
     (
@@ -1214,4 +1214,15 @@ end Spec
     let (code, stdout, stderr) = run_raw_oracle(&oracle, &format!("{handshake}\n{malformed}\n"));
     assert_eq!(code, Some(1), "{stdout}\n{stderr}");
     assert!(stderr.contains("unpaired high surrogate"), "{stderr}");
+    let mut invalid_utf8 = format!("{handshake}\n").into_bytes();
+    let raw = malformed.replace(r"\ud800", "INVALID_BYTE");
+    let (before, after) = raw.split_once("INVALID_BYTE").unwrap();
+    invalid_utf8.extend_from_slice(before.as_bytes());
+    invalid_utf8.push(0xff);
+    invalid_utf8.extend_from_slice(after.as_bytes());
+    invalid_utf8.push(b'\n');
+    let (code, stdout, stderr) = run_raw_oracle(&oracle, invalid_utf8);
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
+    assert!(stderr.contains("invalid UTF-8"), "{stderr}");
 }
