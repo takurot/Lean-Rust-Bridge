@@ -126,8 +126,17 @@ If all four pass, the transition conforms (`ConformanceComparison::Match`).
 | `u8`, `u16`, `u32`, `u64` | `"0"`, `"1"`, `"18446744073709551615"` | Canonical base-10 ASCII string matching `0` or `[1-9][0-9]*`; no leading zeros (`"01"`), no sign (`"+1"`, `"-1"`), no whitespace/underscores, no JSON numbers (prevents IEEE-754 `2^53` precision loss) |
 | Struct | `{"fieldA":...,"fieldB":...}` | Exact fields only, no duplicates, deterministic key order (`BTreeMap`) in `CanonicalValue` |
 | Unit enum | `{"tag":"Variant"}` | `value` key MUST be omitted (`"value": null` MUST be rejected) |
-| Payload enum | `{"tag":"Variant","value":<Payload>}` | Single payload under `"value"`, exact keys `["tag","value"]` |
+| Payload enum | `{"tag":"Variant","value":<Payload>}` | Payload under `"value"`, exact keys `["tag","value"]` |
 | `Result<T, E>` / `Except E T` | `{"ok":<T>}` or `{"err":<E>}` | Strictly one of `"ok"` or `"err"` |
+
+For a unary tuple variant `Code(u8)`, `value` is the scalar or model payload itself.
+A multi-field tuple variant `Tune(u8, bool)` uses
+`{"tag":"Tune","value":{"_0":"1","_1":true}}`. Numbered keys follow declaration order.
+A named variant `Limit { level: u8, retry: bool }` uses
+`{"tag":"Limit","value":{"level":"1","retry":true}}`.
+Both record forms require all declared payload fields and reject extra fields and arrays.
+The Lean constructor takes the payload values as positional arguments in declaration order.
+These rules also apply when the enum is the transition's event type.
 
 > Compatibility note: Unit-only Phase 0 enums (`WireUnitEnum`) continue to encode as `{"tag":"Variant"}`; generic/mixed enums use `WireEnum` / `WirePayloadEnum<V>`.
 

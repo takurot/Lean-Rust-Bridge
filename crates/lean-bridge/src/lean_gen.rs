@@ -165,7 +165,10 @@ fn validate_ir_for_lean_gen(ir: &IrDocument, ir_digest: &str) -> Result<(), Lean
                     )));
                 }
                 for v in variants {
-                    if !is_rust_lean_ident(&v.name) || is_lean_enum_variant_collision(&v.name) {
+                    if !is_rust_lean_ident(&v.name)
+                        || is_lean_enum_variant_collision(&v.name)
+                        || !v.valid_fields()
+                    {
                         return Err(LeanGenError::InvalidInput(format!(
                             "invalid or reserved enum variant '{}::{}'",
                             ty.name, v.name
@@ -188,10 +191,10 @@ fn validate_ir_for_lean_gen(ir: &IrDocument, ir_digest: &str) -> Result<(), Lean
 
     let event_ty = type_map[ir.transition.event_type.as_str()];
     match &event_ty.kind {
-        IrTypeKind::Enum { variants } if variants.iter().all(|v| v.payload.is_none()) => {}
+        IrTypeKind::Enum { .. } => {}
         _ => {
             return Err(LeanGenError::InvalidInput(format!(
-                "Event type '{}' must be a unit-only enum",
+                "Event type '{}' must be an enum",
                 event_ty.name
             )));
         }
@@ -671,6 +674,15 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
                 let empty_seen = BTreeSet::new();
                 let _ = writeln!(out, "inductive {} where", ty.name);
                 for v in variants {
+                    if let Some(fields) = &v.fields {
+                        let _ = write!(out, "  | {}", v.name);
+                        for (idx, field) in fields.fields().iter().enumerate() {
+                            let ty_str = format_lean_type_ref(&field.ty, &empty_seen);
+                            let _ = write!(out, " (_lrb_v_{idx} : {ty_str})");
+                        }
+                        out.push('\n');
+                        continue;
+                    }
                     match &v.payload {
                         None => {
                             let _ = writeln!(out, "  | {}", v.name);
@@ -778,6 +790,37 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
                 for v in variants {
                     let vname = &v.name;
                     let _ = writeln!(out, "  | \"{vname}\" =>");
+                    if let Some(fields) = &v.fields {
+                        let fields = fields.fields();
+                        let allowed = fields
+                            .iter()
+                            .map(|f| format!("{:?}", f.name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        out.push_str(
+                            "    let _lrb_vpairs ← expectExactFields j [\"tag\", \"value\"]\n",
+                        );
+                        out.push_str("    let _lrb_val_json ← getField _lrb_vpairs \"value\"\n");
+                        let _ = writeln!(
+                            out,
+                            "    let _lrb_fields ← expectExactFields _lrb_val_json [{allowed}]"
+                        );
+                        for (idx, field) in fields.iter().enumerate() {
+                            let dec_fn = codec_decode_fn_for_ref(&field.ty);
+                            let _ = writeln!(
+                                out,
+                                "    let _lrb_j_{idx} ← getField _lrb_fields {:?}",
+                                field.name
+                            );
+                            let _ = writeln!(out, "    let _lrb_v_{idx} ← {dec_fn} _lrb_j_{idx}");
+                        }
+                        let args = (0..fields.len())
+                            .map(|idx| format!("_lrb_v_{idx}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let _ = writeln!(out, "    .ok (_root_.Spec.{name}.{vname} {args})");
+                        continue;
+                    }
                     match &v.payload {
                         None => {
                             out.push_str("    let _ ← expectExactFields j [\"tag\"]\n");
@@ -808,6 +851,24 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
                 out.push_str("  match _lrb_x with\n");
                 for v in variants {
                     let vname = &v.name;
+                    if let Some(fields) = &v.fields {
+                        let args = (0..fields.fields().len())
+                            .map(|idx| format!("_lrb_v_{idx}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let encoded = fields
+                            .fields()
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, field)| {
+                                let enc_fn = codec_encode_fn_for_ref(&field.ty);
+                                format!("({:?}, {enc_fn} _lrb_v_{idx})", field.name)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = writeln!(out, "  | _root_.Spec.{name}.{vname} {args} => Json.mkObj [(\"tag\", Json.str \"{vname}\"), (\"value\", Json.mkObj [{encoded}])]");
+                        continue;
+                    }
                     match &v.payload {
                         None => {
                             let _ = writeln!(
@@ -1296,6 +1357,15 @@ fn render_placeholder_expr(
                     let Some(first) = variants.first() else {
                         return "sorry".to_owned();
                     };
+                    if let Some(fields) = &first.fields {
+                        let args = fields
+                            .fields()
+                            .iter()
+                            .map(|field| render_placeholder_expr(type_map, &field.ty, depth + 1))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        return format!("(_root_.Spec.{name}.{} {args})", first.name);
+                    }
                     match &first.payload {
                         None => format!("_root_.Spec.{name}.{}", first.name),
                         Some(payload_ty) => format!(
@@ -1518,6 +1588,7 @@ pub fn apply_event(s: State, _e: Event) -> Result<State, Error> {
                     variants: vec![IrEnumVariant {
                         name: "Go".to_owned(),
                         payload: None,
+                        fields: None,
                     }],
                 },
             },
@@ -1527,6 +1598,7 @@ pub fn apply_event(s: State, _e: Event) -> Result<State, Error> {
                     variants: vec![IrEnumVariant {
                         name: "Fail".to_owned(),
                         payload: None,
+                        fields: None,
                     }],
                 },
             },

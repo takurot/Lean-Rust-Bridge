@@ -186,7 +186,7 @@ fn validate_inputs_for_test_gen(
                     )));
                 }
                 for variant in variants {
-                    if !is_rust_lean_ident(&variant.name) {
+                    if !is_rust_lean_ident(&variant.name) || !variant.valid_fields() {
                         return Err(TestGenError::InvalidInput(format!(
                             "invalid enum variant '{}::{}'",
                             ty.name, variant.name
@@ -208,10 +208,10 @@ fn validate_inputs_for_test_gen(
     }
 
     match &type_map[ir.transition.event_type.as_str()].kind {
-        IrTypeKind::Enum { variants } if variants.iter().all(|v| v.payload.is_none()) => {}
+        IrTypeKind::Enum { .. } => {}
         _ => {
             return Err(TestGenError::InvalidInput(format!(
-                "Event type '{}' must be a unit-only enum",
+                "Event type '{}' must be an enum",
                 ir.transition.event_type
             )));
         }
@@ -407,6 +407,31 @@ fn build_type_domain(
                 let mut total: Option<u128> = Some(0);
                 let mut schema_variants = Vec::with_capacity(variants.len());
                 for variant in variants {
+                    if let Some(fields) = &variant.fields {
+                        let mut product = Some(1);
+                        let mut schema_fields = Vec::with_capacity(fields.fields().len());
+                        for field in fields.fields() {
+                            let field_path = format!("{path}::{}.{}", variant.name, field.name);
+                            let (schema, card) = build_type_domain(
+                                &field.ty,
+                                None,
+                                &field_path,
+                                type_map,
+                                ranges,
+                                unbounded_out,
+                            );
+                            product = opt_checked_mul(product, card);
+                            schema_fields.push((field.name.clone(), schema));
+                        }
+                        total = opt_checked_add(total, product);
+                        schema_variants.push((
+                            variant.name.clone(),
+                            Some(DomainSchema::Struct {
+                                fields: schema_fields,
+                            }),
+                        ));
+                        continue;
+                    }
                     match &variant.payload {
                         None => {
                             total = opt_checked_add(total, Some(1));
@@ -821,15 +846,7 @@ fn render_decimal_serde_mod(prim: IrPrimitive) -> Option<&'static str> {
     }
 }
 
-fn render_struct_wire_type(
-    out: &mut String,
-    ty: &IrTypeDef,
-    fields: &[crate::ir::IrStructField],
-    crate_mod_prefix: &str,
-) {
-    let wire_name = format!("__LbWire_{}", ty.name);
-    let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
-
+fn render_wire_record(out: &mut String, wire_name: &str, fields: &[crate::ir::IrStructField]) {
     out.push_str("#[derive(::serde::Serialize, ::serde::Deserialize)]\n");
     out.push_str("#[serde(deny_unknown_fields)]\n");
     let _ = writeln!(out, "struct {wire_name} {{");
@@ -866,6 +883,18 @@ fn render_struct_wire_type(
     out.push_str(
         "        ::lean_bridge_runtime::value::CanonicalValue::Struct(__lb_fields)\n    }\n}\n",
     );
+}
+
+fn render_struct_wire_type(
+    out: &mut String,
+    ty: &IrTypeDef,
+    fields: &[crate::ir::IrStructField],
+    crate_mod_prefix: &str,
+) {
+    let wire_name = format!("__LbWire_{}", ty.name);
+    let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
+
+    render_wire_record(out, &wire_name, fields);
 
     // encode helper
     let _ = writeln!(
@@ -931,9 +960,19 @@ fn render_enum_wire_type(
     let wire_name = format!("__LbWire_{}", ty.name);
     let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
 
+    for (idx, variant) in variants.iter().enumerate() {
+        if let Some(fields) = &variant.fields {
+            render_wire_record(out, &format!("{wire_name}_V{idx}"), fields.fields());
+        }
+    }
+
     // Internal positional variants `__LbV0`..`__LbVn` avoid any user variant / keyword collisions.
     let _ = writeln!(out, "enum {wire_name} {{");
     for (idx, variant) in variants.iter().enumerate() {
+        if variant.fields.is_some() {
+            let _ = writeln!(out, "    __LbV{idx}({wire_name}_V{idx}),");
+            continue;
+        }
         match &variant.payload {
             None => {
                 let _ = writeln!(out, "    __LbV{idx},");
@@ -948,7 +987,7 @@ fn render_enum_wire_type(
     let _ = writeln!(out, "impl {wire_name} {{");
     out.push_str("    fn tag_name(&self) -> &'static str {\n        match self {\n");
     for (idx, variant) in variants.iter().enumerate() {
-        let pat = if variant.payload.is_some() {
+        let pat = if variant.has_payload() {
             format!("Self::__LbV{idx}(_)")
         } else {
             format!("Self::__LbV{idx}")
@@ -963,6 +1002,14 @@ fn render_enum_wire_type(
         "    fn serialize<S: ::serde::Serializer>(&self, __lb_ser: S) -> ::std::result::Result<S::Ok, S::Error> {\n        match self {\n",
     );
     for (idx, variant) in variants.iter().enumerate() {
+        if variant.fields.is_some() {
+            let _ = writeln!(
+                out,
+                "            Self::__LbV{idx}(__lb_p) => ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: __lb_p }}, __lb_ser),",
+                variant.name
+            );
+            continue;
+        }
         match &variant.payload {
             None => {
                 let _ = writeln!(
@@ -1008,6 +1055,13 @@ fn render_enum_wire_type(
     );
     for (idx, variant) in variants.iter().enumerate() {
         let _ = writeln!(out, "            {:?} => {{", variant.name);
+        if variant.fields.is_some() {
+            let _ = writeln!(
+                out,
+                "                if !__lb_w.value.as_ref().is_some_and(|v| v.is_object()) {{ return ::std::result::Result::Err(::serde::de::Error::custom(\"expected payload object\")); }}\n                let (_, __lb_val) = __lb_w.expect_payload::<{wire_name}_V{idx}>().map_err(::serde::de::Error::custom)?;\n                ::std::result::Result::Ok(Self::__LbV{idx}(__lb_val))\n            }}",
+            );
+            continue;
+        }
         match &variant.payload {
             None => {
                 out.push_str(
@@ -1065,15 +1119,15 @@ fn render_enum_wire_type(
         "    fn to_canonical_value(&self) -> ::lean_bridge_runtime::value::CanonicalValue {\n        match self {\n",
     );
     for (idx, variant) in variants.iter().enumerate() {
-        match &variant.payload {
-            None => {
+        match variant.has_payload() {
+            false => {
                 let _ = writeln!(
                     out,
                     "            Self::__LbV{idx} => ::lean_bridge_runtime::value::CanonicalValue::Enum {{ tag: {:?}.to_owned(), value: ::std::option::Option::None }},",
                     variant.name
                 );
             }
-            Some(_) => {
+            true => {
                 let _ = writeln!(
                     out,
                     "            Self::__LbV{idx}(__lb_p) => ::lean_bridge_runtime::value::CanonicalValue::Enum {{ tag: {:?}.to_owned(), value: ::std::option::Option::Some(::std::boxed::Box::new(::lean_bridge_runtime::value::ToCanonicalValue::to_canonical_value(__lb_p))) }},",
@@ -1092,6 +1146,32 @@ fn render_enum_wire_type(
     );
     out.push_str("    match __lb_v {\n");
     for (idx, variant) in variants.iter().enumerate() {
+        if let Some(fields) = &variant.fields {
+            let ctor = format!("{domain_path}::{}", variant.name);
+            let bindings = (0..fields.fields().len())
+                .map(|idx| format!("__lb_f{idx}"))
+                .collect::<Vec<_>>();
+            let pattern = render_variant_fields(&ctor, fields, &bindings);
+            let encoded = fields
+                .fields()
+                .iter()
+                .zip(&bindings)
+                .map(|(field, binding)| {
+                    let expr = match &field.ty {
+                        IrTypeRef::Primitive(_) => format!("*{binding}"),
+                        IrTypeRef::Model(dep) => format!("__lb_encode_{dep}({binding})"),
+                        IrTypeRef::Option(inner) => render_encode_option(inner, binding),
+                    };
+                    format!("{}: {expr}", field.name)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "        {pattern} => {wire_name}::__LbV{idx}({wire_name}_V{idx} {{ {encoded} }}),"
+            );
+            continue;
+        }
         match &variant.payload {
             None => {
                 let _ = writeln!(
@@ -1134,6 +1214,29 @@ fn render_enum_wire_type(
     );
     out.push_str("    match __lb_w {\n");
     for (idx, variant) in variants.iter().enumerate() {
+        if let Some(fields) = &variant.fields {
+            let ctor = format!("{domain_path}::{}", variant.name);
+            let decoded = fields
+                .fields()
+                .iter()
+                .map(|field| {
+                    let member = &field.name;
+                    match &field.ty {
+                        IrTypeRef::Primitive(_) => format!("__lb_p.{member}"),
+                        IrTypeRef::Model(dep) => format!("__lb_decode_{dep}(&__lb_p.{member})?"),
+                        IrTypeRef::Option(inner) => {
+                            render_decode_option(inner, &format!("&__lb_p.{member}"))
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            let expr = render_variant_fields(&ctor, fields, &decoded);
+            let _ = writeln!(
+                out,
+                "        {wire_name}::__LbV{idx}(__lb_p) => ::std::result::Result::Ok({expr}),"
+            );
+            continue;
+        }
         match &variant.payload {
             None => {
                 let _ = writeln!(
@@ -1240,7 +1343,42 @@ fn render_type_strategy(out: &mut String, ty: &IrTypeDef, ranges: &BTreeMap<Stri
     }
 }
 
+fn render_variant_fields(
+    ctor: &str,
+    fields: &crate::ir::IrVariantFields,
+    values: &[String],
+) -> String {
+    match fields {
+        crate::ir::IrVariantFields::Tuple(_) => format!("{ctor}({})", values.join(", ")),
+        crate::ir::IrVariantFields::Named(fields) => {
+            let members = fields
+                .iter()
+                .zip(values)
+                .map(|(field, value)| format!("{}: {value}", field.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{ctor} {{ {members} }}")
+        }
+    }
+}
+
 fn render_variant_strategy(enum_name: &str, variant: &crate::ir::IrEnumVariant) -> String {
+    if let Some(fields) = &variant.fields {
+        let strategies = fields
+            .fields()
+            .iter()
+            .map(|field| render_type_ref_strategy(&field.ty, None))
+            .collect::<Vec<_>>();
+        let (tuple_strategy, tuple_pattern) = render_tuple_strategy_and_pattern(&strategies, 0);
+        let bindings = (0..strategies.len())
+            .map(|idx| format!("__lb_f{idx}"))
+            .collect::<Vec<_>>();
+        let ctor = format!("__LbModel_{enum_name}::{}", variant.name);
+        let constructor = render_variant_fields(&ctor, fields, &bindings);
+        return format!(
+            "::proptest::strategy::Strategy::boxed(::proptest::strategy::Strategy::prop_map({tuple_strategy}, |{tuple_pattern}| {constructor}))"
+        );
+    }
     match &variant.payload {
         None => format!(
             "::proptest::strategy::Strategy::boxed(::proptest::strategy::Just(__LbModel_{enum_name}::{}))",
@@ -1421,7 +1559,22 @@ fn render_enumerators(
         );
         match &ty.kind {
             IrTypeKind::Struct { fields } => {
-                let body = render_struct_enum_level(&ty.name, &model_ty, fields, ranges, 0);
+                let iterators = fields
+                    .iter()
+                    .map(|field| {
+                        let custom_range =
+                            ranges.get(&format!("{}.{}", ty.name, field.name)).copied();
+                        render_type_ref_enum_expr(&field.ty, custom_range)
+                    })
+                    .collect::<Vec<_>>();
+                let ctor_fields = fields
+                    .iter()
+                    .zip(enum_product_arguments(fields.len()))
+                    .map(|(field, arg)| format!("{}: {arg}", field.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ctor = format!("{model_ty} {{ {ctor_fields} }}");
+                let body = render_enum_product_level(&iterators, &ctor, &model_ty, 0);
                 let _ = writeln!(out, "    {body}");
             }
             IrTypeKind::Enum { variants } => {
@@ -1432,6 +1585,22 @@ fn render_enumerators(
                 );
                 out.push_str("        match __lb_idx {\n");
                 for (idx, variant) in variants.iter().enumerate() {
+                    if let Some(fields) = &variant.fields {
+                        let iterators = fields
+                            .fields()
+                            .iter()
+                            .map(|field| render_type_ref_enum_expr(&field.ty, None))
+                            .collect::<Vec<_>>();
+                        let ctor_path = format!("{model_ty}::{}", variant.name);
+                        let ctor = render_variant_fields(
+                            &ctor_path,
+                            fields,
+                            &enum_product_arguments(iterators.len()),
+                        );
+                        let product = render_enum_product_level(&iterators, &ctor, &model_ty, 0);
+                        let _ = writeln!(out, "            {idx} => {product},");
+                        continue;
+                    }
                     match &variant.payload {
                         None => {
                             let _ = writeln!(
@@ -1483,17 +1652,25 @@ fn render_type_ref_enum_expr(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>
     }
 }
 
-fn render_struct_enum_level(
-    struct_name: &str,
+fn enum_product_arguments(len: usize) -> Vec<String> {
+    (0..len)
+        .map(|idx| {
+            if idx + 1 == len {
+                format!("__lb_f{idx}")
+            } else {
+                format!("::std::clone::Clone::clone(&__lb_f{idx})")
+            }
+        })
+        .collect()
+}
+
+fn render_enum_product_level(
+    iterators: &[String],
+    ctor: &str,
     model_ty: &str,
-    fields: &[crate::ir::IrStructField],
-    ranges: &BTreeMap<String, RangeSpec>,
     idx: usize,
 ) -> String {
-    let field = &fields[idx];
-    let range_key = format!("{struct_name}.{}", field.name);
-    let custom_range = ranges.get(&range_key).copied();
-    let iter_expr = render_type_ref_enum_expr(&field.ty, custom_range);
+    let iter_expr = &iterators[idx];
 
     let mut clones = String::new();
     for j in 0..idx {
@@ -1503,27 +1680,12 @@ fn render_struct_enum_level(
         );
     }
 
-    if idx + 1 == fields.len() {
-        let mut ctor_fields = String::new();
-        for (j, f) in fields.iter().enumerate() {
-            if j > 0 {
-                ctor_fields.push_str(", ");
-            }
-            if j == idx {
-                let _ = write!(ctor_fields, "{}: __lb_f{j}", f.name);
-            } else {
-                let _ = write!(
-                    ctor_fields,
-                    "{}: ::std::clone::Clone::clone(&__lb_f{j})",
-                    f.name
-                );
-            }
-        }
+    if idx + 1 == iterators.len() {
         format!(
-            "::std::boxed::Box::new({{{clones}{iter_expr}.map(move |__lb_f{idx}| {model_ty} {{ {ctor_fields} }})}}) as ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>>"
+            "::std::boxed::Box::new({{{clones}{iter_expr}.map(move |__lb_f{idx}| {ctor})}}) as ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>>"
         )
     } else {
-        let inner = render_struct_enum_level(struct_name, model_ty, fields, ranges, idx + 1);
+        let inner = render_enum_product_level(iterators, ctor, model_ty, idx + 1);
         format!(
             "::std::boxed::Box::new({{{clones}{iter_expr}.flat_map(move |__lb_f{idx}| {inner})}}) as ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>>"
         )
@@ -2009,10 +2171,12 @@ mod tests {
                             IrEnumVariant {
                                 name: "Inc".to_owned(),
                                 payload: None,
+                                fields: None,
                             },
                             IrEnumVariant {
                                 name: "Dec".to_owned(),
                                 payload: None,
+                                fields: None,
                             },
                         ],
                     },
@@ -2024,10 +2188,12 @@ mod tests {
                             IrEnumVariant {
                                 name: "Full".to_owned(),
                                 payload: None,
+                                fields: None,
                             },
                             IrEnumVariant {
                                 name: "Empty".to_owned(),
                                 payload: None,
+                                fields: None,
                             },
                         ],
                     },
@@ -2088,6 +2254,7 @@ mod tests {
             variants: vec![IrEnumVariant {
                 name: "Ping".to_owned(),
                 payload: None,
+                fields: None,
             }],
         };
 

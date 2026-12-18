@@ -187,6 +187,65 @@ pub struct IrEnumVariant {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<IrTypeRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<IrVariantFields>,
+}
+
+/// Named and multi-field tuple payloads use a JSON object under the variant's value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "fields", rename_all = "snake_case")]
+pub enum IrVariantFields {
+    Tuple(Vec<IrStructField>),
+    Named(Vec<IrStructField>),
+}
+
+impl IrVariantFields {
+    pub(crate) fn fields(&self) -> &[IrStructField] {
+        match self {
+            Self::Tuple(fields) | Self::Named(fields) => fields,
+        }
+    }
+}
+
+impl IrEnumVariant {
+    pub(crate) fn type_refs(&self) -> impl Iterator<Item = &IrTypeRef> {
+        self.payload.iter().chain(
+            self.fields
+                .iter()
+                .flat_map(|fields| fields.fields().iter().map(|field| &field.ty)),
+        )
+    }
+
+    pub(crate) fn has_payload(&self) -> bool {
+        self.payload.is_some() || self.fields.is_some()
+    }
+
+    pub(crate) fn valid_fields(&self) -> bool {
+        let Some(fields) = &self.fields else {
+            return true;
+        };
+        if self.payload.is_some() {
+            return false;
+        }
+        match fields {
+            IrVariantFields::Tuple(fields) => {
+                fields.len() >= 2
+                    && fields
+                        .iter()
+                        .enumerate()
+                        .all(|(idx, field)| field.name == format!("_{idx}"))
+            }
+            IrVariantFields::Named(fields) => {
+                let mut names = std::collections::BTreeSet::new();
+                !fields.is_empty()
+                    && fields.iter().all(|field| {
+                        crate::ident::is_rust_lean_ident(&field.name)
+                            && !crate::ident::is_lean_struct_field_collision(&field.name)
+                            && names.insert(&field.name)
+                    })
+            }
+        }
+    }
 }
 
 /// User-defined model kind (`struct` or `enum`).
@@ -209,11 +268,9 @@ impl IrTypeDef {
     pub(crate) fn type_refs(&self) -> Box<dyn Iterator<Item = &IrTypeRef> + '_> {
         match &self.kind {
             IrTypeKind::Struct { fields } => Box::new(fields.iter().map(|field| &field.ty)),
-            IrTypeKind::Enum { variants } => Box::new(
-                variants
-                    .iter()
-                    .filter_map(|variant| variant.payload.as_ref()),
-            ),
+            IrTypeKind::Enum { variants } => {
+                Box::new(variants.iter().flat_map(IrEnumVariant::type_refs))
+            }
         }
     }
 }

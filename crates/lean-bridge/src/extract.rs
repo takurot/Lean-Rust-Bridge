@@ -9,7 +9,8 @@ use crate::ident::{
 };
 use crate::ir::{
     normalize_source_rel_path, IrDocument, IrEnumVariant, IrMappingRules, IrPrimitive,
-    IrStructField, IrTransition, IrTypeDef, IrTypeKind, IrTypeRef, IR_SCHEMA_VERSION,
+    IrStructField, IrTransition, IrTypeDef, IrTypeKind, IrTypeRef, IrVariantFields,
+    IR_SCHEMA_VERSION,
 };
 use crate::test_gen::compute_coverage_spec;
 use lean_bridge_runtime::coverage::VerificationMode;
@@ -125,7 +126,13 @@ struct ParsedField {
 struct ParsedVariant {
     name: String,
     payload: Option<Type>,
+    fields: Option<ParsedVariantFields>,
     loc: SourceLocation,
+}
+
+enum ParsedVariantFields {
+    Tuple(Vec<ParsedField>),
+    Named(Vec<ParsedField>),
 }
 
 enum ParsedModelKind {
@@ -395,9 +402,37 @@ pub fn extract_from_str(
                         ),
                         None => None,
                     };
+                    let fields = v.fields.as_ref().map(|fields| {
+                        let (parsed, named) = match fields {
+                            ParsedVariantFields::Tuple(fields) => (fields, false),
+                            ParsedVariantFields::Named(fields) => (fields, true),
+                        };
+                        let fields = parsed
+                            .iter()
+                            .filter_map(|field| {
+                                resolve_field_or_payload_type(
+                                    &norm_path,
+                                    &field.ty,
+                                    &model_indices,
+                                    &symbols,
+                                    &mut diags,
+                                )
+                                .map(|ty| IrStructField {
+                                    name: field.name.clone(),
+                                    ty,
+                                })
+                            })
+                            .collect();
+                        if named {
+                            IrVariantFields::Named(fields)
+                        } else {
+                            IrVariantFields::Tuple(fields)
+                        }
+                    });
                     ir_variants.push(IrEnumVariant {
                         name: v.name.clone(),
                         payload,
+                        fields,
                     });
                 }
                 IrTypeKind::Enum {
@@ -1474,36 +1509,58 @@ fn parse_model_enum(
                 "remove the explicit `= ...` discriminant",
             ));
         }
-        let payload = match &v.fields {
-            Fields::Unit => None,
-            Fields::Unnamed(uf) if uf.unnamed.len() == 1 => {
-                let field = &uf.unnamed[0];
-                check_no_cfg_attrs(path, &field.attrs, diags);
-                reject_any_directive_in_attrs(
-                    path,
-                    &field.attrs,
-                    "MISPLACED_DIRECTIVE",
-                    "on an enum variant payload",
-                    diags,
-                );
-                Some(field.ty.clone())
-            }
-            other => {
+        let mut seen_fields = HashSet::new();
+        let mut parsed_fields = Vec::with_capacity(v.fields.len());
+        for (idx, field) in v.fields.iter().enumerate() {
+            check_no_cfg_attrs(path, &field.attrs, diags);
+            reject_any_directive_in_attrs(
+                path,
+                &field.attrs,
+                "MISPLACED_DIRECTIVE",
+                "on an enum variant payload",
+                diags,
+            );
+            let field_name = match &field.ident {
+                None => format!("_{idx}"),
+                Some(ident) => validate_ident(path, ident, IdentRole::StructField, diags),
+            };
+            if !seen_fields.insert(field_name.clone()) {
                 diags.push(make_diag(
                     path,
-                    Some(other.span()),
-                    "UNSUPPORTED_ENUM_VARIANT",
-                    format!(
-                        "variant '{name}::{vname}' must be unit or single-payload tuple `Variant(T)`"
-                    ),
-                    "convert struct or multi-payload variants to unit or single-payload tuple",
+                    Some(field.span()),
+                    "DUPLICATE_MEMBER",
+                    format!("duplicate field '{field_name}' in variant '{name}::{vname}'"),
+                    "use unique field names",
                 ));
-                None
             }
+            parsed_fields.push(ParsedField {
+                name: field_name,
+                ty: field.ty.clone(),
+                loc: span_loc(field.span()),
+            });
+        }
+        let (payload, fields) = match &v.fields {
+            Fields::Unit => (None, None),
+            Fields::Unnamed(_) if parsed_fields.len() == 1 => {
+                (parsed_fields.pop().map(|field| field.ty), None)
+            }
+            _ if parsed_fields.is_empty() => {
+                diags.push(make_diag(
+                    path,
+                    Some(v.fields.span()),
+                    "UNSUPPORTED_ENUM_VARIANT",
+                    format!("variant '{name}::{vname}' has an empty payload"),
+                    "remove the empty payload delimiters to declare a unit variant",
+                ));
+                (None, None)
+            }
+            Fields::Unnamed(_) => (None, Some(ParsedVariantFields::Tuple(parsed_fields))),
+            Fields::Named(_) => (None, Some(ParsedVariantFields::Named(parsed_fields))),
         };
         variants.push(ParsedVariant {
             name: vname,
             payload,
+            fields,
             loc: span_loc(v.ident.span()),
         });
     }
@@ -1876,19 +1933,13 @@ fn validate_transition_signature(
     let event_name = match arg2_ref {
         Some(IrTypeRef::Model(name)) => {
             let idx = model_indices[&name];
-            let is_unit_enum = matches!(
-                &ir_types[idx].kind,
-                IrTypeKind::Enum { variants } if variants.iter().all(|v| v.payload.is_none())
-            );
-            if !is_unit_enum {
+            if !matches!(&ir_types[idx].kind, IrTypeKind::Enum { .. }) {
                 diags.push(make_diag(
                     path,
                     Some(trans.arg2.span()),
                     "INVALID_EVENT_TYPE",
-                    format!(
-                        "second transition argument (`Event` type '{name}') must be a unit-only enum in MVP"
-                    ),
-                    "define `Event` as an enum whose variants carry no payloads",
+                    format!("second transition argument (`Event` type '{name}') must be an enum"),
+                    "define `Event` as an enum",
                 ));
                 None
             } else {
@@ -1901,10 +1952,10 @@ fn validate_transition_signature(
                 Some(trans.arg2.span()),
                 "INVALID_EVENT_TYPE",
                 format!(
-                    "second transition argument (`Event`) must be a unit-only enum model, not `{}`",
+                    "second transition argument (`Event`) must be an enum model, not `{}`",
                     p.rust_name()
                 ),
-                "pass a unit-only `@lean_bridge model` enum as the second parameter",
+                "pass an `@lean_bridge model` enum as the second parameter",
             ));
             None
         }
@@ -2192,7 +2243,7 @@ mod tests {
     use super::*;
     use crate::cargo_meta::resolve_cargo_lib;
     use crate::config::{Config, LoadedConfig, RangeSpec, ResolvedPaths};
-    use crate::ir::{IrPrimitive, IrTypeKind, IrTypeRef, IR_SCHEMA_VERSION};
+    use crate::ir::{IrPrimitive, IrTypeKind, IrTypeRef, IrVariantFields, IR_SCHEMA_VERSION};
     use lean_bridge_runtime::test_support::TestTempDir;
     use std::fs;
 
@@ -2390,6 +2441,31 @@ pub fn step(_state: State, _ev: Event) -> ::core::result::Result<State, Error> {
         let reordered_variants = COUNTER_SRC.replace("Inc,\n    Dec,", "Dec,\n    Inc,");
         let d_var = extract_from_str(&reordered_variants, &counter_ctx()).unwrap();
         assert_ne!(base.ir_digest, d_var.ir_digest);
+    }
+
+    #[test]
+    fn extracts_positional_and_named_payload_events() {
+        let source = COUNTER_SRC.replace(
+            "    Inc,",
+            "    Inc(bool, u8),\n    Set { enabled: bool, limit: u8 },",
+        );
+        let output =
+            extract_from_str(&source, &counter_ctx()).expect("payload events are supported");
+        let event = output
+            .ir
+            .types
+            .iter()
+            .find(|ty| ty.name == "Event")
+            .unwrap();
+        let IrTypeKind::Enum { variants } = &event.kind else {
+            panic!("expected Event enum");
+        };
+        assert_eq!(variants.len(), 3);
+        let rendered = serde_json::to_value(variants).unwrap();
+        assert_eq!(rendered[0]["fields"]["kind"], "tuple");
+        assert_eq!(rendered[0]["fields"]["fields"][0]["name"], "_0");
+        assert_eq!(rendered[1]["fields"]["kind"], "named");
+        assert_eq!(rendered[1]["fields"]["fields"][1]["name"], "limit");
     }
 
     #[test]
@@ -2640,11 +2716,11 @@ pub const fn step(s: State, _e: Event) -> std::result::Result<State, Error> {
             "ENUM_DISCRIMINANT",
         );
         assert_code(
-            &COUNTER_SRC.replace("Full,", "Full(u8, u8),"),
+            &COUNTER_SRC.replace("Full,", "Full(),"),
             "UNSUPPORTED_ENUM_VARIANT",
         );
         assert_code(
-            &COUNTER_SRC.replace("Inc,", "Inc(u8),"),
+            &COUNTER_SRC.replace("e: Event", "e: State"),
             "INVALID_EVENT_TYPE",
         );
         assert_code(
