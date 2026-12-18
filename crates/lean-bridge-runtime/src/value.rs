@@ -21,6 +21,8 @@ pub enum CanonicalValue {
     I16(i16),
     I32(i32),
     I64(i64),
+    Text(String),
+    Sequence(Vec<CanonicalValue>),
     Struct(BTreeMap<String, CanonicalValue>),
     Enum {
         tag: String,
@@ -41,6 +43,10 @@ impl CanonicalValue {
             Self::I16(n) => serde_json::Value::String(n.to_string()),
             Self::I32(n) => serde_json::Value::String(n.to_string()),
             Self::I64(n) => serde_json::Value::String(n.to_string()),
+            Self::Text(s) => serde_json::Value::String(s.clone()),
+            Self::Sequence(items) => {
+                serde_json::Value::Array(items.iter().map(Self::to_json_value).collect())
+            }
             Self::Struct(fields) => {
                 let mut map = serde_json::Map::with_capacity(fields.len());
                 for (k, v) in fields {
@@ -72,6 +78,8 @@ impl Serialize for CanonicalValue {
             Self::I16(n) => serializer.serialize_str(&n.to_string()),
             Self::I32(n) => serializer.serialize_str(&n.to_string()),
             Self::I64(n) => serializer.serialize_str(&n.to_string()),
+            Self::Text(s) => serializer.serialize_str(s),
+            Self::Sequence(items) => items.serialize(serializer),
             Self::Struct(fields) => {
                 let mut map = serializer.serialize_map(Some(fields.len()))?;
                 for (k, v) in fields {
