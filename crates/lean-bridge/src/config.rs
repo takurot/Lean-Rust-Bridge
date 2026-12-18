@@ -4,12 +4,13 @@ use crate::ident::{
     is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_module_path,
     is_valid_target_id_ident,
 };
+use crate::ir::normalize_source_rel_path;
 use lean_bridge_runtime::coverage::{VerificationMode, DEFAULT_EXHAUSTIVE_THRESHOLD};
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::strict_json::parse_u64_str;
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -125,6 +126,16 @@ pub struct TargetConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct GenerationConfig {
     pub ranges: BTreeMap<String, RangeSpec>,
+    pub state_generator: Option<String>,
+    pub max_lengths: BTreeMap<String, u32>,
+}
+
+/// Optional random event traces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TraceConfig {
+    pub max_events: usize,
+    pub on_error: lean_bridge_runtime::record::TraceErrorPolicy,
 }
 
 /// `[verification]` section of `lean-bridge.toml`.
@@ -132,6 +143,7 @@ pub struct GenerationConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct VerificationConfig {
     pub oracle_mode: String,
+    pub trace: Option<TraceConfig>,
     pub mode: VerificationMode,
     #[serde(deserialize_with = "deserialize_u64_flex")]
     pub exhaustive_threshold: u64,
@@ -147,6 +159,7 @@ impl Default for VerificationConfig {
     fn default() -> Self {
         Self {
             oracle_mode: "bridge".to_owned(),
+            trace: None,
             mode: VerificationMode::Random,
             exhaustive_threshold: DEFAULT_EXHAUSTIVE_THRESHOLD,
             proptest_cases: 1000,
@@ -271,6 +284,16 @@ impl Config {
             ));
         }
 
+        if let Some(generator) = &self.generation.state_generator {
+            if !is_valid_module_path(generator) {
+                return Err(err(
+                    "generation.state_generator",
+                    &format!("invalid crate-relative Rust function path '{generator}'"),
+                    "use plain ASCII Rust identifiers separated by `::`, such as `generators::state`",
+                ));
+            }
+        }
+
         for (key, range) in &self.generation.ranges {
             validate_range_key(source_label, key)?;
             if range.min > range.max {
@@ -291,6 +314,23 @@ impl Config {
                 ),
                 "set `oracle_mode = \"bridge\"`",
             ));
+        }
+        if let Some(trace) = self.verification.trace {
+            use lean_bridge_runtime::record::MAX_TRACE_EVENTS;
+            if !(2..=MAX_TRACE_EVENTS).contains(&trace.max_events) {
+                return Err(err(
+                    "verification.trace.max_events",
+                    "trace length bound is outside the supported range",
+                    "set max_events between 2 and 64",
+                ));
+            }
+            if self.verification.mode != VerificationMode::Random {
+                return Err(err(
+                    "verification.mode",
+                    "trace testing requires random mode",
+                    "set mode = \"random\" with verification.trace",
+                ));
+            }
         }
         if self.verification.proptest_cases == 0 {
             return Err(err(
@@ -340,6 +380,10 @@ impl LoadedConfig {
             reason: e.to_string(),
         })?;
         let config = Config::parse_str(&content, config_path)?;
+        Ok(Self::from_config(config_path, config))
+    }
+
+    fn from_config(config_path: &Path, config: Config) -> Self {
         let base_dir = normalize_base_dir(config_path);
         let resolved = ResolvedPaths {
             rust_manifest: base_dir.join(&config.project.rust_manifest),
@@ -348,13 +392,268 @@ impl LoadedConfig {
             target_source: base_dir.join(&config.target.source),
             cases_file: base_dir.join(&config.target.cases_file),
         };
-        Ok(Self {
+        Self {
             config_path: config_path.to_path_buf(),
             base_dir,
             config,
             resolved,
-        })
+        }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiConfig {
+    schema_version: u32,
+    project: MultiProject,
+    #[serde(default)]
+    generation: GenerationConfig,
+    #[serde(default)]
+    verification: VerificationConfig,
+    targets: Vec<MultiEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiProject {
+    rust_manifest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MultiEntry {
+    id: String,
+    source: String,
+    module: String,
+    transition: String,
+    cases_file: String,
+    lean_dir: String,
+    generated_tests_path: String,
+    generation: Option<GenerationConfig>,
+    verification: Option<VerificationConfig>,
+}
+
+impl MultiConfig {
+    fn into_configs(self, path: &Path) -> Result<Vec<Config>, ConfigError> {
+        if self.targets.is_empty() {
+            return Err(multi_error(
+                path,
+                "targets",
+                "at least one [[targets]] entry is required",
+            ));
+        }
+        let mut ids = BTreeSet::new();
+        let mut lean_dirs = BTreeSet::<String>::new();
+        let mut tests = BTreeSet::<String>::new();
+        let mut test_names = BTreeSet::new();
+        let mut cases = BTreeSet::new();
+        let mut configs = Vec::with_capacity(self.targets.len());
+
+        for entry in self.targets {
+            let mut config = Config {
+                schema_version: self.schema_version,
+                project: ProjectConfig {
+                    rust_manifest: self.project.rust_manifest.clone(),
+                    lean_dir: entry.lean_dir,
+                    generated_tests_path: entry.generated_tests_path,
+                },
+                target: TargetConfig {
+                    id: entry.id,
+                    source: entry.source,
+                    module: entry.module,
+                    transition: entry.transition,
+                    cases_file: entry.cases_file,
+                },
+                generation: entry.generation.unwrap_or_else(|| self.generation.clone()),
+                verification: entry
+                    .verification
+                    .unwrap_or_else(|| self.verification.clone()),
+            };
+
+            config.validate(path)?;
+            for (field, value) in [
+                ("lean_dir", &mut config.project.lean_dir),
+                (
+                    "generated_tests_path",
+                    &mut config.project.generated_tests_path,
+                ),
+                ("cases_file", &mut config.target.cases_file),
+                ("source", &mut config.target.source),
+            ] {
+                *value = normalize_source_rel_path(value)
+                    .map_err(|reason| multi_error(path, field, &reason))?;
+            }
+            let id = &config.target.id;
+            if !ids.insert(id.to_ascii_lowercase()) {
+                return Err(multi_error(path, "id", &format!("duplicate ID '{id}'")));
+            }
+            let dir = config.project.lean_dir.to_lowercase();
+            if lean_dirs.iter().any(|other| {
+                Path::new(other).starts_with(&dir) || Path::new(&dir).starts_with(other)
+            }) {
+                return Err(multi_error(
+                    path,
+                    "lean_dir",
+                    &format!("target '{id}' overlaps another target's Lean directory"),
+                ));
+            }
+            lean_dirs.insert(dir);
+            let test = config.project.generated_tests_path.to_lowercase();
+            let test_name = Path::new(&test).file_stem();
+            if tests.iter().any(|other| {
+                Path::new(other).starts_with(&test) || Path::new(&test).starts_with(other)
+            }) || !test_names.insert(test_name.expect("validated .rs path").to_owned())
+            {
+                return Err(multi_error(
+                    path,
+                    "generated_tests_path",
+                    &format!("target '{id}' needs a unique Cargo integration test filename"),
+                ));
+            }
+            tests.insert(test);
+            if !cases.insert(config.target.cases_file.to_lowercase()) {
+                return Err(multi_error(
+                    path,
+                    "cases_file",
+                    &format!("target '{id}' needs its own fixtures file"),
+                ));
+            }
+            configs.push(config);
+        }
+
+        for config in &configs {
+            let cases = config.target.cases_file.to_lowercase();
+            if lean_dirs.iter().any(|dir| {
+                let path = Path::new(&cases);
+                ["Generated", "Models", "Proofs", ".lake"]
+                    .into_iter()
+                    .any(|reserved| {
+                        path.starts_with(Path::new(dir).join(reserved.to_ascii_lowercase()))
+                    })
+                    || [
+                        "lakefile.lean",
+                        "lakefile.toml",
+                        "lake-manifest.json",
+                        "lean-toolchain",
+                    ]
+                    .into_iter()
+                    .any(|reserved| path == Path::new(dir).join(reserved))
+            }) {
+                return Err(multi_error(
+                    path,
+                    "cases_file",
+                    "fixtures must not overlap Lean sources, toolchain files, or build output",
+                ));
+            }
+            if tests.contains(&config.target.source.to_lowercase())
+                || tests.contains(&cases)
+                || lean_dirs.iter().any(|dir| {
+                    Path::new(&config.project.generated_tests_path.to_lowercase()).starts_with(dir)
+                })
+            {
+                return Err(multi_error(
+                    path,
+                    "generated_tests_path",
+                    "generated tests must not overlap target sources, fixtures, or Lean directories",
+                ));
+            }
+        }
+        Ok(configs)
+    }
+}
+
+fn multi_error(path: &Path, field: &str, reason: &str) -> ConfigError {
+    ConfigError::Validation {
+        path: path.to_owned(),
+        field: format!("targets.{field}"),
+        reason: reason.to_owned(),
+        hint: "use independent target IDs, Lake packages, integration tests and fixture paths"
+            .to_owned(),
+    }
+}
+
+/// Parses both config layouts for authority matching against a Git ref.
+pub(crate) fn parse_config_set(input: &str, path: &Path) -> Result<Vec<Config>, ConfigError> {
+    match toml::from_str::<toml::Table>(input) {
+        Ok(table) if table.contains_key("targets") => parse_multi_config(table, path),
+        _ => Config::parse_str(input, path).map(|cfg| vec![cfg]),
+    }
+}
+
+fn parse_multi_config(table: toml::Table, path: &Path) -> Result<Vec<Config>, ConfigError> {
+    let parsed: MultiConfig =
+        table
+            .try_into()
+            .map_err(|e: toml::de::Error| ConfigError::ParseToml {
+                path: path.to_owned(),
+                reason: e.to_string(),
+            })?;
+    parsed.into_configs(path)
+}
+
+pub(crate) struct MultiConfigSet {
+    pub(crate) targets: Vec<LoadedConfig>,
+    pub(crate) tests: BTreeSet<String>,
+}
+
+pub(crate) fn load_multi_config(path: &Path) -> Option<Result<MultiConfigSet, ConfigError>> {
+    let input = fs::read_to_string(path).ok()?;
+    let table: toml::Table = toml::from_str(&input).ok()?;
+    if !table.contains_key("targets") {
+        return None;
+    }
+    Some(parse_multi_config(table, path).and_then(|configs| {
+        let targets: Vec<_> = configs
+            .into_iter()
+            .map(|config| LoadedConfig::from_config(path, config))
+            .collect();
+        preflight_target_paths(&targets)?;
+        let tests = targets
+            .iter()
+            .map(|loaded| loaded.config.project.generated_tests_path.clone())
+            .collect();
+        Ok(MultiConfigSet { targets, tests })
+    }))
+}
+
+fn preflight_target_paths(targets: &[LoadedConfig]) -> Result<(), ConfigError> {
+    for loaded in targets {
+        let artifact_dir = format!("target/lean-bridge/{}", loaded.config.target.id);
+        for (field, rel) in [
+            ("lean_dir", &loaded.config.project.lean_dir),
+            (
+                "generated_tests_path",
+                &loaded.config.project.generated_tests_path,
+            ),
+            ("cases_file", &loaded.config.target.cases_file),
+            ("source", &loaded.config.target.source),
+            ("artifact_dir", &artifact_dir),
+        ] {
+            let mut absolute = loaded.base_dir.clone();
+            for component in Path::new(rel).components() {
+                absolute.push(component);
+                match fs::symlink_metadata(&absolute) {
+                    Ok(meta) if meta.is_symlink() => {
+                        return Err(multi_error(
+                            &loaded.config_path,
+                            field,
+                            &format!(
+                                "symbolic link '{}' in target '{}' layout",
+                                absolute.display(),
+                                loaded.config.target.id
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(err) => {
+                        return Err(multi_error(&loaded.config_path, field, &err.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_rel_path(source_label: &Path, field: &str, raw: &str) -> Result<(), ConfigError> {
@@ -514,6 +813,149 @@ seed = 42
 oracle_timeout_ms = 5000
 test_timeout_ms = 120000
 "#;
+
+    #[test]
+    fn multi_target_config_rejects_conflicting_file_ownership() {
+        const FIRST: &str = r#"
+schema_version = 1
+[project]
+rust_manifest = "Cargo.toml"
+
+[[targets]]
+id = "Counter"
+source = "src/counter.rs"
+module = "counter"
+transition = "step"
+cases_file = "cases/counter.jsonl"
+lean_dir = "spec/counter"
+generated_tests_path = "tests/counter.rs"
+"#;
+        const SECOND: &str = r#"
+[[targets]]
+id = "Ledger"
+source = "src/ledger.rs"
+module = "ledger"
+transition = "step"
+cases_file = "cases/ledger.jsonl"
+lean_dir = "spec/ledger"
+generated_tests_path = "tests/ledger.rs"
+"#;
+        let label = Path::new("lean-bridge.toml");
+        assert_eq!(
+            parse_config_set(&format!("{FIRST}{SECOND}"), label)
+                .unwrap()
+                .len(),
+            2
+        );
+        let cases = [
+            ("Ledger", "counter", "targets.id"),
+            ("spec/ledger", "spec", "targets.lean_dir"),
+            ("spec/ledger", "spec/counter/nested", "targets.lean_dir"),
+            (
+                "tests/ledger.rs",
+                "other/counter.rs",
+                "targets.generated_tests_path",
+            ),
+            (
+                "cases/ledger.jsonl",
+                "cases/counter.jsonl",
+                "targets.cases_file",
+            ),
+            (
+                "cases/ledger.jsonl",
+                "spec/counter/Generated/ledger.jsonl",
+                "targets.cases_file",
+            ),
+            (
+                "cases/ledger.jsonl",
+                "spec/counter/lakefile.toml",
+                "targets.cases_file",
+            ),
+            (
+                "src/ledger.rs",
+                "tests/counter.rs",
+                "targets.generated_tests_path",
+            ),
+            (
+                "cases/ledger.jsonl",
+                "tests/counter.rs",
+                "targets.generated_tests_path",
+            ),
+            (
+                "tests/ledger.rs",
+                "spec/counter/ledger.rs",
+                "targets.generated_tests_path",
+            ),
+        ];
+        for (original, conflicting, expected_field) in cases {
+            let source = format!("{FIRST}{}", SECOND.replace(original, conflicting));
+            let err = parse_config_set(&source, label).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Validation { field, .. } if field == expected_field),
+                "{conflicting}: {err}"
+            );
+        }
+        let err = parse_config_set(
+            "schema_version = 1\ntargets = []\n[project]\nrust_manifest = \"Cargo.toml\"\n",
+            label,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Validation { field, .. } if field == "targets.targets"));
+    }
+
+    #[test]
+    fn config_reports_invalid_trace_settings_and_paths() {
+        let label = Path::new("lean-bridge.toml");
+        for (suffix, expected_field) in [
+            ("\n[verification.trace]\nmax_events = 1\non_error = \"keep_state\"\n", "verification.trace.max_events"),
+            ("\nmode = \"auto\"\n[verification.trace]\nmax_events = 8\non_error = \"keep_state\"\n", "verification.mode"),
+        ] {
+            let err = Config::parse_str(&format!("{VALID_TOML}{suffix}"), label).unwrap_err();
+            assert!(matches!(&err, ConfigError::Validation { field, .. } if field == expected_field), "{err}");
+        }
+        for invalid in ["", "/Cargo.toml", "\\Cargo.toml", "C:/Cargo.toml"] {
+            let config = VALID_TOML.replace("Cargo.toml", &invalid.replace('\\', "\\\\"));
+            let err = Config::parse_str(&config, label).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Validation { field, .. } if field == "project.rust_manifest"),
+                "{err}"
+            );
+        }
+        let config = VALID_TOML.replace("src/counter.rs", "src/counter.rs/");
+        let err = Config::parse_str(&config, label).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Validation { field, .. } if field == "target.source"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn parses_plain_crate_relative_state_generator_path() {
+        let config_with_hook = |path| {
+            VALID_TOML.replace(
+                "[generation.ranges]",
+                &format!("[generation]\nstate_generator = {path:?}\n\n[generation.ranges]"),
+            )
+        };
+        let as_config = Path::new("lean-bridge.toml");
+        assert!(Config::parse_str(&config_with_hook("counter::state_strategy"), as_config).is_ok());
+        for path in [
+            "",
+            "crate::state_strategy",
+            "::other::strategy",
+            "make()",
+            "生成",
+        ] {
+            assert!(
+                matches!(
+                    Config::parse_str(&config_with_hook(path), as_config),
+                    Err(ConfigError::Validation { field, .. })
+                        if field == "generation.state_generator"
+                ),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn parses_valid_full_config_and_minimal_defaults() {

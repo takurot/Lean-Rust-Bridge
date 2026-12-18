@@ -6,6 +6,7 @@
 
 pub mod audit;
 pub mod cases;
+pub mod collections;
 pub mod coverage;
 pub mod harness;
 pub mod oracle;

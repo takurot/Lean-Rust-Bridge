@@ -163,6 +163,25 @@ mod tests {
     }
 
     #[test]
+    fn fixture_line_limit_accepts_exact_size_and_reports_oversize_line() {
+        let case = r#"{"state":true,"event":{"tag":"Inc"},"expected":false}"#;
+        let exact_size = format!("{case}{}", " ".repeat(MAX_LINE_BYTES - case.len()));
+        let load = |input: &str| {
+            load_regression_cases_from_str::<bool, WireUnitEnum, bool, _>(input, &[], |event| {
+                &event.tag
+            })
+        };
+        assert_eq!(load(&format!("{exact_size}\r\n")).unwrap().len(), 1);
+        assert!(matches!(
+            load(&format!("{case}\n{exact_size} ")),
+            Err(CasesError::LineTooLong {
+                line: 2,
+                limit: MAX_LINE_BYTES
+            })
+        ));
+    }
+
+    #[test]
     fn loads_valid_cases_and_enforces_event_coverage_and_strict_jsonl_rules() {
         let required = vec!["Inc".to_owned(), "Dec".to_owned()];
         let valid_jsonl = concat!(

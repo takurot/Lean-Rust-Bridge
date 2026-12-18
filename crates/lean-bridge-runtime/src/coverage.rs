@@ -86,12 +86,40 @@ pub enum DomainSchema {
         max: u64,
         boundaries: Vec<u64>,
     },
+    Int {
+        min: i64,
+        max: i64,
+        boundaries: Vec<i64>,
+    },
+    BoundedString {
+        max_bytes: u32,
+    },
+    BoundedVec {
+        max_len: u32,
+        element: Box<DomainSchema>,
+    },
     Struct {
         fields: Vec<(String, DomainSchema)>,
     },
     Enum {
         variants: Vec<(String, Option<DomainSchema>)>,
     },
+}
+
+fn signed_value(value: &CanonicalValue) -> Option<i64> {
+    match value {
+        CanonicalValue::I8(n) => Some(i64::from(*n)),
+        CanonicalValue::I16(n) => Some(i64::from(*n)),
+        CanonicalValue::I32(n) => Some(i64::from(*n)),
+        CanonicalValue::I64(n) => Some(*n),
+        _ => None,
+    }
+}
+
+fn collect_collection_boundary(path: &str, length: usize, max: u32, hits: &mut BTreeSet<String>) {
+    if length <= max as usize && (length <= 1 || length == max as usize) {
+        hits.insert(format!("{path}.length={length}"));
+    }
 }
 
 impl DomainSchema {
@@ -109,6 +137,16 @@ impl DomainSchema {
                 (*min..=*max).contains(&u64::from(*n))
             }
             (Self::Uint { min, max, .. }, CanonicalValue::U64(n)) => (*min..=*max).contains(n),
+            (Self::Int { min, max, .. }, value) => {
+                signed_value(value).is_some_and(|n| (*min..=*max).contains(&n))
+            }
+            (Self::BoundedString { max_bytes }, CanonicalValue::Text(value)) => {
+                value.len() <= *max_bytes as usize
+            }
+            (Self::BoundedVec { max_len, element }, CanonicalValue::Sequence(values)) => {
+                values.len() <= *max_len as usize
+                    && values.iter().all(|value| element.is_in_domain(value))
+            }
             (Self::Struct { fields }, CanonicalValue::Struct(map)) => {
                 fields.len() == map.len()
                     && fields
@@ -134,6 +172,10 @@ impl DomainSchema {
         match self {
             Self::Bool => 2,
             Self::Uint { boundaries, .. } => boundaries.len(),
+            Self::Int { boundaries, .. } => boundaries.len(),
+            Self::BoundedString { max_bytes: max } | Self::BoundedVec { max_len: max, .. } => {
+                (*max).min(2) as usize + 1
+            }
             Self::Struct { fields } => fields.iter().map(|(_, s)| s.total_boundary_targets()).sum(),
             Self::Enum { variants } => variants
                 .iter()
@@ -176,6 +218,17 @@ impl DomainSchema {
                     hits.insert(format!("{path}={n}"));
                 }
             }
+            (Self::Int { boundaries, .. }, value) => {
+                if let Some(n) = signed_value(value).filter(|n| boundaries.contains(n)) {
+                    hits.insert(format!("{path}={n}"));
+                }
+            }
+            (Self::BoundedString { max_bytes }, CanonicalValue::Text(value)) => {
+                collect_collection_boundary(path, value.len(), *max_bytes, hits);
+            }
+            (Self::BoundedVec { max_len, .. }, CanonicalValue::Sequence(values)) => {
+                collect_collection_boundary(path, values.len(), *max_len, hits);
+            }
             (Self::Struct { fields }, CanonicalValue::Struct(map)) => {
                 for (name, sub) in fields {
                     if let Some(cv) = map.get(name) {
@@ -215,37 +268,27 @@ pub struct CoverageSpec {
 impl CoverageSpec {
     /// Resolves `(ExecutionMode, fallback_reason)` against `exhaustive_threshold` and `configured_input_space`.
     pub fn resolve_execution_mode(&self) -> Result<(ExecutionMode, Option<String>), String> {
-        let space_str = self
-            .configured_input_space
-            .map_or_else(|| "overflow (> u128::MAX)".to_owned(), |n| n.to_string());
-        let fits = self
-            .configured_input_space
-            .is_some_and(|n| n <= u128::from(self.exhaustive_threshold));
+        if self.requested_mode == VerificationMode::Random {
+            return Ok((ExecutionMode::Random, None));
+        }
+
+        let reason = match self.configured_input_space {
+            Some(size) if size <= u128::from(self.exhaustive_threshold) => {
+                return Ok((ExecutionMode::Exhaustive, None));
+            }
+            Some(size) => format!(
+                "configured input space ({size}) exceeds exhaustive_threshold ({})",
+                self.exhaustive_threshold
+            ),
+            None => "configured input space has no computed cardinality".to_owned(),
+        };
         match self.requested_mode {
-            VerificationMode::Random => Ok((ExecutionMode::Random, None)),
-            VerificationMode::Auto => {
-                if fits {
-                    Ok((ExecutionMode::Exhaustive, None))
-                } else {
-                    Ok((
-                        ExecutionMode::Random,
-                        Some(format!(
-                            "configured input space ({space_str}) exceeds exhaustive_threshold ({}); fell back to random mode",
-                            self.exhaustive_threshold
-                        )),
-                    ))
-                }
-            }
-            VerificationMode::Exhaustive => {
-                if fits {
-                    Ok((ExecutionMode::Exhaustive, None))
-                } else {
-                    Err(format!(
-                        "configured input space ({space_str}) exceeds exhaustive_threshold ({}) in `exhaustive` mode",
-                        self.exhaustive_threshold
-                    ))
-                }
-            }
+            VerificationMode::Auto => Ok((
+                ExecutionMode::Random,
+                Some(format!("{reason}; fell back to random mode")),
+            )),
+            VerificationMode::Exhaustive => Err(format!("{reason} in exhaustive mode")),
+            VerificationMode::Random => unreachable!("random mode handled above"),
         }
     }
 
@@ -434,6 +477,118 @@ mod tests {
     }
 
     #[test]
+    fn collection_boundaries_use_byte_lengths_and_ignore_interior_lengths() {
+        let text = DomainSchema::BoundedString { max_bytes: 3 };
+        let sequence = DomainSchema::BoundedVec {
+            max_len: 2,
+            element: Box::new(DomainSchema::Bool),
+        };
+        let mut hits = BTreeSet::new();
+        for (value, in_domain) in [
+            ("", true),
+            ("a", true),
+            ("é", true),
+            ("éa", true),
+            ("éé", false),
+        ] {
+            let text_value = CanonicalValue::Text(value.to_owned());
+            assert_eq!(text.is_in_domain(&text_value), in_domain, "{value:?}");
+            text.collect_boundary_hits(&text_value, "text", &mut hits);
+        }
+        for (values, in_domain) in [
+            (vec![], true),
+            (vec![CanonicalValue::Bool(true); 2], true),
+            (vec![CanonicalValue::Bool(false); 3], false),
+            (vec![CanonicalValue::U8(1)], false),
+        ] {
+            let array = CanonicalValue::Sequence(values);
+            assert_eq!(sequence.is_in_domain(&array), in_domain);
+            if in_domain {
+                sequence.collect_boundary_hits(&array, "items", &mut hits);
+            }
+        }
+        assert_eq!(
+            hits,
+            [
+                "items.length=0",
+                "items.length=2",
+                "text.length=0",
+                "text.length=1",
+                "text.length=3"
+            ]
+            .map(str::to_owned)
+            .into(),
+        );
+    }
+
+    #[test]
+    fn boundary_hits_distinguish_integer_widths_and_absent_fields() {
+        let uint = DomainSchema::Uint {
+            min: 0,
+            max: 256,
+            boundaries: vec![0, 256],
+        };
+        let signed = DomainSchema::Int {
+            min: -2,
+            max: 2,
+            boundaries: vec![-2, 2],
+        };
+        let mut hits = BTreeSet::new();
+        for (path, value) in [
+            ("short", CanonicalValue::U16(256)),
+            ("medium", CanonicalValue::U32(256)),
+            ("wide", CanonicalValue::U64(256)),
+            ("interior", CanonicalValue::U64(1)),
+        ] {
+            assert!(uint.is_in_domain(&value));
+            uint.collect_boundary_hits(&value, path, &mut hits);
+        }
+        for (value, in_domain) in [
+            (CanonicalValue::I8(-2), true),
+            (CanonicalValue::I16(1), true),
+            (CanonicalValue::I32(2), true),
+            (CanonicalValue::I64(3), false),
+            (CanonicalValue::U8(2), false),
+        ] {
+            assert_eq!(signed.is_in_domain(&value), in_domain);
+            signed.collect_boundary_hits(&value, "signed", &mut hits);
+        }
+        let record = DomainSchema::Struct {
+            fields: vec![("value".to_owned(), signed.clone())],
+        };
+        let empty = CanonicalValue::Struct(BTreeMap::new());
+        assert!(!record.is_in_domain(&empty));
+        record.collect_boundary_hits(&empty, "missing", &mut hits);
+
+        let tagged = DomainSchema::Enum {
+            variants: vec![
+                ("Signed".to_owned(), Some(signed)),
+                ("Unit".to_owned(), None),
+            ],
+        };
+        for tag in ["Unknown", "Signed", "Unit"] {
+            let absent = CanonicalValue::Enum {
+                tag: tag.to_owned(),
+                value: None,
+            };
+            assert_eq!(tagged.is_in_domain(&absent), tag == "Unit");
+            tagged.collect_boundary_hits(&absent, "tagged", &mut hits);
+        }
+        assert_eq!(
+            hits,
+            [
+                "short=256",
+                "medium=256",
+                "wide=256",
+                "signed=-2",
+                "signed=2"
+            ]
+            .map(str::to_owned)
+            .into(),
+        );
+    }
+
+    #[test]
     fn coverage_dimension_uses_floor_division_and_handles_zero_and_overflow() {
         let near = CoverageDimension::new(99_999, Some(100_000));
         assert_eq!(near.pct_bps, Some(9999));
@@ -482,8 +637,16 @@ mod tests {
         spec.requested_mode = VerificationMode::Exhaustive;
         assert!(spec.resolve_execution_mode().is_err());
 
-        spec.configured_input_space = None; // u128 overflow
-        assert!(spec.resolve_execution_mode().is_err());
+        spec.configured_input_space = None;
+        let error = spec.resolve_execution_mode().unwrap_err();
+        assert!(error.contains("no computed cardinality"));
+        spec.requested_mode = VerificationMode::Auto;
+        let (mode, reason) = spec.resolve_execution_mode().unwrap();
+        assert_eq!(mode, ExecutionMode::Random);
+        assert_eq!(
+            reason.as_deref(),
+            Some("configured input space has no computed cardinality; fell back to random mode"),
+        );
 
         assert_eq!(
             VerificationMode::parse_str("auto").unwrap(),

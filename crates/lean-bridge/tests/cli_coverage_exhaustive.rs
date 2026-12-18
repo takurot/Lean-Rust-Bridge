@@ -380,3 +380,144 @@ fn coverage_telemetry_and_exhaustive_auto_modes_e2e() {
     assert_eq!(rcode_ok, ExitCode::Success.as_i32(), "rjson={rjson_ok}");
     assert_eq!(rjson_ok["resolved"], true);
 }
+
+#[test]
+fn multi_field_payload_events_verify_shrink_and_replay() {
+    let _guard = SERIAL_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    let temp = TestTempDir::new("multi-field-payload-events");
+    let root = temp.path().join("project");
+    let target = temp.path().join("build");
+    copy_counter_reference(&root);
+    let config = root.join("lean-bridge.toml");
+    write_counter_config(&config, 0, 3, "mode = \"exhaustive\"\n");
+
+    let rust = r#"/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub struct State { pub count: u8 }
+
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub enum Event {
+    Idle,
+    Tune(u8, bool),
+    Check { retry: bool },
+}
+
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub enum Error {
+    Limit { level: u8, retry: bool },
+    Report(bool, u8),
+}
+
+/// @lean_bridge transition
+pub fn step(s: State, event: Event) -> Result<State, Error> {
+    match event {
+        Event::Idle => Ok(s),
+        Event::Tune(level, retry) => Err(Error::Limit { level, retry }),
+        Event::Check { retry } => Err(Error::Report(retry, s.count)),
+    }
+}
+"#;
+    let source = root.join("src/counter.rs");
+    fs::write(&source, rust).unwrap();
+    let sync = run_cli(&["sync", "--config", config.to_str().unwrap()], &target);
+    assert!(
+        sync.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync.stderr)
+    );
+    run_gen_tests(&config, &target);
+    fs::write(
+        root.join("spec/Models/Counter.lean"),
+        r#"import Generated.Counter
+namespace Spec
+def initial : State := ⟨0⟩
+def inv (_ : State) : Bool := true
+def step : Step
+  | s, .Idle => .ok s
+  | _, .Tune level retry => .error (.Limit level retry)
+  | s, .Check retry => .error (.Report retry s.count)
+def post (_ : State) (_ : Event) (_ : Except Error State) : Bool := true
+end Spec
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("spec/Proofs/Counter.lean"),
+        r#"import Generated.Goals
+namespace Spec
+theorem init_ok : InitGoal := rfl
+theorem step_ok : StepGoal := by
+  intro s e hs
+  cases e <;> exact ⟨rfl, rfl⟩
+end Spec
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("lean-bridge/cases.jsonl"),
+        r#"{"name":"idle","state":{"count":"0"},"event":{"tag":"Idle"},"expected":{"ok":{"count":"0"}}}
+{"name":"tune","state":{"count":"0"},"event":{"tag":"Tune","value":{"_0":"1","_1":true}},"expected":{"err":{"tag":"Limit","value":{"level":"1","retry":true}}}}
+{"name":"check","state":{"count":"3"},"event":{"tag":"Check","value":{"retry":false}},"expected":{"err":{"tag":"Report","value":{"_0":false,"_1":"3"}}}}
+"#,
+    )
+    .unwrap();
+
+    let lake = Command::new("lake")
+        .args(["build", "audit", "oracle"])
+        .current_dir(root.join("spec"))
+        .output()
+        .unwrap();
+    assert!(
+        lake.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&lake.stdout),
+        String::from_utf8_lossy(&lake.stderr)
+    );
+    let (code, report, out) = run_verify_json(&config, &target);
+    assert_eq!(
+        code,
+        0,
+        "{report}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        report["conformance"]["coverage"]["domain_scope"]["configured_input_space"],
+        "2060"
+    );
+    assert_eq!(
+        report["conformance"]["coverage"]["domain_scope"]["exhaustive_within_configured_domain"],
+        true
+    );
+
+    write_counter_config(&config, 0, 3, "mode = \"random\"\n");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    run_gen_tests(&config, &target);
+    let buggy = rust.replace(
+        "Event::Tune(level, retry) => Err(Error::Limit { level, retry }),",
+        "Event::Tune(level, _) if level >= 2 => Ok(s),\n        Event::Tune(level, retry) => Err(Error::Limit { level, retry }),",
+    );
+    fs::write(&source, buggy).unwrap();
+    let (code, report, out) = run_verify_json(&config, &target);
+    assert_eq!(
+        code,
+        3,
+        "{report}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let case_path = root.join(report["replay_file"].as_str().unwrap());
+    let case: serde_json::Value = parse_strict(&fs::read_to_string(&case_path).unwrap()).unwrap();
+    assert_eq!(case["stage"], "proptest");
+    assert_eq!(case["shrunk_input"]["event"]["tag"], "Tune");
+    assert_eq!(case["shrunk_input"]["event"]["value"]["_0"], "2");
+    assert!(case["shrink_steps"].as_u64().unwrap() > 0);
+    let (code, replay, _) = run_replay_json(&case_path, &config, &target);
+    assert_eq!(code, 3, "{replay}");
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(&source, rust).unwrap();
+    let (code, replay, _) = run_replay_json(&case_path, &config, &target);
+    assert_eq!(code, 0, "{replay}");
+    assert_eq!(replay["resolved"], true);
+}

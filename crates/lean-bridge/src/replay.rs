@@ -1,12 +1,13 @@
 //! `lean-bridge replay` 6-stage pipeline and single-JSON / human reporting (`docs/SPEC.md` §7.2 / §8).
 
+use crate::config::{ConfigError, LoadedConfig};
 use crate::verify::{
     abs_path, abs_path_string, build_base_test_envs, build_replay_strings,
     extract_test_failure_detail, generate_run_id, init_execution_record, render_diagnostics,
-    stage_audit, stage_config, stage_drift, stage_rust_build, AuditSummary, CommandCaptureResult,
-    ConformanceSummary, CounterexampleDetail, ExecutionRecord, FailureSummary, StageAuditOk,
-    StageConfigOk, StageStatus, SystemVerifyRunner, VerifyDiagnostic, VerifyFormat, VerifyRunner,
-    VERIFY_SCHEMA_VERSION,
+    stage_audit, stage_drift, stage_rust_build, stage_target_config, AuditSummary,
+    CommandCaptureResult, ConformanceSummary, CounterexampleDetail, ExecutionRecord,
+    FailureSummary, StageAuditOk, StageConfigOk, StageStatus, SystemVerifyRunner, VerifyDiagnostic,
+    VerifyFormat, VerifyRunner, VERIFY_SCHEMA_VERSION,
 };
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::record::{
@@ -15,6 +16,7 @@ use lean_bridge_runtime::record::{
     CompletionRecord, CounterexampleRecord, HarnessFailureCode, RecordError,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -103,6 +105,20 @@ pub fn run_replay(opts: &ReplayOptions) -> ReplayOutcome {
 
 /// Runs all 6 replay stages sequentially using an injectable command runner.
 pub fn run_replay_with_runner<R: VerifyRunner>(opts: &ReplayOptions, runner: &R) -> ReplayOutcome {
+    run_replay_target(
+        opts,
+        runner,
+        LoadedConfig::load_from_file(&opts.config_path),
+        None,
+    )
+}
+
+pub(crate) fn run_replay_target<R: VerifyRunner>(
+    opts: &ReplayOptions,
+    runner: &R,
+    loaded: Result<LoadedConfig, ConfigError>,
+    known_tests: Option<&BTreeSet<String>>,
+) -> ReplayOutcome {
     let started = Instant::now();
     let run_id = generate_run_id();
     let source_case_display = if opts.case_file.as_os_str().is_empty() {
@@ -138,8 +154,9 @@ pub fn run_replay_with_runner<R: VerifyRunner>(opts: &ReplayOptions, runner: &R)
 
     // Stage 1: Config & Lock
     report.stages.config = StageStatus::Failed;
-    let cfg = match stage_config(
-        &opts.config_path,
+    let cfg = match stage_target_config(
+        loaded,
+        known_tests,
         &mut report.target,
         &mut report.ir_digest,
         &mut report.execution_record.hashes,
@@ -552,7 +569,7 @@ fn reconcile_stage6(
                 && completion.random_valid_cases_executed == 0
                 && completion.exhaustive_valid_cases_executed == 0
         }
-        CaseStage::Proptest => {
+        CaseStage::Proptest | CaseStage::Trace => {
             completion.fixture_cases_executed == 0
                 && completion.random_valid_cases_executed == 1
                 && completion.exhaustive_valid_cases_executed == 0
@@ -580,6 +597,24 @@ fn reconcile_stage6(
         }
     };
 
+    let total_outcomes = completion
+        .result_counts
+        .ok
+        .checked_add(completion.result_counts.err)
+        .and_then(|count| count.checked_add(completion.result_counts.panic));
+    let valid_outcome_count = if saved.stage == CaseStage::Trace {
+        let length = saved.shrunk_input.event["events"]
+            .as_array()
+            .map_or(0, Vec::len);
+        let total_events = completion
+            .event_counts
+            .values()
+            .try_fold(0usize, |sum, n| sum.checked_add(*n));
+        total_outcomes.is_some_and(|n| (1..=length).contains(&n)) && total_outcomes == total_events
+    } else {
+        total_outcomes == Some(1)
+    };
+
     match completion.exit_code {
         0 => {
             let consistent = status_code == 0
@@ -591,7 +626,7 @@ fn reconcile_stage6(
                 && completion.random_rejected_cases == 0
                 && completion.exhaustive_rejected_cases == 0
                 && completion.result_counts.panic == 0
-                && completion.result_counts.ok + completion.result_counts.err == 1;
+                && valid_outcome_count;
 
             if !consistent {
                 diagnostics.push(VerifyDiagnostic {
@@ -628,9 +663,6 @@ fn reconcile_stage6(
             }
         }
         3 => {
-            let total_outcomes = completion.result_counts.ok
-                + completion.result_counts.err
-                + completion.result_counts.panic;
             let consistent_prefix = status_code != 0
                 && !completion.passed
                 && completion.failure_code.is_some()
@@ -638,7 +670,7 @@ fn reconcile_stage6(
                 && stage_aligned_count
                 && completion.random_rejected_cases == 0
                 && completion.exhaustive_rejected_cases == 0
-                && total_outcomes == 1;
+                && valid_outcome_count;
 
             if !consistent_prefix {
                 diagnostics.push(VerifyDiagnostic {
@@ -648,7 +680,7 @@ fn reconcile_stage6(
                     column: None,
                     code: "COMPLETION_INCONSISTENT".to_owned(),
                     reason: format!(
-                        "completion reported exit 3 but violated single-case replay invariants (status={status_code}, passed={}, fixtures={}, random_valid={}, rejected={}, total_outcomes={total_outcomes})",
+                        "completion reported exit 3 but violated single-case replay invariants (status={status_code}, passed={}, fixtures={}, random_valid={}, rejected={}, total_outcomes={total_outcomes:?})",
                         completion.passed,
                         completion.fixture_cases_executed,
                         completion.random_valid_cases_executed,
@@ -682,8 +714,7 @@ fn reconcile_stage6(
                 }
             };
 
-            let (replay_file, replay_command) =
-                build_replay_strings(&opts.config_path, &cfg.loaded, run_id, &case_path);
+            let (replay_file, replay_command) = build_replay_strings(&opts.config_path, &case_path);
             let failure = FailureSummary {
                 stage: rec.stage,
                 code: rec.failure_code,
@@ -878,6 +909,35 @@ fn load_and_verify_replayed_case(
                 rec.stage, saved.stage
             ),
         ));
+    }
+    if rec.stage == CaseStage::Trace {
+        use lean_bridge_runtime::record::TraceInput;
+        let trace = |input: &serde_json::Value| -> TraceInput<serde_json::Value> {
+            serde_json::from_value(input.clone()).expect("trace envelope was validated on load")
+        };
+        let produced = trace(&rec.shrunk_input.event);
+        let requested = trace(&saved.shrunk_input.event);
+        if rec.shrunk_input.state != saved.shrunk_input.state
+            || produced.events != requested.events
+            || produced.on_error != requested.on_error
+        {
+            return Err((
+                "REPLAY_RECORD_INVALID",
+                "replayed trace changes the starting state, event sequence, or error policy"
+                    .to_owned(),
+            ));
+        }
+        let steps = completion
+            .result_counts
+            .ok
+            .checked_add(completion.result_counts.err)
+            .and_then(|count| count.checked_add(completion.result_counts.panic));
+        if steps != Some(produced.failed_step + 1) {
+            return Err((
+                "COMPLETION_INCONSISTENT",
+                "replayed trace step count disagrees with its failure index".to_owned(),
+            ));
+        }
     }
     Ok(rec)
 }
@@ -1341,6 +1401,269 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             dependency_versions: deps,
         };
         write_json_atomic(path, &rec).unwrap();
+    }
+
+    #[test]
+    fn trace_replay_rejects_changed_case_or_inconsistent_step_count() {
+        let temp = TestTempDir::new("trace-replay-record");
+        let case_path = temp.path().join("case.json");
+        write_sample_case(
+            &case_path,
+            "Counter",
+            "current",
+            "digest",
+            CaseStage::Proptest,
+            HarnessFailureCode::ResultTagMismatch,
+            None,
+            42,
+        );
+        let mut saved = load_counterexample_record(&case_path).unwrap();
+        saved.stage = CaseStage::Trace;
+        saved.shrunk_input.event = serde_json::json!({
+            "events": [{"tag": "Dec"}, {"tag": "Inc"}],
+            "on_error": "keep_state",
+            "failed_step": 1,
+            "step_state": {"count": "2"}
+        });
+        saved.original_input = saved.shrunk_input.clone();
+
+        let mut completion = CompletionRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            target_id: "Counter".to_owned(),
+            run_id: "current".to_owned(),
+            ir_digest: "digest".to_owned(),
+            exit_code: 3,
+            passed: false,
+            fixture_cases_executed: 0,
+            random_valid_cases_executed: 1,
+            random_rejected_cases: 0,
+            exhaustive_valid_cases_executed: 0,
+            exhaustive_rejected_cases: 0,
+            event_counts: BTreeMap::from([("Dec".to_owned(), 1), ("Inc".to_owned(), 1)]),
+            result_counts: ResultCounts {
+                ok: 1,
+                err: 1,
+                panic: 0,
+            },
+            duration_ms: 1,
+            seed: saved.seed,
+            rng_algorithm: saved.rng_algorithm.clone(),
+            failure_code: Some(saved.failure_code),
+            case_file: Some(case_path.display().to_string()),
+            coverage: None,
+        };
+        let verify = |completion: &CompletionRecord| {
+            load_and_verify_replayed_case(
+                &case_path, completion, "Counter", "current", "digest", &saved,
+            )
+        };
+        write_json_atomic(&case_path, &saved).unwrap();
+        assert!(verify(&completion).is_ok());
+
+        for (reported_path, failure_code, diagnostic) in [
+            (None, completion.failure_code, None),
+            (
+                Some(temp.path().join("wrong.json").display().to_string()),
+                completion.failure_code,
+                Some("COMPLETION_INCONSISTENT"),
+            ),
+            (
+                completion.case_file.clone(),
+                Some(HarnessFailureCode::RustPanic),
+                Some("COMPLETION_INCONSISTENT"),
+            ),
+        ] {
+            let mut candidate = completion.clone();
+            candidate.case_file = reported_path;
+            candidate.failure_code = failure_code;
+            assert_eq!(verify(&candidate).err().map(|(code, _)| code), diagnostic);
+        }
+
+        let mut changed = saved.clone();
+        changed.seed += 1;
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+
+        changed.seed = saved.seed;
+        changed.stage = CaseStage::Proptest;
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+
+        changed.stage = CaseStage::Trace;
+        changed.shrunk_input.state = serde_json::json!({"count": "1"});
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+
+        changed.shrunk_input = saved.shrunk_input.clone();
+        changed.shrunk_input.event["on_error"] = "stop".into();
+        changed.original_input = changed.shrunk_input.clone();
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+        write_json_atomic(&case_path, &saved).unwrap();
+
+        completion.result_counts.ok = 0;
+        assert_eq!(
+            verify(&completion).unwrap_err().0,
+            "COMPLETION_INCONSISTENT"
+        );
+
+        let mut changed = saved.clone();
+        changed.shrunk_input.event["events"][0]["tag"] = "Inc".into();
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+    }
+
+    #[test]
+    fn replay_rejects_contradictory_process_results_and_completion_records() {
+        let (_temp, root, meta) = setup_synced_counter_project("replay-contradictions");
+        let (target_id, digest) = parse_meta(&meta);
+        let config_path = root.join("lean-bridge.toml");
+        let cfg = crate::verify::stage_config(
+            &config_path,
+            &mut None,
+            &mut None,
+            &mut crate::verify::ExecutionHashes::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let run_id = "current";
+        let case_file = case_json_path(&cfg.artifact_dir, run_id).unwrap();
+        write_sample_case(
+            &case_file,
+            target_id,
+            run_id,
+            digest,
+            CaseStage::Fixtures,
+            HarnessFailureCode::ResultTagMismatch,
+            Some(serde_json::json!({"ok": {"count": "2"}})),
+            42,
+        );
+        let saved = load_counterexample_record(&case_file).unwrap();
+        std::fs::remove_file(&case_file).unwrap();
+        let opts = ReplayOptions {
+            case_file: root.join("saved.json"),
+            config_path,
+            format: VerifyFormat::Json,
+        };
+        let success = CompletionRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            target_id: target_id.to_owned(),
+            run_id: run_id.to_owned(),
+            ir_digest: digest.to_owned(),
+            exit_code: 0,
+            passed: true,
+            fixture_cases_executed: 1,
+            random_valid_cases_executed: 0,
+            random_rejected_cases: 0,
+            exhaustive_valid_cases_executed: 0,
+            exhaustive_rejected_cases: 0,
+            event_counts: BTreeMap::new(),
+            result_counts: ResultCounts {
+                ok: 1,
+                ..ResultCounts::default()
+            },
+            duration_ms: 1,
+            seed: saved.seed,
+            rng_algorithm: saved.rng_algorithm.clone(),
+            failure_code: None,
+            case_file: None,
+            coverage: None,
+        };
+        let mut failure = success.clone();
+        failure.exit_code = 3;
+        failure.passed = false;
+        failure.failure_code = Some(saved.failure_code);
+        failure.case_file = Some(case_file.display().to_string());
+        type Change = fn(&mut CompletionRecord);
+        let cases: &[(&str, &CompletionRecord, i32, Change)] = &[
+            (
+                "successful record with failing process",
+                &success,
+                101,
+                |_| {},
+            ),
+            (
+                "successful record with a failure code",
+                &success,
+                0,
+                |rec| rec.failure_code = Some(HarnessFailureCode::RustPanic),
+            ),
+            ("successful record with a case file", &success, 0, |rec| {
+                rec.case_file = Some("other.json".to_owned())
+            }),
+            ("no fixture replayed", &success, 0, |rec| {
+                rec.fixture_cases_executed = 0
+            }),
+            ("extra random input", &success, 0, |rec| {
+                rec.random_valid_cases_executed = 1
+            }),
+            ("random input rejected", &success, 0, |rec| {
+                rec.random_rejected_cases = 1
+            }),
+            ("exhaustive input rejected", &success, 0, |rec| {
+                rec.exhaustive_rejected_cases = 1
+            }),
+            ("panic reported as success", &success, 0, |rec| {
+                rec.result_counts = ResultCounts {
+                    panic: 1,
+                    ..ResultCounts::default()
+                }
+            }),
+            (
+                "failure record with successful process",
+                &failure,
+                0,
+                |_| {},
+            ),
+            ("failure record without a reason", &failure, 101, |rec| {
+                rec.failure_code = None
+            }),
+            ("failure record without a case file", &failure, 101, |rec| {
+                rec.case_file = None
+            }),
+            (
+                "failure record with no replayed fixture",
+                &failure,
+                101,
+                |rec| rec.fixture_cases_executed = 0,
+            ),
+            (
+                "failed replay with random rejection",
+                &failure,
+                101,
+                |rec| rec.random_rejected_cases = 1,
+            ),
+            (
+                "failed replay with exhaustive rejection",
+                &failure,
+                101,
+                |rec| rec.exhaustive_rejected_cases = 1,
+            ),
+            (
+                "invalid input with successful process",
+                &failure,
+                0,
+                |rec| rec.exit_code = 4,
+            ),
+        ];
+
+        for &(scenario, baseline, status, change) in cases {
+            let mut record = baseline.clone();
+            change(&mut record);
+            write_json_atomic(
+                &completion_json_path(&cfg.artifact_dir, run_id).unwrap(),
+                &record,
+            )
+            .unwrap();
+            let mut run = ok_capture("", "");
+            run.status_code = Some(status);
+            let mut diagnostics = Vec::new();
+            let verdict =
+                reconcile_stage6(&opts, &cfg, run_id, digest, &saved, &run, &mut diagnostics);
+            assert_eq!(verdict.exit_code, ExitCode::RuntimeOrIpcError, "{scenario}");
+            assert_eq!(diagnostics[0].code, "COMPLETION_INCONSISTENT", "{scenario}");
+            assert!(!verdict.resolved, "{scenario}");
+        }
     }
 
     #[test]
@@ -1951,7 +2274,7 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             let mut digest = None;
             let mut hashes = crate::verify::ExecutionHashes::default();
             let mut diags = Vec::new();
-            let mut cfg_ok = stage_config(
+            let mut cfg_ok = crate::verify::stage_config(
                 &root.join("lean-bridge.toml"),
                 &mut target,
                 &mut digest,

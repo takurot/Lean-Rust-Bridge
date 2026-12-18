@@ -7,7 +7,10 @@ pub mod gen_tests;
 pub mod ident;
 pub mod init;
 pub mod ir;
+mod junit;
 pub mod lean_gen;
+mod lean_repro;
+mod multi_target;
 pub mod replay;
 pub mod spec_guard;
 pub mod sync;
@@ -24,7 +27,7 @@ use crate::replay::{run_replay, ReplayOptions};
 use crate::spec_guard::{run_spec_guard, SpecGuardOptions};
 use crate::sync::{run_sync, SyncError, SyncOptions};
 use crate::verify::{run_verify, VerifyFormat, VerifyOptions};
-use clap::{error::ErrorKind, Parser, Subcommand};
+use clap::{error::ErrorKind, Parser, Subcommand, ValueEnum};
 use lean_bridge_runtime::oracle::ExitCode;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -40,6 +43,23 @@ use thiserror::Error;
 pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
+}
+
+/// Output formats exposed by the verify subcommand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum VerifyOutputFormat {
+    Human,
+    Json,
+    Junit,
+}
+
+impl VerifyOutputFormat {
+    fn report_format(self) -> VerifyFormat {
+        match self {
+            Self::Human => VerifyFormat::Human,
+            Self::Json | Self::Junit => VerifyFormat::Json,
+        }
+    }
 }
 
 /// Supported CLI subcommands.
@@ -72,11 +92,11 @@ pub enum Commands {
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
     },
-    /// Run all 5 verification gates sequentially and emit human or single-JSON output.
+    /// Run all 5 verification gates sequentially and emit human, JSON, or JUnit output.
     Verify {
-        /// Output format (`human` or `json`).
-        #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
-        format: VerifyFormat,
+        /// Output format (`human`, `json`, or `junit`).
+        #[arg(long, value_enum, default_value_t = VerifyOutputFormat::Human)]
+        format: VerifyOutputFormat,
         /// Override `[verification].seed` for conformance testing without causing drift.
         #[arg(long, value_name = "U64")]
         seed: Option<String>,
@@ -92,6 +112,15 @@ pub enum Commands {
         /// Output format (`human` or `json`).
         #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
         format: VerifyFormat,
+        /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+    },
+    /// Print a Lean snippet that evaluates a saved counterexample.
+    LeanRepro {
+        /// Path to a saved case.json.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
         /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
@@ -137,6 +166,8 @@ pub enum CliError {
     #[error(transparent)]
     GenTests(#[from] GenTestsError),
     #[error("{message}")]
+    MultiTargetFailure { code: ExitCode, message: String },
+    #[error("{message}")]
     VerifyFailure { code: ExitCode, message: String },
     #[error("{message}")]
     ReplayFailure { code: ExitCode, message: String },
@@ -163,7 +194,8 @@ impl CliError {
             Self::Extract(e) => e.exit_code(),
             Self::Sync(e) => e.exit_code(),
             Self::GenTests(e) => e.exit_code(),
-            Self::VerifyFailure { code, .. }
+            Self::MultiTargetFailure { code, .. }
+            | Self::VerifyFailure { code, .. }
             | Self::ReplayFailure { code, .. }
             | Self::SpecGuardFailure { code, .. } => *code,
         }
@@ -216,22 +248,17 @@ where
         },
     };
 
+    if let Some(response) = multi_target::try_run_multi_command(&cli.command) {
+        return response;
+    }
+
     if let Commands::Verify {
         format,
         seed,
         config,
     } = cli.command
     {
-        let out = run_verify(&VerifyOptions {
-            config_path: config,
-            format,
-            seed_override: seed,
-        });
-        return CliResponse {
-            exit_code: out.exit_code,
-            stdout: out.stdout,
-            stderr: out.stderr,
-        };
+        return execute_verify(config, format, seed);
     }
 
     if let Commands::Replay {
@@ -301,17 +328,25 @@ where
         },
     };
 
+    if let Some(response) = multi_target::try_run_multi_command(&cli.command) {
+        return if response.exit_code == ExitCode::Success {
+            Ok(response.stdout)
+        } else {
+            let message = [response.stdout, response.stderr].concat();
+            Err(CliError::MultiTargetFailure {
+                code: response.exit_code,
+                message,
+            })
+        };
+    }
+
     if let Commands::Verify {
         format,
         seed,
         config,
     } = cli.command
     {
-        let out = run_verify(&VerifyOptions {
-            config_path: config,
-            format,
-            seed_override: seed,
-        });
+        let out = execute_verify(config, format, seed);
         return if out.exit_code == ExitCode::Success {
             Ok(out.stdout)
         } else {
@@ -381,6 +416,27 @@ where
     run_parsed_non_verify(cli.command)
 }
 
+fn execute_verify(
+    config: PathBuf,
+    format: VerifyOutputFormat,
+    seed: Option<String>,
+) -> CliResponse {
+    let out = run_verify(&VerifyOptions {
+        config_path: config,
+        format: format.report_format(),
+        seed_override: seed,
+    });
+    let stdout = match format {
+        VerifyOutputFormat::Junit => junit::render(std::slice::from_ref(&out.report)),
+        _ => out.stdout,
+    };
+    CliResponse {
+        exit_code: out.exit_code,
+        stdout,
+        stderr: out.stderr,
+    }
+}
+
 fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
     match command {
         Commands::Version => Ok(format!("lean-bridge {}", env!("CARGO_PKG_VERSION"))),
@@ -409,6 +465,7 @@ fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
             })?;
             Ok(outcome.summary)
         }
+        Commands::LeanRepro { file, config } => lean_repro::run(&file, &config),
         Commands::Verify { .. } | Commands::Replay { .. } | Commands::SpecGuard { .. } => {
             unreachable!("handled by caller")
         }
@@ -455,6 +512,40 @@ pub fn step(s: State) -> State { s }
             let bad_os = OsString::from_vec(vec![0xFF, 0xFE]);
             let err = run_cli([OsString::from("lean-bridge"), bad_os]).unwrap_err();
             assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
+        }
+    }
+    #[test]
+    fn cli_error_keeps_config_diagnostics_in_the_requested_format() {
+        let temp = lean_bridge_runtime::test_support::TestTempDir::new("cli-config-error");
+        let config = temp.path().join("missing.toml");
+        let config = config.to_str().unwrap();
+        for (command, args) in [
+            ("verify", vec![]),
+            ("replay", vec!["case.json"]),
+            ("spec-guard", vec!["--base-ref", "HEAD"]),
+        ] {
+            for format in ["human", "json"] {
+                let mut invocation = vec![
+                    "lean-bridge",
+                    command,
+                    "--config",
+                    config,
+                    "--format",
+                    format,
+                ];
+                invocation.extend_from_slice(&args);
+                let error = run_cli(invocation).unwrap_err();
+                assert_eq!(error.exit_code(), ExitCode::ConfigOrSyntaxError);
+                let message = error.to_string();
+                if format == "json" {
+                    let report: serde_json::Value = serde_json::from_str(&message)
+                        .unwrap_or_else(|e| panic!("{command}: {message}: {e}"));
+                    assert_eq!(report["exit_code"], 4);
+                    assert_eq!(report["failed_stage"], "config");
+                } else {
+                    assert!(message.contains("missing.toml"), "{command}: {message}");
+                }
+            }
         }
     }
 }

@@ -3,7 +3,8 @@
 use crate::cargo_meta::{resolve_cargo_lib, CargoMetaError};
 use crate::config::{ConfigError, LoadedConfig};
 use crate::extract::{
-    extract_from_file, validate_config_against_ir, ExtractContext, ExtractError, ExtractedTarget,
+    extract_from_file_with_lengths, validate_config_against_ir, ExtractContext, ExtractError,
+    ExtractedTarget,
 };
 use crate::ir::normalize_source_rel_path;
 use crate::lean_gen::{generate_lean_bundle, LeanGenError};
@@ -64,6 +65,13 @@ impl SyncError {
 /// Runs config load, cargo resolution, Rust AST extraction, Lean generation, and deterministic file sync.
 pub fn run_sync(opts: &SyncOptions) -> Result<SyncOutcome, SyncError> {
     let loaded = LoadedConfig::load_from_file(&opts.config_path)?;
+    run_sync_target(&loaded, opts.check)
+}
+
+pub(crate) fn run_sync_target(
+    loaded: &LoadedConfig,
+    check: bool,
+) -> Result<SyncOutcome, SyncError> {
     let cargo = resolve_cargo_lib(&loaded.resolved.rust_manifest)?;
 
     let ctx = ExtractContext {
@@ -72,9 +80,13 @@ pub fn run_sync(opts: &SyncOptions) -> Result<SyncOutcome, SyncError> {
         module: loaded.config.target.module.clone(),
         source_rel_path: loaded.config.target.source.clone(),
     };
-    let extracted = extract_from_file(&loaded.resolved.target_source, &ctx)?;
-    validate_config_against_ir(&loaded, &extracted)?;
-    run_sync_loaded(&loaded, &extracted, opts.check)
+    let extracted = extract_from_file_with_lengths(
+        &loaded.resolved.target_source,
+        &ctx,
+        &loaded.config.generation.max_lengths,
+    )?;
+    validate_config_against_ir(loaded, &extracted)?;
+    run_sync_loaded(loaded, &extracted, check)
 }
 
 /// Runs Lean generation and deterministic sync using an already-loaded config and extracted IR.

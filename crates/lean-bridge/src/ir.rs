@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 /// Current Normalized IR schema version.
 pub const IR_SCHEMA_VERSION: u32 = 1;
 
-/// Supported MVP scalar primitive types.
+/// Supported scalar primitive types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum IrPrimitive {
@@ -16,6 +16,10 @@ pub enum IrPrimitive {
     U16,
     U32,
     U64,
+    I8,
+    I16,
+    I32,
+    I64,
 }
 
 impl IrPrimitive {
@@ -24,9 +28,13 @@ impl IrPrimitive {
         match self {
             Self::Bool => "Bool",
             Self::U8 => "UInt8",
+            Self::I8 => "Int8",
             Self::U16 => "UInt16",
+            Self::I16 => "Int16",
             Self::U32 => "UInt32",
+            Self::I32 => "Int32",
             Self::U64 => "UInt64",
+            Self::I64 => "Int64",
         }
     }
 
@@ -35,16 +43,31 @@ impl IrPrimitive {
         match self {
             Self::Bool => "bool",
             Self::U8 => "u8",
+            Self::I8 => "i8",
             Self::U16 => "u16",
+            Self::I16 => "i16",
             Self::U32 => "u32",
+            Self::I32 => "i32",
             Self::U64 => "u64",
+            Self::I64 => "i64",
+        }
+    }
+
+    /// Returns the inclusive bounds for signed integer primitives.
+    pub fn signed_bounds(self) -> Option<(i64, i64)> {
+        match self {
+            Self::I8 => Some((i64::from(i8::MIN), i64::from(i8::MAX))),
+            Self::I16 => Some((i64::from(i16::MIN), i64::from(i16::MAX))),
+            Self::I32 => Some((i64::from(i32::MIN), i64::from(i32::MAX))),
+            Self::I64 => Some((i64::MIN, i64::MAX)),
+            _ => None,
         }
     }
 
     /// Returns the inclusive upper bound for unsigned integer primitives (`None` for `bool`).
     pub fn max_uint_value(self) -> Option<u64> {
         match self {
-            Self::Bool => None,
+            Self::Bool | Self::I8 | Self::I16 | Self::I32 | Self::I64 => None,
             Self::U8 => Some(u8::MAX as u64),
             Self::U16 => Some(u16::MAX as u64),
             Self::U32 => Some(u32::MAX as u64),
@@ -97,12 +120,82 @@ impl IrMappingRules {
     }
 }
 
+impl IrMappingRules {
+    pub(crate) fn for_types(types: &[IrTypeDef], event_type: &str) -> Self {
+        let mut rules = Self::mvp_v1();
+        rules.event_unit_only = types.iter().find(|ty| ty.name == event_type).is_some_and(|ty| {
+            matches!(&ty.kind, IrTypeKind::Enum { variants } if !variants.iter().any(IrEnumVariant::has_payload))
+        });
+        if types
+            .iter()
+            .flat_map(IrTypeDef::type_refs)
+            .any(IrTypeRef::uses_signed_integer)
+        {
+            rules.int_encoding = "canonical_decimal_string".to_owned();
+            rules.primitives.extend(
+                [
+                    IrPrimitive::I8,
+                    IrPrimitive::I16,
+                    IrPrimitive::I32,
+                    IrPrimitive::I64,
+                ]
+                .into_iter()
+                .map(|primitive| IrPrimitiveMapping {
+                    rust: primitive.rust_name().to_owned(),
+                    lean: primitive.lean_name().to_owned(),
+                }),
+            );
+        }
+        rules
+    }
+}
+
 /// Type reference inside a struct field or enum payload.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "name", rename_all = "snake_case")]
 pub enum IrTypeRef {
     Primitive(IrPrimitive),
     Model(String),
+    Option(Box<IrTypeRef>),
+    Vec {
+        max_len: u32,
+        element: Box<IrTypeRef>,
+    },
+    String(u32),
+}
+
+impl IrTypeRef {
+    pub(crate) fn model_name(&self) -> Option<&str> {
+        match self {
+            Self::Model(name) => Some(name),
+            Self::Option(inner) | Self::Vec { element: inner, .. } => inner.model_name(),
+            Self::Primitive(_) | Self::String(_) => None,
+        }
+    }
+
+    pub(crate) fn uses_collection(&self) -> bool {
+        match self {
+            Self::Vec { .. } | Self::String(_) => true,
+            Self::Option(inner) => inner.uses_collection(),
+            Self::Primitive(_) | Self::Model(_) => false,
+        }
+    }
+
+    pub(crate) fn uses_option(&self) -> bool {
+        match self {
+            Self::Option(_) => true,
+            Self::Vec { element, .. } => element.uses_option(),
+            Self::Primitive(_) | Self::String(_) | Self::Model(_) => false,
+        }
+    }
+
+    pub(crate) fn uses_signed_integer(&self) -> bool {
+        match self {
+            Self::Primitive(primitive) => primitive.signed_bounds().is_some(),
+            Self::Option(inner) | Self::Vec { element: inner, .. } => inner.uses_signed_integer(),
+            Self::Model(_) | Self::String(_) => false,
+        }
+    }
 }
 
 /// Named public struct field in source declaration order.
@@ -118,6 +211,65 @@ pub struct IrEnumVariant {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub payload: Option<IrTypeRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fields: Option<IrVariantFields>,
+}
+
+/// Named and multi-field tuple payloads use a JSON object under the variant's value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "fields", rename_all = "snake_case")]
+pub enum IrVariantFields {
+    Tuple(Vec<IrStructField>),
+    Named(Vec<IrStructField>),
+}
+
+impl IrVariantFields {
+    pub(crate) fn fields(&self) -> &[IrStructField] {
+        match self {
+            Self::Tuple(fields) | Self::Named(fields) => fields,
+        }
+    }
+}
+
+impl IrEnumVariant {
+    pub(crate) fn type_refs(&self) -> impl Iterator<Item = &IrTypeRef> {
+        self.payload.iter().chain(
+            self.fields
+                .iter()
+                .flat_map(|fields| fields.fields().iter().map(|field| &field.ty)),
+        )
+    }
+
+    pub(crate) fn has_payload(&self) -> bool {
+        self.payload.is_some() || self.fields.is_some()
+    }
+
+    pub(crate) fn valid_fields(&self) -> bool {
+        let Some(fields) = &self.fields else {
+            return true;
+        };
+        if self.payload.is_some() {
+            return false;
+        }
+        match fields {
+            IrVariantFields::Tuple(fields) => {
+                fields.len() >= 2
+                    && fields
+                        .iter()
+                        .enumerate()
+                        .all(|(idx, field)| field.name == format!("_{idx}"))
+            }
+            IrVariantFields::Named(fields) => {
+                let mut names = std::collections::BTreeSet::new();
+                !fields.is_empty()
+                    && fields.iter().all(|field| {
+                        crate::ident::is_rust_lean_ident(&field.name)
+                            && !crate::ident::is_lean_struct_field_collision(&field.name)
+                            && names.insert(&field.name)
+                    })
+            }
+        }
+    }
 }
 
 /// User-defined model kind (`struct` or `enum`).
@@ -134,6 +286,17 @@ pub struct IrTypeDef {
     pub name: String,
     #[serde(flatten)]
     pub kind: IrTypeKind,
+}
+
+impl IrTypeDef {
+    pub(crate) fn type_refs(&self) -> Box<dyn Iterator<Item = &IrTypeRef> + '_> {
+        match &self.kind {
+            IrTypeKind::Struct { fields } => Box::new(fields.iter().map(|field| &field.ty)),
+            IrTypeKind::Enum { variants } => {
+                Box::new(variants.iter().flat_map(IrEnumVariant::type_refs))
+            }
+        }
+    }
 }
 
 /// Extracted transition function signature.

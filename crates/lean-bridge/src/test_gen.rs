@@ -1,8 +1,9 @@
 //! Deterministic Rust integration test generator (`tests/lean_bridge_generated.rs`).
 
-use crate::config::{Config, RangeSpec};
+use crate::config::{Config, RangeSpec, TraceConfig};
 use crate::ident::{
-    is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_target_id_ident,
+    is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_module_path,
+    is_valid_target_id_ident,
 };
 use crate::ir::{
     normalize_source_rel_path, IrDocument, IrPrimitive, IrTypeDef, IrTypeKind, IrTypeRef,
@@ -104,7 +105,19 @@ pub fn generate_rust_test_file(
         event_ty,
     );
     render_coverage_spec_fn(&mut out, &coverage_spec);
-    render_conformance_test(&mut out, &event_tags, state_ty, event_ty);
+    let state_generator = config
+        .generation
+        .state_generator
+        .as_deref()
+        .map(|path| format!("::{}::{path}", ir.crate_name));
+    render_conformance_test(
+        &mut out,
+        &event_tags,
+        state_ty,
+        event_ty,
+        state_generator.as_deref(),
+        config.verification.trace,
+    );
 
     Ok(ManagedFile {
         content: out.into_bytes(),
@@ -130,6 +143,16 @@ fn validate_inputs_for_test_gen(
         )));
     }
     validate_module_path_segments(&ir.module_path)?;
+    if config
+        .generation
+        .state_generator
+        .as_deref()
+        .is_some_and(|path| !is_valid_module_path(path) || !is_rust_ident(&ir.crate_name))
+    {
+        return Err(TestGenError::InvalidInput(
+            "invalid crate or generation.state_generator path".to_owned(),
+        ));
+    }
 
     if !is_rust_lean_ident(&ir.transition.name) {
         return Err(TestGenError::InvalidInput(format!(
@@ -186,7 +209,7 @@ fn validate_inputs_for_test_gen(
                     )));
                 }
                 for variant in variants {
-                    if !is_rust_lean_ident(&variant.name) {
+                    if !is_rust_lean_ident(&variant.name) || !variant.valid_fields() {
                         return Err(TestGenError::InvalidInput(format!(
                             "invalid enum variant '{}::{}'",
                             ty.name, variant.name
@@ -208,10 +231,10 @@ fn validate_inputs_for_test_gen(
     }
 
     match &type_map[ir.transition.event_type.as_str()].kind {
-        IrTypeKind::Enum { variants } if variants.iter().all(|v| v.payload.is_none()) => {}
+        IrTypeKind::Enum { .. } => {}
         _ => {
             return Err(TestGenError::InvalidInput(format!(
-                "Event type '{}' must be a unit-only enum",
+                "Event type '{}' must be an enum",
                 ir.transition.event_type
             )));
         }
@@ -219,6 +242,15 @@ fn validate_inputs_for_test_gen(
 
     validate_ranges(&type_map, &config.generation.ranges)?;
     let cov_spec = compute_coverage_spec(ir, config)?;
+    if let Some(trace) = config.verification.trace {
+        if !(2..=lean_bridge_runtime::record::MAX_TRACE_EVENTS).contains(&trace.max_events)
+            || config.verification.mode != VerificationMode::Random
+        {
+            return Err(TestGenError::InvalidInput(
+                "trace generation requires verification mode random and max_events between 2 and 64".to_owned(),
+            ));
+        }
+    }
     if config.verification.mode == VerificationMode::Exhaustive {
         cov_spec
             .resolve_execution_mode()
@@ -328,6 +360,58 @@ fn build_type_domain(
 ) -> (DomainSchema, Option<u128>) {
     match ty_ref {
         IrTypeRef::Primitive(IrPrimitive::Bool) => (DomainSchema::Bool, Some(2)),
+        IrTypeRef::String(max_bytes) => (
+            DomainSchema::BoundedString {
+                max_bytes: *max_bytes,
+            },
+            None,
+        ),
+        IrTypeRef::Vec { max_len, element } => {
+            let (element, _) = build_type_domain(
+                element,
+                None,
+                &format!("{path}.item"),
+                type_map,
+                ranges,
+                unbounded_out,
+            );
+            (
+                DomainSchema::BoundedVec {
+                    max_len: *max_len,
+                    element: Box::new(element),
+                },
+                None,
+            )
+        }
+        IrTypeRef::Option(inner) => {
+            let (schema, count) = build_type_domain(
+                inner,
+                None,
+                &format!("{path}::Some"),
+                type_map,
+                ranges,
+                unbounded_out,
+            );
+            (
+                DomainSchema::Enum {
+                    variants: vec![("None".to_owned(), None), ("Some".to_owned(), Some(schema))],
+                },
+                opt_checked_add(count, Some(1)),
+            )
+        }
+        IrTypeRef::Primitive(prim) if prim.signed_bounds().is_some() => {
+            let (min, max) = prim.signed_bounds().expect("signed primitive");
+            unbounded_out.push(path.to_owned());
+            let card = u128::from(max.abs_diff(min)) + 1;
+            (
+                DomainSchema::Int {
+                    min,
+                    max,
+                    boundaries: signed_boundaries(min, max).to_vec(),
+                },
+                Some(card),
+            )
+        }
         IrTypeRef::Primitive(prim) => {
             let max_allowed = prim.max_uint_value().expect("uint primitive");
             let (min, max) = match custom_range {
@@ -378,6 +462,31 @@ fn build_type_domain(
                 let mut total: Option<u128> = Some(0);
                 let mut schema_variants = Vec::with_capacity(variants.len());
                 for variant in variants {
+                    if let Some(fields) = &variant.fields {
+                        let mut product = Some(1);
+                        let mut schema_fields = Vec::with_capacity(fields.fields().len());
+                        for field in fields.fields() {
+                            let field_path = format!("{path}::{}.{}", variant.name, field.name);
+                            let (schema, card) = build_type_domain(
+                                &field.ty,
+                                None,
+                                &field_path,
+                                type_map,
+                                ranges,
+                                unbounded_out,
+                            );
+                            product = opt_checked_mul(product, card);
+                            schema_fields.push((field.name.clone(), schema));
+                        }
+                        total = opt_checked_add(total, product);
+                        schema_variants.push((
+                            variant.name.clone(),
+                            Some(DomainSchema::Struct {
+                                fields: schema_fields,
+                            }),
+                        ));
+                        continue;
+                    }
                     match &variant.payload {
                         None => {
                             total = opt_checked_add(total, Some(1));
@@ -507,17 +616,11 @@ fn topological_sort_types(types: &[IrTypeDef]) -> Result<Vec<&IrTypeDef>, TestGe
 
     for (u, ty) in types.iter().enumerate() {
         let mut deps = BTreeSet::new();
-        let refs: Vec<&IrTypeRef> = match &ty.kind {
-            IrTypeKind::Struct { fields } => fields.iter().map(|f| &f.ty).collect(),
-            IrTypeKind::Enum { variants } => {
-                variants.iter().filter_map(|v| v.payload.as_ref()).collect()
-            }
-        };
-        for ty_ref in refs {
-            if let IrTypeRef::Model(dep_name) = ty_ref {
+        for ty_ref in ty.type_refs() {
+            if let Some(dep_name) = ty_ref.model_name() {
                 let &dep_idx = name_to_idx
-                    .get(dep_name.as_str())
-                    .ok_or_else(|| TestGenError::UnknownModelReference(dep_name.clone()))?;
+                    .get(dep_name)
+                    .ok_or_else(|| TestGenError::UnknownModelReference(dep_name.to_owned()))?;
                 if dep_idx == u {
                     return Err(TestGenError::CyclicTypes(ty.name.clone()));
                 }
@@ -669,13 +772,22 @@ fn render_wire_codecs(
     event_ty: &str,
     error_ty: &str,
 ) {
+    let strict_records = ordered_types.iter().any(|ty| {
+        ty.type_refs().any(|ty_ref| match ty_ref {
+            IrTypeRef::Primitive(primitive) => primitive.signed_bounds().is_some(),
+            IrTypeRef::Model(_) => false,
+            IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_) => true,
+        }) || matches!(&ty.kind, IrTypeKind::Enum { variants } if variants.iter().any(|variant| {
+            variant.fields.is_some() || (ty.name == event_ty && variant.has_payload())
+        }))
+    });
     for &ty in ordered_types {
         match &ty.kind {
             IrTypeKind::Struct { fields } => {
-                render_struct_wire_type(out, ty, fields, crate_mod_prefix)
+                render_struct_wire_type(out, ty, fields, crate_mod_prefix, strict_records);
             }
             IrTypeKind::Enum { variants } => {
-                render_enum_wire_type(out, ty, variants, crate_mod_prefix)
+                render_enum_wire_type(out, ty, variants, crate_mod_prefix, strict_records);
             }
         }
     }
@@ -736,35 +848,101 @@ fn render_wire_codecs(
 fn render_wire_field_type(ty_ref: &IrTypeRef) -> String {
     match ty_ref {
         IrTypeRef::Primitive(p) => format!("::std::primitive::{}", p.rust_name()),
+        IrTypeRef::Vec { max_len, element } => format!(
+            "::lean_bridge_runtime::collections::WireVec<{}, {max_len}>",
+            render_nested_wire_field_type(element)
+        ),
+        IrTypeRef::String(max) => format!("::lean_bridge_runtime::collections::WireString<{max}>"),
+        IrTypeRef::Option(inner) => format!(
+            "::lean_bridge_runtime::strict_json::WireOption<{}>",
+            render_nested_wire_field_type(inner)
+        ),
         IrTypeRef::Model(name) => format!("__LbWire_{name}"),
     }
 }
 
-fn render_uint_serde_mod(prim: IrPrimitive) -> Option<&'static str> {
-    match prim {
-        IrPrimitive::Bool => None,
-        IrPrimitive::U8 => Some("::lean_bridge_runtime::strict_json::u8_str"),
-        IrPrimitive::U16 => Some("::lean_bridge_runtime::strict_json::u16_str"),
-        IrPrimitive::U32 => Some("::lean_bridge_runtime::strict_json::u32_str"),
-        IrPrimitive::U64 => Some("::lean_bridge_runtime::strict_json::u64_str"),
+fn render_nested_wire_field_type(ty_ref: &IrTypeRef) -> String {
+    let field = render_wire_field_type(ty_ref);
+    match ty_ref {
+        IrTypeRef::Primitive(p) if *p != IrPrimitive::Bool => {
+            format!("::lean_bridge_runtime::strict_json::WireDecimal<{field}>")
+        }
+        _ => field,
     }
 }
 
-fn render_struct_wire_type(
-    out: &mut String,
-    ty: &IrTypeDef,
-    fields: &[crate::ir::IrStructField],
-    crate_mod_prefix: &str,
-) {
-    let wire_name = format!("__LbWire_{}", ty.name);
-    let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
+fn render_encode_container(ty: &IrTypeRef, input: &str) -> String {
+    match ty {
+        IrTypeRef::String(_) => {
+            format!("::lean_bridge_runtime::collections::WireString(({input}).clone())")
+        }
+        IrTypeRef::Primitive(IrPrimitive::Bool) => format!("*({input})"),
+        IrTypeRef::Primitive(_) => {
+            format!("::lean_bridge_runtime::strict_json::WireDecimal(*({input}))")
+        }
+        IrTypeRef::Model(name) => format!("__lb_encode_{name}({input})"),
+        IrTypeRef::Option(inner) => {
+            let value = render_encode_container(inner, "__lb_item");
+            format!("::lean_bridge_runtime::strict_json::WireOption(({input}).as_ref().map(|__lb_item| {value}))")
+        }
+        IrTypeRef::Vec { element, .. } => {
+            let value = render_encode_container(element, "__lb_item");
+            format!("::lean_bridge_runtime::collections::WireVec(({input}).iter().map(|__lb_item| {value}).collect())")
+        }
+    }
+}
 
+fn render_decode_container(ty: &IrTypeRef, input: &str) -> String {
+    let (inner, iter, collect, fallible_finish) = match ty {
+        IrTypeRef::String(_) => return format!("({input}).0.clone()"),
+        IrTypeRef::Primitive(IrPrimitive::Bool) => return format!("*({input})"),
+        IrTypeRef::Primitive(_) => return format!("({input}).0"),
+        IrTypeRef::Model(name) => return format!("__lb_decode_{name}({input})?"),
+        IrTypeRef::Option(inner) => (inner, "as_ref()", "", ".transpose()?"),
+        IrTypeRef::Vec { element, .. } => (
+            element,
+            "iter()",
+            ".collect()",
+            ".collect::<::std::result::Result<_, _>>()?",
+        ),
+    };
+    let value = render_decode_container(inner, "__lb_item");
+    if inner.model_name().is_some() {
+        format!("({input}).0.{iter}.map(|__lb_item| -> ::std::result::Result<_, ::std::string::String> {{ ::std::result::Result::Ok({value}) }}){fallible_finish}")
+    } else {
+        format!("({input}).0.{iter}.map(|__lb_item| {value}){collect}")
+    }
+}
+
+fn render_decimal_serde_mod(prim: IrPrimitive) -> Option<&'static str> {
+    match prim {
+        IrPrimitive::Bool => None,
+        IrPrimitive::U8 => Some("::lean_bridge_runtime::strict_json::u8_str"),
+        IrPrimitive::I8 => Some("::lean_bridge_runtime::strict_json::i8_str"),
+        IrPrimitive::U16 => Some("::lean_bridge_runtime::strict_json::u16_str"),
+        IrPrimitive::I16 => Some("::lean_bridge_runtime::strict_json::i16_str"),
+        IrPrimitive::U32 => Some("::lean_bridge_runtime::strict_json::u32_str"),
+        IrPrimitive::I32 => Some("::lean_bridge_runtime::strict_json::i32_str"),
+        IrPrimitive::U64 => Some("::lean_bridge_runtime::strict_json::u64_str"),
+        IrPrimitive::I64 => Some("::lean_bridge_runtime::strict_json::i64_str"),
+    }
+}
+
+fn render_wire_record(
+    out: &mut String,
+    wire_name: &str,
+    fields: &[crate::ir::IrStructField],
+    strict_records: bool,
+) {
     out.push_str("#[derive(::serde::Serialize, ::serde::Deserialize)]\n");
     out.push_str("#[serde(deny_unknown_fields)]\n");
+    if strict_records {
+        out.push_str("#[serde(remote = \"Self\")]\n");
+    }
     let _ = writeln!(out, "struct {wire_name} {{");
     for field in fields {
         if let IrTypeRef::Primitive(prim) = field.ty {
-            if let Some(serde_mod) = render_uint_serde_mod(prim) {
+            if let Some(serde_mod) = render_decimal_serde_mod(prim) {
                 let _ = writeln!(out, "    #[serde(with = \"{serde_mod}\")]");
             }
         }
@@ -776,6 +954,21 @@ fn render_struct_wire_type(
         );
     }
     out.push_str("}\n");
+    if strict_records {
+        let _ = writeln!(
+            out,
+            r#"impl ::serde::Serialize for {wire_name} {{
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {{
+        Self::serialize(self, serializer)
+    }}
+}}
+impl<'de> ::serde::Deserialize<'de> for {wire_name} {{
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> ::std::result::Result<Self, D::Error> {{
+        Self::deserialize(::lean_bridge_runtime::strict_json::ObjectOnlyDeserializer(deserializer))
+    }}
+}}"#
+        );
+    }
 
     let _ = writeln!(
         out,
@@ -795,6 +988,19 @@ fn render_struct_wire_type(
     out.push_str(
         "        ::lean_bridge_runtime::value::CanonicalValue::Struct(__lb_fields)\n    }\n}\n",
     );
+}
+
+fn render_struct_wire_type(
+    out: &mut String,
+    ty: &IrTypeDef,
+    fields: &[crate::ir::IrStructField],
+    crate_mod_prefix: &str,
+    strict_records: bool,
+) {
+    let wire_name = format!("__LbWire_{}", ty.name);
+    let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
+
+    render_wire_record(out, &wire_name, fields, strict_records);
 
     // encode helper
     let _ = writeln!(
@@ -807,6 +1013,10 @@ fn render_struct_wire_type(
         match &field.ty {
             IrTypeRef::Primitive(_) => {
                 let _ = writeln!(out, "        {name}: __lb_v.{name},", name = field.name);
+            }
+            ty_ref @ (IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)) => {
+                let expr = render_encode_container(ty_ref, &format!("&__lb_v.{}", field.name));
+                let _ = writeln!(out, "        {}: {expr},", field.name);
             }
             IrTypeRef::Model(dep) => {
                 let _ = writeln!(
@@ -831,6 +1041,10 @@ fn render_struct_wire_type(
             IrTypeRef::Primitive(_) => {
                 let _ = writeln!(out, "        {name}: __lb_w.{name},", name = field.name);
             }
+            ty_ref @ (IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)) => {
+                let expr = render_decode_container(ty_ref, &format!("&__lb_w.{}", field.name));
+                let _ = writeln!(out, "        {}: {expr},", field.name);
+            }
             IrTypeRef::Model(dep) => {
                 let _ = writeln!(
                     out,
@@ -848,13 +1062,29 @@ fn render_enum_wire_type(
     ty: &IrTypeDef,
     variants: &[crate::ir::IrEnumVariant],
     crate_mod_prefix: &str,
+    strict_records: bool,
 ) {
     let wire_name = format!("__LbWire_{}", ty.name);
     let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
 
+    for (idx, variant) in variants.iter().enumerate() {
+        if let Some(fields) = &variant.fields {
+            render_wire_record(
+                out,
+                &format!("{wire_name}_V{idx}"),
+                fields.fields(),
+                strict_records,
+            );
+        }
+    }
+
     // Internal positional variants `__LbV0`..`__LbVn` avoid any user variant / keyword collisions.
     let _ = writeln!(out, "enum {wire_name} {{");
     for (idx, variant) in variants.iter().enumerate() {
+        if variant.fields.is_some() {
+            let _ = writeln!(out, "    __LbV{idx}({wire_name}_V{idx}),");
+            continue;
+        }
         match &variant.payload {
             None => {
                 let _ = writeln!(out, "    __LbV{idx},");
@@ -869,7 +1099,7 @@ fn render_enum_wire_type(
     let _ = writeln!(out, "impl {wire_name} {{");
     out.push_str("    fn tag_name(&self) -> &'static str {\n        match self {\n");
     for (idx, variant) in variants.iter().enumerate() {
-        let pat = if variant.payload.is_some() {
+        let pat = if variant.has_payload() {
             format!("Self::__LbV{idx}(_)")
         } else {
             format!("Self::__LbV{idx}")
@@ -884,6 +1114,14 @@ fn render_enum_wire_type(
         "    fn serialize<S: ::serde::Serializer>(&self, __lb_ser: S) -> ::std::result::Result<S::Ok, S::Error> {\n        match self {\n",
     );
     for (idx, variant) in variants.iter().enumerate() {
+        if variant.fields.is_some() {
+            let _ = writeln!(
+                out,
+                "            Self::__LbV{idx}(__lb_p) => ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: __lb_p }}, __lb_ser),",
+                variant.name
+            );
+            continue;
+        }
         match &variant.payload {
             None => {
                 let _ = writeln!(
@@ -900,7 +1138,7 @@ fn render_enum_wire_type(
                 );
             }
             Some(IrTypeRef::Primitive(prim)) => {
-                let serde_mod = render_uint_serde_mod(*prim).expect("non-bool primitive");
+                let serde_mod = render_decimal_serde_mod(*prim).expect("non-bool primitive");
                 let _ = writeln!(
                     out,
                     "            Self::__LbV{idx}(__lb_p) => {{\n                struct __LbSerUint<'a>(&'a ::std::primitive::{});\n                impl ::serde::Serialize for __LbSerUint<'_> {{\n                    fn serialize<S2: ::serde::Serializer>(&self, s2: S2) -> ::std::result::Result<S2::Ok, S2::Error> {{ {serde_mod}::serialize(self.0, s2) }}\n                }}\n                ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: __LbSerUint(__lb_p) }}, __lb_ser)\n            }}",
@@ -908,7 +1146,12 @@ fn render_enum_wire_type(
                     variant.name
                 );
             }
-            Some(IrTypeRef::Model(_)) => {
+            Some(
+                IrTypeRef::Model(_)
+                | IrTypeRef::Option(_)
+                | IrTypeRef::Vec { .. }
+                | IrTypeRef::String(_),
+            ) => {
                 let _ = writeln!(
                     out,
                     "            Self::__LbV{idx}(__lb_p) => ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: __lb_p }}, __lb_ser),",
@@ -929,6 +1172,13 @@ fn render_enum_wire_type(
     );
     for (idx, variant) in variants.iter().enumerate() {
         let _ = writeln!(out, "            {:?} => {{", variant.name);
+        if variant.fields.is_some() {
+            let _ = writeln!(
+                out,
+                "                if !__lb_w.value.as_ref().is_some_and(|v| v.is_object()) {{ return ::std::result::Result::Err(::serde::de::Error::custom(\"expected payload object\")); }}\n                let (_, __lb_val) = __lb_w.expect_payload::<{wire_name}_V{idx}>().map_err(::serde::de::Error::custom)?;\n                ::std::result::Result::Ok(Self::__LbV{idx}(__lb_val))\n            }}",
+            );
+            continue;
+        }
         match &variant.payload {
             None => {
                 out.push_str(
@@ -940,13 +1190,10 @@ fn render_enum_wire_type(
                 );
             }
             Some(IrTypeRef::Primitive(prim)) if *prim != IrPrimitive::Bool => {
-                let parse_fn = match prim {
-                    IrPrimitive::U8 => "::lean_bridge_runtime::strict_json::parse_u8_str",
-                    IrPrimitive::U16 => "::lean_bridge_runtime::strict_json::parse_u16_str",
-                    IrPrimitive::U32 => "::lean_bridge_runtime::strict_json::parse_u32_str",
-                    IrPrimitive::U64 => "::lean_bridge_runtime::strict_json::parse_u64_str",
-                    IrPrimitive::Bool => unreachable!(),
-                };
+                let parse_fn = format!(
+                    "::lean_bridge_runtime::strict_json::parse_{}_str",
+                    prim.rust_name()
+                );
                 out.push_str(
                     "                let (_, __lb_raw) = __lb_w.expect_payload::<::std::string::String>().map_err(::serde::de::Error::custom)?;\n",
                 );
@@ -989,15 +1236,15 @@ fn render_enum_wire_type(
         "    fn to_canonical_value(&self) -> ::lean_bridge_runtime::value::CanonicalValue {\n        match self {\n",
     );
     for (idx, variant) in variants.iter().enumerate() {
-        match &variant.payload {
-            None => {
+        match variant.has_payload() {
+            false => {
                 let _ = writeln!(
                     out,
                     "            Self::__LbV{idx} => ::lean_bridge_runtime::value::CanonicalValue::Enum {{ tag: {:?}.to_owned(), value: ::std::option::Option::None }},",
                     variant.name
                 );
             }
-            Some(_) => {
+            true => {
                 let _ = writeln!(
                     out,
                     "            Self::__LbV{idx}(__lb_p) => ::lean_bridge_runtime::value::CanonicalValue::Enum {{ tag: {:?}.to_owned(), value: ::std::option::Option::Some(::std::boxed::Box::new(::lean_bridge_runtime::value::ToCanonicalValue::to_canonical_value(__lb_p))) }},",
@@ -1016,6 +1263,34 @@ fn render_enum_wire_type(
     );
     out.push_str("    match __lb_v {\n");
     for (idx, variant) in variants.iter().enumerate() {
+        if let Some(fields) = &variant.fields {
+            let ctor = format!("{domain_path}::{}", variant.name);
+            let bindings = (0..fields.fields().len())
+                .map(|idx| format!("__lb_f{idx}"))
+                .collect::<Vec<_>>();
+            let pattern = render_variant_fields(&ctor, fields, &bindings);
+            let encoded = fields
+                .fields()
+                .iter()
+                .zip(&bindings)
+                .map(|(field, binding)| {
+                    let expr = match &field.ty {
+                        IrTypeRef::Primitive(_) => format!("*{binding}"),
+                        IrTypeRef::Model(dep) => format!("__lb_encode_{dep}({binding})"),
+                        ty_ref @ (IrTypeRef::Option(_)
+                        | IrTypeRef::Vec { .. }
+                        | IrTypeRef::String(_)) => render_encode_container(ty_ref, binding),
+                    };
+                    format!("{}: {expr}", field.name)
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "        {pattern} => {wire_name}::__LbV{idx}({wire_name}_V{idx} {{ {encoded} }}),"
+            );
+            continue;
+        }
         match &variant.payload {
             None => {
                 let _ = writeln!(
@@ -1028,6 +1303,16 @@ fn render_enum_wire_type(
                 let _ = writeln!(
                     out,
                     "        {domain_path}::{}(__lb_p) => {wire_name}::__LbV{idx}(*__lb_p),",
+                    variant.name
+                );
+            }
+            Some(
+                ty_ref @ (IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)),
+            ) => {
+                let expr = render_encode_container(ty_ref, "__lb_p");
+                let _ = writeln!(
+                    out,
+                    "        {domain_path}::{}(__lb_p) => {wire_name}::__LbV{idx}({expr}),",
                     variant.name
                 );
             }
@@ -1050,6 +1335,31 @@ fn render_enum_wire_type(
     );
     out.push_str("    match __lb_w {\n");
     for (idx, variant) in variants.iter().enumerate() {
+        if let Some(fields) = &variant.fields {
+            let ctor = format!("{domain_path}::{}", variant.name);
+            let decoded = fields
+                .fields()
+                .iter()
+                .map(|field| {
+                    let member = &field.name;
+                    match &field.ty {
+                        IrTypeRef::Primitive(_) => format!("__lb_p.{member}"),
+                        IrTypeRef::Model(dep) => format!("__lb_decode_{dep}(&__lb_p.{member})?"),
+                        ty_ref @ (IrTypeRef::Option(_)
+                        | IrTypeRef::Vec { .. }
+                        | IrTypeRef::String(_)) => {
+                            render_decode_container(ty_ref, &format!("&__lb_p.{member}"))
+                        }
+                    }
+                })
+                .collect::<Vec<_>>();
+            let expr = render_variant_fields(&ctor, fields, &decoded);
+            let _ = writeln!(
+                out,
+                "        {wire_name}::__LbV{idx}(__lb_p) => ::std::result::Result::Ok({expr}),"
+            );
+            continue;
+        }
         match &variant.payload {
             None => {
                 let _ = writeln!(
@@ -1064,6 +1374,12 @@ fn render_enum_wire_type(
                     "        {wire_name}::__LbV{idx}(__lb_p) => ::std::result::Result::Ok({domain_path}::{}(*__lb_p)),",
                     variant.name
                 );
+            }
+            Some(
+                ty_ref @ (IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)),
+            ) => {
+                let expr = render_decode_container(ty_ref, "__lb_p");
+                let _ = writeln!(out, "        {wire_name}::__LbV{idx}(__lb_p) => ::std::result::Result::Ok({domain_path}::{}({expr})),", variant.name);
             }
             Some(IrTypeRef::Model(dep)) => {
                 let _ = writeln!(
@@ -1152,7 +1468,42 @@ fn render_type_strategy(out: &mut String, ty: &IrTypeDef, ranges: &BTreeMap<Stri
     }
 }
 
+fn render_variant_fields(
+    ctor: &str,
+    fields: &crate::ir::IrVariantFields,
+    values: &[String],
+) -> String {
+    match fields {
+        crate::ir::IrVariantFields::Tuple(_) => format!("{ctor}({})", values.join(", ")),
+        crate::ir::IrVariantFields::Named(fields) => {
+            let members = fields
+                .iter()
+                .zip(values)
+                .map(|(field, value)| format!("{}: {value}", field.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{ctor} {{ {members} }}")
+        }
+    }
+}
+
 fn render_variant_strategy(enum_name: &str, variant: &crate::ir::IrEnumVariant) -> String {
+    if let Some(fields) = &variant.fields {
+        let strategies = fields
+            .fields()
+            .iter()
+            .map(|field| render_type_ref_strategy(&field.ty, None))
+            .collect::<Vec<_>>();
+        let (tuple_strategy, tuple_pattern) = render_tuple_strategy_and_pattern(&strategies, 0);
+        let bindings = (0..strategies.len())
+            .map(|idx| format!("__lb_f{idx}"))
+            .collect::<Vec<_>>();
+        let ctor = format!("__LbModel_{enum_name}::{}", variant.name);
+        let constructor = render_variant_fields(&ctor, fields, &bindings);
+        return format!(
+            "::proptest::strategy::Strategy::boxed(::proptest::strategy::Strategy::prop_map({tuple_strategy}, |{tuple_pattern}| {constructor}))"
+        );
+    }
     match &variant.payload {
         None => format!(
             "::proptest::strategy::Strategy::boxed(::proptest::strategy::Just(__LbModel_{enum_name}::{}))",
@@ -1171,6 +1522,17 @@ fn render_variant_strategy(enum_name: &str, variant: &crate::ir::IrEnumVariant) 
 fn render_type_ref_strategy(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>) -> String {
     match ty_ref {
         IrTypeRef::Primitive(prim) => render_primitive_strategy(*prim, custom_range),
+        IrTypeRef::Vec { max_len, element } => format!(
+            "::lean_bridge_runtime::collections::vec_strategy({}, {max_len})",
+            render_type_ref_strategy(element, None)
+        ),
+        IrTypeRef::String(max) => {
+            format!("::lean_bridge_runtime::collections::string_strategy({max})")
+        }
+        IrTypeRef::Option(inner) => format!(
+            "::proptest::strategy::Strategy::boxed(::proptest::option::of({}))",
+            render_type_ref_strategy(inner, None)
+        ),
         IrTypeRef::Model(name) => format!("__lb_strategy_{name}()"),
     }
 }
@@ -1181,6 +1543,17 @@ fn render_primitive_strategy(prim: IrPrimitive, custom_range: Option<RangeSpec>)
     }
 
     let suffix = prim.rust_name();
+    if let Some((min, max)) = prim.signed_bounds() {
+        let boundaries = signed_boundaries(min, max)
+            .iter()
+            .map(|n| format!("{n}{suffix}"))
+            .collect::<Vec<_>>();
+        return render_weighted_integer_strategy(
+            &format!("::proptest::num::{suffix}::ANY"),
+            &boundaries,
+        );
+    }
+
     let max_allowed = prim.max_uint_value().expect("integer primitive");
     let (min, max) = match custom_range {
         Some(r) => (r.min, r.max),
@@ -1195,19 +1568,28 @@ fn render_primitive_strategy(prim: IrPrimitive, custom_range: Option<RangeSpec>)
 
     let boundaries = collect_uint_boundaries(prim, min, max);
     let boundary_lits: Vec<String> = boundaries.iter().map(|b| format!("{b}{suffix}")).collect();
+    let uniform_strat = if min == 0 && max == max_allowed {
+        format!("::proptest::num::{suffix}::ANY")
+    } else {
+        format!("{min}{suffix}..={max}{suffix}")
+    };
+    render_weighted_integer_strategy(&uniform_strat, &boundary_lits)
+}
+
+fn render_weighted_integer_strategy(uniform: &str, boundaries: &[String]) -> String {
     let boundary_strat = format!(
         "::proptest::strategy::Strategy::boxed(::proptest::sample::select(::std::vec![{}]))",
-        boundary_lits.join(", ")
+        boundaries.join(", ")
     );
-    let uniform_strat = if min == 0 && max == max_allowed {
-        format!("::proptest::strategy::Strategy::boxed(::proptest::num::{suffix}::ANY)")
-    } else {
-        format!("::proptest::strategy::Strategy::boxed({min}{suffix}..={max}{suffix})")
-    };
+    let uniform_strat = format!("::proptest::strategy::Strategy::boxed({uniform})");
 
     format!(
         "::proptest::strategy::Strategy::boxed(::proptest::strategy::Union::new_weighted(::std::vec![(3u32, {uniform_strat}), (1u32, {boundary_strat})]))"
     )
+}
+
+fn signed_boundaries(min: i64, max: i64) -> [i64; 7] {
+    [min, min + 1, -1, 0, 1, max - 1, max]
 }
 
 fn collect_uint_boundaries(prim: IrPrimitive, min: u64, max: u64) -> Vec<u64> {
@@ -1282,22 +1664,7 @@ fn collect_reachable_types<'a>(
             continue;
         }
         if let Some(ty) = type_map.get(name) {
-            match &ty.kind {
-                IrTypeKind::Struct { fields } => {
-                    for f in fields {
-                        if let IrTypeRef::Model(dep) = &f.ty {
-                            stack.push(dep.as_str());
-                        }
-                    }
-                }
-                IrTypeKind::Enum { variants } => {
-                    for v in variants {
-                        if let Some(IrTypeRef::Model(dep)) = &v.payload {
-                            stack.push(dep.as_str());
-                        }
-                    }
-                }
-            }
+            stack.extend(ty.type_refs().filter_map(IrTypeRef::model_name));
         }
     }
     visited
@@ -1324,7 +1691,22 @@ fn render_enumerators(
         );
         match &ty.kind {
             IrTypeKind::Struct { fields } => {
-                let body = render_struct_enum_level(&ty.name, &model_ty, fields, ranges, 0);
+                let iterators = fields
+                    .iter()
+                    .map(|field| {
+                        let custom_range =
+                            ranges.get(&format!("{}.{}", ty.name, field.name)).copied();
+                        render_type_ref_enum_expr(&field.ty, custom_range)
+                    })
+                    .collect::<Vec<_>>();
+                let ctor_fields = fields
+                    .iter()
+                    .zip(enum_product_arguments(fields.len()))
+                    .map(|(field, arg)| format!("{}: {arg}", field.name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ctor = format!("{model_ty} {{ {ctor_fields} }}");
+                let body = render_enum_product_level(&iterators, &ctor, &model_ty, 0);
                 let _ = writeln!(out, "    {body}");
             }
             IrTypeKind::Enum { variants } => {
@@ -1335,6 +1717,22 @@ fn render_enumerators(
                 );
                 out.push_str("        match __lb_idx {\n");
                 for (idx, variant) in variants.iter().enumerate() {
+                    if let Some(fields) = &variant.fields {
+                        let iterators = fields
+                            .fields()
+                            .iter()
+                            .map(|field| render_type_ref_enum_expr(&field.ty, None))
+                            .collect::<Vec<_>>();
+                        let ctor_path = format!("{model_ty}::{}", variant.name);
+                        let ctor = render_variant_fields(
+                            &ctor_path,
+                            fields,
+                            &enum_product_arguments(iterators.len()),
+                        );
+                        let product = render_enum_product_level(&iterators, &ctor, &model_ty, 0);
+                        let _ = writeln!(out, "            {idx} => {product},");
+                        continue;
+                    }
                     match &variant.payload {
                         None => {
                             let _ = writeln!(
@@ -1365,6 +1763,17 @@ fn render_type_ref_enum_expr(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>
         IrTypeRef::Primitive(IrPrimitive::Bool) => {
             "::std::boxed::Box::new([false, true].into_iter())".to_owned()
         }
+        IrTypeRef::Vec { .. } | IrTypeRef::String(_) => {
+            "::std::boxed::Box::new(::std::iter::empty())".to_owned()
+        }
+        IrTypeRef::Option(inner) => {
+            let inner = render_type_ref_enum_expr(inner, None);
+            format!("::std::boxed::Box::new(::std::iter::once(::std::option::Option::None).chain({inner}.map(::std::option::Option::Some)))")
+        }
+        IrTypeRef::Primitive(prim) if prim.signed_bounds().is_some() => {
+            let suffix = prim.rust_name();
+            format!("::std::boxed::Box::new(::std::primitive::{suffix}::MIN..=::std::primitive::{suffix}::MAX)")
+        }
         IrTypeRef::Primitive(prim) => {
             let suffix = prim.rust_name();
             let max_allowed = prim.max_uint_value().expect("integer primitive");
@@ -1378,17 +1787,25 @@ fn render_type_ref_enum_expr(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>
     }
 }
 
-fn render_struct_enum_level(
-    struct_name: &str,
+fn enum_product_arguments(len: usize) -> Vec<String> {
+    (0..len)
+        .map(|idx| {
+            if idx + 1 == len {
+                format!("__lb_f{idx}")
+            } else {
+                format!("::std::clone::Clone::clone(&__lb_f{idx})")
+            }
+        })
+        .collect()
+}
+
+fn render_enum_product_level(
+    iterators: &[String],
+    ctor: &str,
     model_ty: &str,
-    fields: &[crate::ir::IrStructField],
-    ranges: &BTreeMap<String, RangeSpec>,
     idx: usize,
 ) -> String {
-    let field = &fields[idx];
-    let range_key = format!("{struct_name}.{}", field.name);
-    let custom_range = ranges.get(&range_key).copied();
-    let iter_expr = render_type_ref_enum_expr(&field.ty, custom_range);
+    let iter_expr = &iterators[idx];
 
     let mut clones = String::new();
     for j in 0..idx {
@@ -1398,27 +1815,12 @@ fn render_struct_enum_level(
         );
     }
 
-    if idx + 1 == fields.len() {
-        let mut ctor_fields = String::new();
-        for (j, f) in fields.iter().enumerate() {
-            if j > 0 {
-                ctor_fields.push_str(", ");
-            }
-            if j == idx {
-                let _ = write!(ctor_fields, "{}: __lb_f{j}", f.name);
-            } else {
-                let _ = write!(
-                    ctor_fields,
-                    "{}: ::std::clone::Clone::clone(&__lb_f{j})",
-                    f.name
-                );
-            }
-        }
+    if idx + 1 == iterators.len() {
         format!(
-            "::std::boxed::Box::new({{{clones}{iter_expr}.map(move |__lb_f{idx}| {model_ty} {{ {ctor_fields} }})}}) as ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>>"
+            "::std::boxed::Box::new({{{clones}{iter_expr}.map(move |__lb_f{idx}| {ctor})}}) as ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>>"
         )
     } else {
-        let inner = render_struct_enum_level(struct_name, model_ty, fields, ranges, idx + 1);
+        let inner = render_enum_product_level(iterators, ctor, model_ty, idx + 1);
         format!(
             "::std::boxed::Box::new({{{clones}{iter_expr}.flat_map(move |__lb_f{idx}| {inner})}}) as ::std::boxed::Box<dyn ::std::iter::Iterator<Item = {model_ty}>>"
         )
@@ -1499,6 +1901,22 @@ fn render_domain_schema_expr(schema: &DomainSchema) -> String {
                 b_lits.join(", ")
             )
         }
+        DomainSchema::Int {
+            min,
+            max,
+            boundaries,
+        } => {
+            let boundaries: Vec<String> = boundaries.iter().map(|n| format!("{n}i64")).collect();
+            format!(
+                "::lean_bridge_runtime::coverage::DomainSchema::Int {{ min: {min}i64, max: {max}i64, boundaries: ::std::vec![{}] }}",
+                boundaries.join(", ")
+            )
+        }
+        DomainSchema::BoundedString { max_bytes } => format!("::lean_bridge_runtime::coverage::DomainSchema::BoundedString {{ max_bytes: {max_bytes} }}"),
+        DomainSchema::BoundedVec { max_len, element } => {
+            let element = render_domain_schema_expr(element);
+            format!("::lean_bridge_runtime::coverage::DomainSchema::BoundedVec {{ max_len: {max_len}, element: ::std::boxed::Box::new({element}) }}")
+        }
         DomainSchema::Struct { fields } => {
             let f_exprs: Vec<String> = fields
                 .iter()
@@ -1528,7 +1946,14 @@ fn render_domain_schema_expr(schema: &DomainSchema) -> String {
     }
 }
 
-fn render_conformance_test(out: &mut String, event_tags: &[&str], state_ty: &str, event_ty: &str) {
+fn render_conformance_test(
+    out: &mut String,
+    event_tags: &[&str],
+    state_ty: &str,
+    event_ty: &str,
+    state_generator: Option<&str>,
+    trace: Option<TraceConfig>,
+) {
     let tags_literal: Vec<String> = event_tags
         .iter()
         .map(|t| format!("{t:?}.to_owned()"))
@@ -1764,8 +2189,19 @@ fn lean_bridge_conformance() {
             replay_cfg.fallback_seed = seed;
             replay_cfg.artifact_dir = artifact_dir.clone();
             replay_cfg.dependency_versions = dep_versions;
-            ::lean_bridge_runtime::harness::run_replay(
-                &replay_cfg,
+"#,
+    );
+    let replay_fn = if trace.is_some() {
+        "run_replay_with_traces"
+    } else {
+        "run_replay"
+    };
+    let _ = writeln!(
+        out,
+        "            ::lean_bridge_runtime::harness::{replay_fn}("
+    );
+    out.push_str(
+        r#"                &replay_cfg,
                 &__LbCodec,
                 &mut oracle,
                 __lb_transition,
@@ -1792,22 +2228,67 @@ fn lean_bridge_conformance() {
             harness_cfg.seed = seed;
             harness_cfg.artifact_dir = artifact_dir.clone();
             harness_cfg.dependency_versions = dep_versions;
-            harness_cfg.coverage_spec = ::std::option::Option::Some(
+"#,
+    );
+    if let Some(trace) = trace {
+        use lean_bridge_runtime::record::TraceErrorPolicy;
+        let policy = match trace.on_error {
+            TraceErrorPolicy::KeepState => "KeepState",
+            TraceErrorPolicy::Stop => "Stop",
+        };
+        let state = state_generator.map_or_else(
+            || "state_strategy()".to_owned(),
+            |path| format!("::proptest::strategy::Strategy::boxed({path}())"),
+        );
+        let _ = writeln!(
+            out,
+            r#"            let strategy = ({state}, ::proptest::collection::vec(event_strategy(), 1..={}));
+            ::lean_bridge_runtime::harness::run_harness_with_traces(
+                &harness_cfg,
+                &__LbCodec,
+                &mut oracle,
+                strategy,
+                __lb_transition,
+                ::lean_bridge_runtime::record::TraceErrorPolicy::{policy},"#,
+            trace.max_events
+        );
+    } else {
+        out.push_str(
+            r#"            harness_cfg.coverage_spec = ::std::option::Option::Some(
                 __lb_coverage_spec(verification_mode, exhaustive_threshold),
             );
 
-            let strategy = (state_strategy(), event_strategy());
-            ::lean_bridge_runtime::harness::run_harness_with_enumerator(
+"#,
+        );
+        if let Some(state_generator) = state_generator {
+            let _ = writeln!(
+                out,
+                r#"            let state = if matches!(
+                harness_cfg.coverage_spec.as_ref().map(|spec| spec.resolve_execution_mode()),
+                Some(Ok((::lean_bridge_runtime::coverage::ExecutionMode::Random, _)))
+            ) {{
+                ::proptest::strategy::Strategy::boxed({state_generator}())
+            }} else {{
+                state_strategy()
+            }};
+            let strategy = (state, event_strategy());"#
+            );
+        } else {
+            out.push_str("            let strategy = (state_strategy(), event_strategy());\n");
+        }
+        out.push_str(
+            r#"            ::lean_bridge_runtime::harness::run_harness_with_enumerator(
                 &harness_cfg,
                 &__LbCodec,
                 &mut oracle,
                 strategy,
 "#,
-    );
-    let _ = writeln!(
+        );
+        let _ = writeln!(
         out,
         "                || __lb_enum_{state_ty}(),\n                || __lb_enum_{event_ty}(),\n                __lb_transition,"
     );
+    }
     out.push_str(
         r#"            )
         }
@@ -1893,10 +2374,12 @@ mod tests {
                             IrEnumVariant {
                                 name: "Inc".to_owned(),
                                 payload: None,
+                                fields: None,
                             },
                             IrEnumVariant {
                                 name: "Dec".to_owned(),
                                 payload: None,
+                                fields: None,
                             },
                         ],
                     },
@@ -1908,10 +2391,12 @@ mod tests {
                             IrEnumVariant {
                                 name: "Full".to_owned(),
                                 payload: None,
+                                fields: None,
                             },
                             IrEnumVariant {
                                 name: "Empty".to_owned(),
                                 payload: None,
+                                fields: None,
                             },
                         ],
                     },
@@ -1972,6 +2457,7 @@ mod tests {
             variants: vec![IrEnumVariant {
                 name: "Ping".to_owned(),
                 payload: None,
+                fields: None,
             }],
         };
 
@@ -2076,6 +2562,141 @@ mod tests {
 
         bad_cfg.verification.oracle_timeout_ms = 0;
         assert!(generate_rust_test_file(&ir, &sample_digest(), &bad_cfg).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_rust_generation_metadata() {
+        let ir = sample_ir();
+        let cfg = sample_config();
+        let digest = sample_digest();
+        let err = generate_rust_test_file(&ir, &"z".repeat(64), &cfg).unwrap_err();
+        assert!(err.to_string().contains("hex SHA-256"));
+
+        type InvalidModel = (&'static str, fn(&mut IrDocument));
+        let invalid_models: [InvalidModel; 9] = [
+            ("target.id", |ir| ir.target_id = "invalid-id".into()),
+            ("transition name", |ir| {
+                ir.transition.name = "bad-step".into()
+            }),
+            ("model type name", |ir| ir.types[0].name = "bad-type".into()),
+            ("duplicate model type", |ir| {
+                ir.types.push(ir.types[0].clone())
+            }),
+            ("struct 'State' cannot be empty", |ir| {
+                ir.types[0].kind = IrTypeKind::Struct { fields: Vec::new() }
+            }),
+            ("invalid struct field", |ir| {
+                let IrTypeKind::Struct { fields } = &mut ir.types[0].kind else {
+                    unreachable!()
+                };
+                fields[0].name = "bad-field".into();
+            }),
+            ("enum 'Event' cannot be empty", |ir| {
+                ir.types[1].kind = IrTypeKind::Enum {
+                    variants: Vec::new(),
+                }
+            }),
+            ("invalid enum variant", |ir| {
+                let IrTypeKind::Enum { variants } = &mut ir.types[1].kind else {
+                    unreachable!()
+                };
+                variants[0].name = "bad-variant".into();
+            }),
+            ("invalid enum variant", |ir| {
+                let IrTypeKind::Enum { variants } = &mut ir.types[1].kind else {
+                    unreachable!()
+                };
+                variants[0].fields = Some(crate::ir::IrVariantFields::Named(Vec::new()));
+            }),
+        ];
+        for (message, change) in invalid_models {
+            let mut candidate = ir.clone();
+            change(&mut candidate);
+            let err = generate_rust_test_file(&candidate, &digest, &cfg).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+        for (path, crate_name) in [("bad-path", "valid"), ("generator", "bad-crate")] {
+            let mut ir = ir.clone();
+            ir.crate_name = crate_name.into();
+            let mut cfg = cfg.clone();
+            cfg.generation.state_generator = Some(path.into());
+            let err = generate_rust_test_file(&ir, &digest, &cfg).unwrap_err();
+            assert!(err.to_string().contains("state_generator path"), "{err}");
+        }
+        for (test_ms, threshold) in [(0, 10), (10, 0)] {
+            let mut cfg = cfg.clone();
+            cfg.verification.test_timeout_ms = test_ms;
+            cfg.verification.exhaustive_threshold = threshold;
+            let err = generate_rust_test_file(&ir, &digest, &cfg).unwrap_err();
+            assert!(err.to_string().contains("must be > 0"), "{err}");
+        }
+        for (max_events, mode) in [(1, VerificationMode::Random), (8, VerificationMode::Auto)] {
+            let mut cfg = cfg.clone();
+            cfg.verification.trace = Some(TraceConfig {
+                max_events,
+                on_error: lean_bridge_runtime::record::TraceErrorPolicy::KeepState,
+            });
+            cfg.verification.mode = mode;
+            let err = generate_rust_test_file(&ir, &digest, &cfg).unwrap_err();
+            assert!(
+                err.to_string().contains("trace generation requires"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ranges_outside_unsigned_struct_fields() {
+        let digest = sample_digest();
+        for (key, field_type, message) in [
+            (
+                "State",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "invalid range key",
+            ),
+            (
+                "State.count.nested",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "invalid nested range",
+            ),
+            (
+                "Missing.count",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "unknown model",
+            ),
+            (
+                "Event.Inc",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "targets enum",
+            ),
+            (
+                "State.missing",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "has no field",
+            ),
+            (
+                "State.count",
+                IrTypeRef::Model("Error".into()),
+                "non-primitive field",
+            ),
+            (
+                "State.count",
+                IrTypeRef::Primitive(IrPrimitive::Bool),
+                "does not accept integer ranges",
+            ),
+        ] {
+            let mut ir = sample_ir();
+            let IrTypeKind::Struct { fields } = &mut ir.types[0].kind else {
+                unreachable!()
+            };
+            fields[0].ty = field_type;
+            let mut cfg = sample_config();
+            cfg.generation
+                .ranges
+                .insert(key.into(), RangeSpec { min: 0, max: 1 });
+            let err = generate_rust_test_file(&ir, &digest, &cfg).unwrap_err();
+            assert!(err.to_string().contains(message), "{key}: {err}");
+        }
     }
 
     #[test]

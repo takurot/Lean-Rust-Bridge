@@ -64,6 +64,7 @@ jobs:
         run: |
           set -euo pipefail
           python3 - "$INPUT_CONFIG_PATH" "$GITHUB_WORKSPACE" "$GITHUB_OUTPUT" <<'PY'
+          import hashlib
           import pathlib
           import re
           import sys
@@ -79,28 +80,33 @@ jobs:
               raise SystemExit(f"config_path escapes workspace or does not exist: {cfg_rel}")
 
           data = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
-          lean_dir_raw = data["project"]["lean_dir"]
-          lean_dir_path = (cfg_path.parent / lean_dir_raw).resolve()
-          if lean_dir_path != ws and ws not in lean_dir_path.parents:
-              raise SystemExit(f"project.lean_dir escapes workspace: {lean_dir_raw}")
+          entries = data.get("targets")
+          if entries is None:
+              entries = [data["project"]]
+          toolchains = set()
+          for entry in entries:
+              lean_dir_raw = entry["lean_dir"]
+              lean_dir_path = (cfg_path.parent / lean_dir_raw).resolve()
+              if lean_dir_path != ws and ws not in lean_dir_path.parents:
+                  raise SystemExit(f"lean_dir escapes workspace: {lean_dir_raw}")
 
-          toolchain_path = lean_dir_path / "lean-toolchain"
-          toolchain_rel = toolchain_path.relative_to(ws).as_posix()
-          if "\n" in toolchain_rel or "\r" in toolchain_rel:
-              raise SystemExit(f"invalid lean-toolchain relative path: {toolchain_rel!r}")
-          toolchain_val = ""
-          if toolchain_path.is_file():
-              toolchain_val = toolchain_path.read_text(encoding="utf-8").strip()
-              if not toolchain_val or not re.fullmatch(r"[A-Za-z0-9._:/-]+", toolchain_val):
-                  raise SystemExit(f"invalid lean-toolchain specification: {toolchain_val!r}")
+              toolchain_path = lean_dir_path / "lean-toolchain"
+              if toolchain_path.is_symlink() or ws not in toolchain_path.resolve().parents:
+                  raise SystemExit(f"invalid lean-toolchain path: {toolchain_path}")
+              if toolchain_path.is_file():
+                  toolchain_val = toolchain_path.read_text(encoding="utf-8").strip()
+                  if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", toolchain_val):
+                      raise SystemExit(f"invalid lean-toolchain specification in {toolchain_path}")
+                  toolchains.add(toolchain_val)
 
+          pins = " ".join(sorted(toolchains))
           with out_file.open("a", encoding="utf-8") as f:
-              f.write(f"lean_toolchain_rel={toolchain_rel}\n")
-              f.write(f"lean_toolchain={toolchain_val}\n")
+              f.write(f"lean_toolchains={pins}\n")
+              f.write(f"lean_toolchains_key={hashlib.sha256(pins.encode()).hexdigest()}\n")
           PY
 
       - name: Install pinned elan (v4.5.0)
-        if: inputs.install_lean && steps.resolve_paths.outputs.lean_toolchain != ''
+        if: inputs.install_lean && steps.resolve_paths.outputs.lean_toolchains != ''
         shell: bash
         run: |
           set -euo pipefail
@@ -118,21 +124,24 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Cache Lean toolchains
-        if: inputs.install_lean && steps.resolve_paths.outputs.lean_toolchain != ''
+        if: inputs.install_lean && steps.resolve_paths.outputs.lean_toolchains != ''
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.elan/toolchains
-          key: elan-spec-guard-${{ runner.os }}-${{ runner.arch }}-${{ steps.resolve_paths.outputs.lean_toolchain }}
+          key: elan-spec-guard-${{ runner.os }}-${{ runner.arch }}-${{ steps.resolve_paths.outputs.lean_toolchains_key }}
 
-      - name: Ensure pinned Lean toolchain is installed
-        if: inputs.install_lean && steps.resolve_paths.outputs.lean_toolchain != ''
+      - name: Ensure pinned Lean toolchains are installed
+        if: inputs.install_lean && steps.resolve_paths.outputs.lean_toolchains != ''
         env:
-          LEAN_TOOLCHAIN: ${{ steps.resolve_paths.outputs.lean_toolchain }}
+          LEAN_TOOLCHAINS: ${{ steps.resolve_paths.outputs.lean_toolchains }}
         run: |
           set -euo pipefail
-          if ! elan toolchain list | grep -Fx "$LEAN_TOOLCHAIN" >/dev/null 2>&1; then
-            elan toolchain install "$LEAN_TOOLCHAIN"
-          fi
+          read -r -a pins <<< "$LEAN_TOOLCHAINS"
+          for pin in "${pins[@]}"; do
+            if ! elan toolchain list | grep -Fx "$pin" >/dev/null 2>&1; then
+              elan toolchain install "$pin"
+            fi
+          done
 
       - name: Checkout Lean-Rust-Bridge CLI source
         if: (!inputs.use_local_cli)
@@ -203,28 +212,27 @@ jobs:
           report_path = pathlib.Path(sys.argv[1])
           summary_path = pathlib.Path(sys.argv[2])
           data = json.loads(report_path.read_text(encoding="utf-8"))
-          s = data.get("summary", {})
           lines = [
               "### Lean-Rust-Bridge `spec-guard`",
               "",
               f"- **Passed**: `{data.get('passed')}` (exit code `{data.get('exit_code')}`)",
-              f"- **Base Ref**: `{data.get('base_ref')}` (`merge_base`: `{data.get('merge_base')}`)",
-              f"- **Approved Override**: `{data.get('approved_override')}`",
-              f"- **Changed Files**: total `{s.get('total_changed', 0)}`, ai_editable `{s.get('ai_editable', 0)}`, proof_requires_audit `{s.get('proof_requires_audit', 0)}`, generated_managed `{s.get('generated_managed', 0)}`, protected_spec `{s.get('protected_spec', 0)}`",
-              f"- **Weakening Signals**: `{s.get('weakening_signals', 0)}`",
           ]
-          signals = data.get("weakening_signals", [])
-          if signals:
-              lines.append("")
-              lines.append("#### Weakening Signals")
-              for sig in signals:
+          for report in data.get("targets", [data]):
+              s = report.get("summary", {})
+              lines.extend([
+                  "",
+                  f"#### Target `{report.get('target') or 'unknown'}`",
+                  "",
+                  f"- **Passed**: `{report.get('passed')}` (exit code `{report.get('exit_code')}`)",
+                  f"- **Base Ref**: `{report.get('base_ref')}` (`merge_base`: `{report.get('merge_base')}`)",
+                  f"- **Approved Override**: `{report.get('approved_override')}`",
+                  f"- **Changed Files**: total `{s.get('total_changed', 0)}`, ai_editable `{s.get('ai_editable', 0)}`, proof_requires_audit `{s.get('proof_requires_audit', 0)}`, generated_managed `{s.get('generated_managed', 0)}`, protected_spec `{s.get('protected_spec', 0)}`",
+                  f"- **Weakening Signals**: `{s.get('weakening_signals', 0)}`",
+              ])
+              for sig in report.get("weakening_signals", []):
                   lines.append(f"- `{sig['code']}` (`{sig['path']}`): {sig['detail']}")
-          diags = data.get("diagnostics", [])
-          if diags:
-              lines.append("")
-              lines.append("#### Diagnostics")
-              for d in diags:
-                  lines.append(f"- `[{d['stage']}/{d['code']}]` {d['reason']}")
+              for diag in report.get("diagnostics", []):
+                  lines.append(f"- `[{diag['stage']}/{diag['code']}]` {diag['reason']}")
           with summary_path.open("a", encoding="utf-8") as f:
               f.write("\n".join(lines) + "\n")
           PY

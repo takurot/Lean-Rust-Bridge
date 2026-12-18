@@ -61,6 +61,68 @@ Stage 4 of `lean-bridge verify` compiles integration tests with `cargo test --lo
 
 ---
 
+### Verifying multiple targets in one Rust crate
+
+Use one `[[targets]]` entry per transition, with a shared Cargo manifest and
+distinct IDs, Lake package directories, generated integration tests, and
+fixtures files. Existing single-target configurations use `[target]` and
+keep their original report and artifact paths.
+
+```toml
+schema_version = 1
+
+[project]
+rust_manifest = "Cargo.toml"
+
+[verification]
+seed = 42
+
+[[targets]]
+id = "Orders"
+source = "src/orders.rs"
+module = "orders"
+transition = "step"
+cases_file = "cases/orders.jsonl"
+lean_dir = "spec/orders"
+generated_tests_path = "tests/orders_bridge.rs"
+
+[[targets]]
+id = "Inventory"
+source = "src/inventory.rs"
+module = "inventory"
+transition = "step"
+cases_file = "cases/inventory.jsonl"
+lean_dir = "spec/inventory"
+generated_tests_path = "tests/inventory_bridge.rs"
+
+[targets.generation.ranges]
+"State.stock" = [0, 8]
+```
+
+Paths are relative to `lean-bridge.toml`. Each Lake package needs a pinned
+`lean-toolchain` and its own `lakefile.toml`. Use the
+[counter Lake configuration](../examples/counter/spec/lakefile.toml) as a
+starting point and replace `Counter` in the library roots with the target ID.
+Both packages use `audit` and `oracle` as their local executable names.
+Use test paths Cargo discovers automatically, such as `tests/<name>.rs`,
+or register each custom path as a `[[test]]` with its filename stem as the name.
+A target can replace either shared defaults table with its own
+`[targets.generation]` or `[targets.verification]` table. Unspecified keys in
+a replacement table take the built-in defaults.
+
+Run `lean-bridge sync` and `lean-bridge gen-tests` once to generate files for
+all targets. Maintain each package's `Models/<id>.lean` and `Proofs/<id>.lean`
+before running `lean-bridge verify --format json`. The report has a `targets`
+array of individual reports in configuration order. Verification runs every
+target and returns the first failing target's exit code. Find `verify.json`,
+`completion.json`, and any saved `case.json` under
+`target/lean-bridge/<id>/run-<run_id>/`. Pass the saved case to
+`lean-bridge replay`, which selects the configured target by the case's ID.
+
+`spec-guard` checks each configured target and classifies changed files using
+the paths in both current and base configurations. Review its `targets` JSON
+array for per-target drift, audit results, and policy diagnostics.
+
 ## 3. GitHub Actions Workflows (`docs/SPEC.md` §8, §9)
 
 ### 3.1 PR & Push Deterministic CI ([`.github/workflows/ci.yml`](../.github/workflows/ci.yml))
@@ -70,6 +132,11 @@ Stage 4 of `lean-bridge verify` compiles integration tests with `cargo test --lo
   2. Runs `cargo test --workspace --locked --lib --tests` (includes unit tests, PoC tests, CLI E2E suites, and the full `A01`–`A10` acceptance suite [`crates/lean-bridge/tests/acceptance_a01_a10.rs`](../crates/lean-bridge/tests/acceptance_a01_a10.rs), which also verifies `A09` mtime preservation on both Linux and macOS).
   3. Runs `lean-bridge verify --format json --config examples/counter/lean-bridge.toml` (fixed `seed = 42`) and uploads the JSON report plus `examples/counter/target/lean-bridge/` artifacts.
 - **`a09-cross-os-compare` (`ubuntu-latest`)**: Downloads `a09-sha256-ubuntu-latest.txt` and `a09-sha256-macos-latest.txt`, validates all 5 expected paths are present, and runs `diff -u` to fail CI if Linux and macOS generated artifacts differ by a single byte (`A09`).
+
+For CI systems that ingest JUnit XML, use `lean-bridge verify --format junit > verify.xml`.
+The command still returns the verification exit code. Upload the report even if verification
+fails. The suite records each gate as a test case, marks gates that did not run as skipped,
+and includes the exit category and verification diagnostics on failures.
 
 ### 3.2 Nightly Randomized Seed CI ([`.github/workflows/nightly.yml`](../.github/workflows/nightly.yml))
 - Runs daily at `03:00 UTC` (plus manual `workflow_dispatch` with an optional validated canonical unsigned 64-bit decimal `seed`).
@@ -104,6 +171,53 @@ Both Rust (`cargo test` build scripts, procedural macros, target code, `.cargo/c
 - Set minimal workflow permissions (`permissions: contents: read`), pass `persist-credentials: false` on `actions/checkout`, and never expose deployment keys, signing tokens, or repository secrets to verification jobs.
 - Pin third-party Actions and installer scripts (`elan-init.sh` with SHA-256 verification).
 - Pair PR verification with [`lean-bridge spec-guard`](#4-ai-coding-agent-governance--specification-protection) so initializer attributes/blocks (`initialize`, `@[init]`), build-runner TCB tampering, and unapproved specification changes fail before audit/test execution.
+
+### Lean counterexample reproduction
+
+To inspect a saved counterexample in Lean, run these commands from the target
+project root after building the generated Lean modules.
+
+```bash
+lean-bridge lean-repro path/to/case.json > spec/Counterexample.lean
+cd spec
+lake env lean Counterexample.lean
+```
+
+The output shows the current model's result, invariant and postcondition
+checks, and the saved expected and actual results. For a recorded Rust panic,
+`actualPost` is null because the transition returned no value.
+
+For a trace counterexample, the snippet evaluates the saved failing step and includes its
+zero-based index and error policy. For a multi-target project, run Lean in the saved target’s
+Lake package.
+
+### Event trace verification
+
+Set the following in `lean-bridge.toml` and regenerate the Rust tests with
+`lean-bridge gen-tests`.
+
+```toml
+[verification.trace]
+max_events = 8
+on_error = "keep_state"
+```
+
+Trace verification supports random mode and a maximum length from 2 to 64
+events. Fixtures still run as single transitions. Each random trace starts from
+a generated state that passes Lean's invariant. The runner compares each step
+and only advances to a successful Rust state after Lean returns the same state.
+If both implementations return the same error, `keep_state` continues at the
+previous state and `stop` ends that trace.
+
+The random case count measures accepted traces. Event and result counts measure
+the steps that actually ran alongside the fixtures. Shrink attempts are excluded
+from these counts. The single-step coverage percentages are omitted for trace runs
+because their denominators describe the configured state/event pairs.
+
+Trace counterexamples store the starting state, original and shrunk event
+sequences, error policy, and the zero-based failing step and its intermediate
+state. Run `lean-bridge replay <case.json>` with the trace-enabled generated harness.
+Replay follows the policy saved in the counterexample.
 
 ---
 

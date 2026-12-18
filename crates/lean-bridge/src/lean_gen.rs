@@ -165,7 +165,10 @@ fn validate_ir_for_lean_gen(ir: &IrDocument, ir_digest: &str) -> Result<(), Lean
                     )));
                 }
                 for v in variants {
-                    if !is_rust_lean_ident(&v.name) || is_lean_enum_variant_collision(&v.name) {
+                    if !is_rust_lean_ident(&v.name)
+                        || is_lean_enum_variant_collision(&v.name)
+                        || !v.valid_fields()
+                    {
                         return Err(LeanGenError::InvalidInput(format!(
                             "invalid or reserved enum variant '{}::{}'",
                             ty.name, v.name
@@ -188,10 +191,10 @@ fn validate_ir_for_lean_gen(ir: &IrDocument, ir_digest: &str) -> Result<(), Lean
 
     let event_ty = type_map[ir.transition.event_type.as_str()];
     match &event_ty.kind {
-        IrTypeKind::Enum { variants } if variants.iter().all(|v| v.payload.is_none()) => {}
+        IrTypeKind::Enum { .. } => {}
         _ => {
             return Err(LeanGenError::InvalidInput(format!(
-                "Event type '{}' must be a unit-only enum",
+                "Event type '{}' must be an enum",
                 event_ty.name
             )));
         }
@@ -213,17 +216,11 @@ fn topological_sort_types(types: &[IrTypeDef]) -> Result<Vec<&IrTypeDef>, LeanGe
 
     for (u, ty) in types.iter().enumerate() {
         let mut deps = BTreeSet::new();
-        let refs: Vec<&IrTypeRef> = match &ty.kind {
-            IrTypeKind::Struct { fields } => fields.iter().map(|f| &f.ty).collect(),
-            IrTypeKind::Enum { variants } => {
-                variants.iter().filter_map(|v| v.payload.as_ref()).collect()
-            }
-        };
-        for ty_ref in refs {
-            if let IrTypeRef::Model(dep_name) = ty_ref {
+        for ty_ref in ty.type_refs() {
+            if let Some(dep_name) = ty_ref.model_name() {
                 let &dep_idx = name_to_idx
-                    .get(dep_name.as_str())
-                    .ok_or_else(|| LeanGenError::UnknownModelReference(dep_name.clone()))?;
+                    .get(dep_name)
+                    .ok_or_else(|| LeanGenError::UnknownModelReference(dep_name.to_owned()))?;
                 if dep_idx == u {
                     return Err(LeanGenError::CyclicTypes(ty.name.clone()));
                 }
@@ -271,12 +268,21 @@ fn format_lean_type_ref(ty: &IrTypeRef, seen_field_names: &BTreeSet<&str>) -> St
     match ty {
         IrTypeRef::Primitive(p) => {
             let name = p.lean_name();
-            if seen_field_names.contains(name) {
+            if p.signed_bounds().is_some() || seen_field_names.contains(name) {
                 format!("_root_.{name}")
             } else {
                 name.to_owned()
             }
         }
+        IrTypeRef::Vec { element, .. } => format!(
+            "(_root_.List {})",
+            format_lean_type_ref(element, seen_field_names)
+        ),
+        IrTypeRef::String(_) => "_root_.String".to_owned(),
+        IrTypeRef::Option(inner) => format!(
+            "(_root_.Option {})",
+            format_lean_type_ref(inner, seen_field_names)
+        ),
         IrTypeRef::Model(name) => {
             if seen_field_names.contains(name.as_str()) {
                 format!("_root_.Spec.{name}")
@@ -289,23 +295,26 @@ fn format_lean_type_ref(ty: &IrTypeRef, seen_field_names: &BTreeSet<&str>) -> St
 
 fn codec_decode_fn_for_ref(ty: &IrTypeRef) -> String {
     match ty {
-        IrTypeRef::Primitive(IrPrimitive::Bool) => "decodeBool".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U8) => "decodeUInt8".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U16) => "decodeUInt16".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U32) => "decodeUInt32".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U64) => "decodeUInt64".to_owned(),
+        IrTypeRef::Primitive(primitive) => format!("decode{}", primitive.lean_name()),
         IrTypeRef::Model(name) => format!("decodeType_{name}"),
+        IrTypeRef::Vec { max_len, element } => format!(
+            "(decodeBoundedList {max_len} {})",
+            codec_decode_fn_for_ref(element)
+        ),
+        IrTypeRef::String(max) => format!("(decodeBoundedString {max})"),
+        IrTypeRef::Option(inner) => format!("(decodeOption {})", codec_decode_fn_for_ref(inner)),
     }
 }
 
 fn codec_encode_fn_for_ref(ty: &IrTypeRef) -> String {
     match ty {
-        IrTypeRef::Primitive(IrPrimitive::Bool) => "encodeBool".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U8) => "encodeUInt8".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U16) => "encodeUInt16".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U32) => "encodeUInt32".to_owned(),
-        IrTypeRef::Primitive(IrPrimitive::U64) => "encodeUInt64".to_owned(),
+        IrTypeRef::Primitive(primitive) => format!("encode{}", primitive.lean_name()),
         IrTypeRef::Model(name) => format!("encodeType_{name}"),
+        IrTypeRef::Vec { element, .. } => {
+            format!("(encodeBoundedList {})", codec_encode_fn_for_ref(element))
+        }
+        IrTypeRef::String(_) => "Json.str".to_owned(),
+        IrTypeRef::Option(inner) => format!("(encodeOption {})", codec_encode_fn_for_ref(inner)),
     }
 }
 
@@ -629,6 +638,55 @@ def encodeUInt64 (v : UInt64) : Json :=
   Json.str (toString v.toNat)
 "#;
 
+const LEAN_SIGNED_CODEC: &str = r#"private def parseCanonicalInt (j : Json) (min max : Int) (tyName : String) :
+    Except String Int := do
+  let .str s := j | throw s!"{tyName} must be encoded as canonical decimal string"
+  if s.startsWith "-" then
+    let n ← parseCanonicalNat (s.drop 1).toString min.natAbs tyName
+    if n == 0 then throw s!"negative zero in {tyName} integer string"
+    return -(Int.ofNat n)
+  return Int.ofNat (← parseCanonicalNat s max.toNat tyName)
+
+"#;
+
+const LEAN_COLLECTION_CODEC: &str = r#"def decodeBoundedString (maxBytes : Nat) (j : Json) : Except String String :=
+  match j with
+  | .str value =>
+    if value.utf8ByteSize ≤ maxBytes then .ok value
+    else .error s!"string exceeds {maxBytes} UTF-8 bytes"
+  | _ => .error "expected JSON string"
+
+def decodeBoundedList (maxLen : Nat) (decode : Json → Except String α) (j : Json) :
+    Except String (List α) := do
+  match j with
+  | .arr values =>
+    if values.size ≤ maxLen then values.toList.mapM decode
+    else .error s!"array exceeds {maxLen} elements"
+  | _ => .error "expected JSON array"
+
+def encodeBoundedList (encode : α → Json) (values : List α) : Json :=
+  .arr (values.toArray.map encode)
+
+"#;
+
+const LEAN_OPTION_CODEC: &str = r#"def decodeOption (decode : Json → Except String α) (j : Json) :
+    Except String (Option α) := do
+  let .obj obj := j | throw "expected option object"
+  match ← getField obj.toList "tag" with
+  | .str "None" =>
+    let _ ← expectExactFields j ["tag"]
+    return none
+  | .str "Some" =>
+    let fields ← expectExactFields j ["tag", "value"]
+    return some (← decode (← getField fields "value"))
+  | _ => throw "expected option tag 'None' or 'Some'"
+
+def encodeOption (encode : α → Json) : Option α → Json
+  | none => Json.mkObj [("tag", Json.str "None")]
+  | some value => Json.mkObj [("tag", Json.str "Some"), ("value", encode value)]
+
+"#;
+
 fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) -> String {
     let mut out = String::new();
     out.push_str(header);
@@ -650,6 +708,15 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
                 let empty_seen = BTreeSet::new();
                 let _ = writeln!(out, "inductive {} where", ty.name);
                 for v in variants {
+                    if let Some(fields) = &v.fields {
+                        let _ = write!(out, "  | {}", v.name);
+                        for (idx, field) in fields.fields().iter().enumerate() {
+                            let ty_str = format_lean_type_ref(&field.ty, &empty_seen);
+                            let _ = write!(out, " (_lrb_v_{idx} : {ty_str})");
+                        }
+                        out.push('\n');
+                        continue;
+                    }
                     match &v.payload {
                         None => {
                             let _ = writeln!(out, "  | {}", v.name);
@@ -676,6 +743,41 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
     out.push_str("end Spec\n\n");
     out.push_str(LEAN_BRIDGE_CODEC_PRELUDE);
     out.push('\n');
+
+    if ordered
+        .iter()
+        .flat_map(|ty| ty.type_refs())
+        .any(IrTypeRef::uses_signed_integer)
+    {
+        out.push_str(LEAN_SIGNED_CODEC);
+        for primitive in [
+            IrPrimitive::I8,
+            IrPrimitive::I16,
+            IrPrimitive::I32,
+            IrPrimitive::I64,
+        ] {
+            let name = primitive.lean_name();
+            let (min, max) = primitive.signed_bounds().expect("signed primitive");
+            let _ = writeln!(
+                out,
+                "def decode{name} (j : Json) : Except String {name} := do\n  return {name}.ofInt (← parseCanonicalInt j ({min}) {max} \"{name}\")\n\ndef encode{name} (v : {name}) : Json :=\n  Json.str (toString v.toInt)\n"
+            );
+        }
+    }
+    if ordered
+        .iter()
+        .flat_map(|ty| ty.type_refs())
+        .any(IrTypeRef::uses_option)
+    {
+        out.push_str(LEAN_OPTION_CODEC);
+    }
+    if ordered
+        .iter()
+        .flat_map(|ty| ty.type_refs())
+        .any(IrTypeRef::uses_collection)
+    {
+        out.push_str(LEAN_COLLECTION_CODEC);
+    }
 
     for ty in ordered {
         let name = &ty.name;
@@ -729,6 +831,37 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
                 for v in variants {
                     let vname = &v.name;
                     let _ = writeln!(out, "  | \"{vname}\" =>");
+                    if let Some(fields) = &v.fields {
+                        let fields = fields.fields();
+                        let allowed = fields
+                            .iter()
+                            .map(|f| format!("{:?}", f.name))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        out.push_str(
+                            "    let _lrb_vpairs ← expectExactFields j [\"tag\", \"value\"]\n",
+                        );
+                        out.push_str("    let _lrb_val_json ← getField _lrb_vpairs \"value\"\n");
+                        let _ = writeln!(
+                            out,
+                            "    let _lrb_fields ← expectExactFields _lrb_val_json [{allowed}]"
+                        );
+                        for (idx, field) in fields.iter().enumerate() {
+                            let dec_fn = codec_decode_fn_for_ref(&field.ty);
+                            let _ = writeln!(
+                                out,
+                                "    let _lrb_j_{idx} ← getField _lrb_fields {:?}",
+                                field.name
+                            );
+                            let _ = writeln!(out, "    let _lrb_v_{idx} ← {dec_fn} _lrb_j_{idx}");
+                        }
+                        let args = (0..fields.len())
+                            .map(|idx| format!("_lrb_v_{idx}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let _ = writeln!(out, "    .ok (_root_.Spec.{name}.{vname} {args})");
+                        continue;
+                    }
                     match &v.payload {
                         None => {
                             out.push_str("    let _ ← expectExactFields j [\"tag\"]\n");
@@ -759,6 +892,24 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
                 out.push_str("  match _lrb_x with\n");
                 for v in variants {
                     let vname = &v.name;
+                    if let Some(fields) = &v.fields {
+                        let args = (0..fields.fields().len())
+                            .map(|idx| format!("_lrb_v_{idx}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let encoded = fields
+                            .fields()
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, field)| {
+                                let enc_fn = codec_encode_fn_for_ref(&field.ty);
+                                format!("({:?}, {enc_fn} _lrb_v_{idx})", field.name)
+                            })
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let _ = writeln!(out, "  | _root_.Spec.{name}.{vname} {args} => Json.mkObj [(\"tag\", Json.str \"{vname}\"), (\"value\", Json.mkObj [{encoded}])]");
+                        continue;
+                    }
                     match &v.payload {
                         None => {
                             let _ = writeln!(
@@ -818,6 +969,45 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
     out.push_str("end BridgeCodec\n");
     out
 }
+
+const STRICT_LINE_READER: &str = r#"def readStrictLine (stream : IO.FS.Stream) : IO (Except String (Option String)) := do
+  let mut bytes := ByteArray.empty
+  for _ in [:maxLineBytes + 2] do
+    let next ← stream.read 1
+    if next.isEmpty || next[0]! == 0x0A then
+      if next.isEmpty && bytes.isEmpty then
+        return .ok none
+      let size := bytes.size
+      let endPos := if size > 0 && bytes[size - 1]! == 0x0D then size - 1 else size
+      if endPos > maxLineBytes then
+        return .error s!"request line exceeded {maxLineBytes} bytes"
+      return match String.fromUTF8? (bytes.extract 0 endPos) with
+      | some line => .ok (some line)
+      | none => .error "request line contains invalid UTF-8"
+    bytes := bytes.push next[0]!
+  return .error s!"request line exceeded {maxLineBytes} bytes"
+
+"#;
+
+const STRICT_READ_LOOP: &str = r#"  let read ← BridgeOracle.readStrictLine stdin
+  let line ← match read with
+    | .ok (some line) => pure line
+    | .ok none => return 0
+    | .error msg =>
+      stderr.putStrLn s!"oracle protocol error: {msg}"
+      stderr.flush
+      return 1
+"#;
+
+const LEGACY_READ_LOOP: &str = r#"  let raw ← stdin.getLine
+  if raw.isEmpty then
+    return 0
+  let line := BridgeOracle.stripOneNewline raw
+  if line.toUTF8.size > BridgeOracle.maxLineBytes then
+    stderr.putStrLn s!"oracle protocol error: request line exceeded {BridgeOracle.maxLineBytes} bytes"
+    stderr.flush
+    return 1
+"#;
 
 const ORACLE_TEMPLATE: &str = r#"__HEADER__import Generated.Goals
 import Lean.Data.Json
@@ -911,7 +1101,7 @@ def handleLine (lastId : Option Nat) (line : String) : Except String HandleActio
     let actual ← _root_.BridgeCodec.decodeResult (← _root_.BridgeCodec.getField pairs "actual")
     let valid := _root_.Spec.inv s
     let expected := _root_.Spec.__TRANSITION__ s e
-    let expectedValid := _root_.Spec.validResult expected
+__EXPECTED_PREP__    let expectedValid := _root_.Spec.validResult expected
     let expectedPost := _root_.Spec.post s e expected
     let actualValid := _root_.Spec.validResult actual
     let postOk := _root_.Spec.post s e actual
@@ -919,7 +1109,7 @@ def handleLine (lastId : Option Nat) (line : String) : Except String HandleActio
       ("v", Json.num 1),
       ("id", Json.num id),
       ("valid", Json.bool valid),
-      ("expected", _root_.BridgeCodec.encodeResult expected),
+      ("expected", __EXPECTED_WIRE__),
       ("expectedValid", Json.bool expectedValid),
       ("expectedPost", Json.bool expectedPost),
       ("actualValid", Json.bool actualValid),
@@ -928,18 +1118,10 @@ def handleLine (lastId : Option Nat) (line : String) : Except String HandleActio
     .ok (.respond (some id) resp)
   | other => .error s!"unknown op: {other}"
 
-end BridgeOracle
+__STRICT_LINE_READER__end BridgeOracle
 
 partial def loop (stdin stdout stderr : IO.FS.Stream) (lastId : Option Nat) : IO UInt32 := do
-  let raw ← stdin.getLine
-  if raw.isEmpty then
-    return 0
-  let line := BridgeOracle.stripOneNewline raw
-  if line.toUTF8.size > BridgeOracle.maxLineBytes then
-    stderr.putStrLn s!"oracle protocol error: request line exceeded {BridgeOracle.maxLineBytes} bytes"
-    stderr.flush
-    return 1
-  match BridgeOracle.handleLine lastId line with
+__READ_LOOP__  match BridgeOracle.handleLine lastId line with
   | .ok (.respond nextId resp) =>
     stdout.putStrLn resp.compress
     stdout.flush
@@ -960,7 +1142,40 @@ def main : IO UInt32 := do
 "#;
 
 fn render_oracle_module(ir: &IrDocument, ir_digest: &str, header: &str) -> String {
+    let has_collections = ir
+        .types
+        .iter()
+        .flat_map(IrTypeDef::type_refs)
+        .any(IrTypeRef::uses_collection);
     ORACLE_TEMPLATE
+        .replace(
+            "__STRICT_LINE_READER__",
+            if has_collections { STRICT_LINE_READER } else { "" },
+        )
+        .replace(
+            "__READ_LOOP__",
+            if has_collections {
+                STRICT_READ_LOOP
+            } else {
+                LEGACY_READ_LOOP
+            },
+        )
+        .replace(
+            "__EXPECTED_PREP__",
+            if has_collections {
+                "    let expectedWire := _root_.BridgeCodec.encodeResult expected\n    let _ ← _root_.BridgeCodec.decodeResult expectedWire\n"
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "__EXPECTED_WIRE__",
+            if has_collections {
+                "expectedWire"
+            } else {
+                "_root_.BridgeCodec.encodeResult expected"
+            },
+        )
         .replace("__HEADER__", header)
         .replace("__TARGET__", &ir.target_id)
         .replace("__DIGEST__", ir_digest)
@@ -1223,9 +1438,10 @@ fn render_placeholder_expr(
     }
     match ty_ref {
         IrTypeRef::Primitive(IrPrimitive::Bool) => "false".to_owned(),
-        IrTypeRef::Primitive(
-            IrPrimitive::U8 | IrPrimitive::U16 | IrPrimitive::U32 | IrPrimitive::U64,
-        ) => "0".to_owned(),
+        IrTypeRef::Primitive(_) => "0".to_owned(),
+        IrTypeRef::Option(_) => "none".to_owned(),
+        IrTypeRef::Vec { .. } => "[]".to_owned(),
+        IrTypeRef::String(_) => "\"\"".to_owned(),
         IrTypeRef::Model(name) => {
             let Some(def) = type_map.get(name.as_str()) else {
                 return "sorry".to_owned();
@@ -1248,6 +1464,15 @@ fn render_placeholder_expr(
                     let Some(first) = variants.first() else {
                         return "sorry".to_owned();
                     };
+                    if let Some(fields) = &first.fields {
+                        let args = fields
+                            .fields()
+                            .iter()
+                            .map(|field| render_placeholder_expr(type_map, &field.ty, depth + 1))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        return format!("(_root_.Spec.{name}.{} {args})", first.name);
+                    }
                     match &first.payload {
                         None => format!("_root_.Spec.{name}.{}", first.name),
                         Some(payload_ty) => format!(
@@ -1446,6 +1671,90 @@ pub fn apply_event(s: State, _e: Event) -> Result<State, Error> {
     }
 
     #[test]
+    fn rejects_ir_names_and_shapes_that_cannot_generate_lean() {
+        let (ir, digest) = extract_vault();
+        let err = generate_lean_bundle(&ir, &"z".repeat(64)).unwrap_err();
+        assert!(err.to_string().contains("hex SHA-256"));
+
+        type InvalidModel = (&'static str, fn(&mut IrDocument));
+        let cases: [InvalidModel; 16] = [
+            ("target.id", |ir| ir.target_id = "bad-target".into()),
+            ("target.id", |ir| ir.target_id = "Oracle".into()),
+            ("target.id", |ir| ir.target_id = "UInt8".into()),
+            ("transition name", |ir| {
+                ir.transition.name = "bad-step".into()
+            }),
+            ("transition name", |ir| ir.transition.name = "UInt8".into()),
+            ("model type", |ir| ir.types[0].name = "bad-type".into()),
+            ("model type", |ir| ir.types[0].name = "UInt8".into()),
+            ("collides with transition", |ir| {
+                ir.types[0].name = ir.transition.name.clone()
+            }),
+            ("duplicate model type", |ir| {
+                ir.types.push(ir.types[0].clone())
+            }),
+            ("cannot be empty", |ir| {
+                ir.types[0].kind = IrTypeKind::Struct { fields: Vec::new() }
+            }),
+            ("cannot be empty", |ir| {
+                ir.types[0].kind = IrTypeKind::Enum {
+                    variants: Vec::new(),
+                }
+            }),
+            ("struct field", |ir| {
+                ir.types[0].kind = IrTypeKind::Struct {
+                    fields: vec![IrStructField {
+                        name: "bad-field".into(),
+                        ty: IrTypeRef::Primitive(IrPrimitive::Bool),
+                    }],
+                }
+            }),
+            ("enum variant", |ir| {
+                ir.types[0].kind = IrTypeKind::Enum {
+                    variants: vec![IrEnumVariant {
+                        name: "Valid".into(),
+                        payload: None,
+                        fields: Some(crate::ir::IrVariantFields::Named(Vec::new())),
+                    }],
+                }
+            }),
+            ("struct field", |ir| {
+                ir.types[0].kind = IrTypeKind::Struct {
+                    fields: vec![IrStructField {
+                        name: "mk".into(),
+                        ty: IrTypeRef::Primitive(IrPrimitive::Bool),
+                    }],
+                }
+            }),
+            ("enum variant", |ir| {
+                ir.types[0].kind = IrTypeKind::Enum {
+                    variants: vec![IrEnumVariant {
+                        name: "bad-variant".into(),
+                        payload: None,
+                        fields: None,
+                    }],
+                }
+            }),
+            ("enum variant", |ir| {
+                ir.types[0].kind = IrTypeKind::Enum {
+                    variants: vec![IrEnumVariant {
+                        name: "recOn".into(),
+                        payload: None,
+                        fields: None,
+                    }],
+                }
+            }),
+        ];
+        for (message, change) in cases {
+            let mut candidate = ir.clone();
+            change(&mut candidate);
+            let err = generate_lean_bundle(&candidate, &digest).unwrap_err();
+            assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_cycles_unknown_refs_and_reserved_names() {
         let (mut ir, digest) = extract_vault();
         assert_eq!(
@@ -1470,6 +1779,7 @@ pub fn apply_event(s: State, _e: Event) -> Result<State, Error> {
                     variants: vec![IrEnumVariant {
                         name: "Go".to_owned(),
                         payload: None,
+                        fields: None,
                     }],
                 },
             },
@@ -1479,6 +1789,7 @@ pub fn apply_event(s: State, _e: Event) -> Result<State, Error> {
                     variants: vec![IrEnumVariant {
                         name: "Fail".to_owned(),
                         payload: None,
+                        fields: None,
                     }],
                 },
             },

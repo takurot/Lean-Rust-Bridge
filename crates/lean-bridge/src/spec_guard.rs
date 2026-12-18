@@ -1,11 +1,12 @@
 //! Approved-specification change detection and protection gate (`lean-bridge spec-guard`).
 
-use crate::config::{Config, LoadedConfig};
+use crate::config::{parse_config_set, Config, ConfigError, LoadedConfig};
 use crate::ir::normalize_source_rel_path;
 use crate::verify::{
     expected_managed_rel_paths_from_config, generate_run_id, init_execution_record,
-    render_diagnostics, stage_audit, stage_config, stage_drift, AuditSummary, ExecutionHashes,
-    StageConfigOk, StageStatus, SystemVerifyRunner, VerifyDiagnostic, VerifyFormat, VerifyRunner,
+    render_diagnostics, stage_audit, stage_drift, stage_target_config, AuditSummary,
+    ExecutionHashes, StageConfigOk, StageStatus, SystemVerifyRunner, VerifyDiagnostic,
+    VerifyFormat, VerifyRunner,
 };
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::record::write_json_atomic;
@@ -132,6 +133,22 @@ pub fn run_spec_guard_with_runner<R: VerifyRunner>(
     opts: &SpecGuardOptions,
     runner: &R,
 ) -> SpecGuardOutcome {
+    run_spec_guard_target(
+        opts,
+        runner,
+        LoadedConfig::load_from_file(&opts.config_path),
+        None,
+        &[],
+    )
+}
+
+pub(crate) fn run_spec_guard_target<R: VerifyRunner>(
+    opts: &SpecGuardOptions,
+    runner: &R,
+    loaded: Result<LoadedConfig, ConfigError>,
+    known_tests: Option<&BTreeSet<String>>,
+    other_configs: &[Config],
+) -> SpecGuardOutcome {
     let started_at = Instant::now();
     let run_id = generate_run_id();
     let mut hashes = ExecutionHashes::default();
@@ -179,8 +196,9 @@ pub fn run_spec_guard_with_runner<R: VerifyRunner>(
     }
 
     let mut ir_digest = None;
-    let stage_cfg = match stage_config(
-        &opts.config_path,
+    let stage_cfg = match stage_target_config(
+        loaded,
+        known_tests,
         &mut report.target,
         &mut ir_digest,
         &mut hashes,
@@ -197,7 +215,7 @@ pub fn run_spec_guard_with_runner<R: VerifyRunner>(
     // Stage 2: Git diff, authority classification & weakening signals
     report.stages.diff = StageStatus::Failed;
     report.failed_stage = Some("diff".to_owned());
-    let diff_out = match stage_diff(&stage_cfg, &opts.base_ref, &mut report) {
+    let diff_out = match stage_diff(&stage_cfg, &opts.base_ref, other_configs, &mut report) {
         Ok(ok) => ok,
         Err(exit) => {
             return finalize_spec_guard(opts, started_at, report, Some(&artifact_dir), exit);
@@ -368,6 +386,7 @@ fn validate_base_ref_input(raw: &str) -> Result<(), String> {
 fn stage_diff(
     stage_cfg: &StageConfigOk,
     base_ref: &str,
+    other_configs: &[Config],
     report: &mut SpecGuardReport,
 ) -> Result<StageDiffOk, ExitCode> {
     let loaded = &stage_cfg.loaded;
@@ -378,14 +397,17 @@ fn stage_diff(
     let merge_base = resolve_merge_base(&layout.git_root, &base_commit, &mut report.diagnostics)?;
     report.merge_base = Some(merge_base.clone());
 
-    let base_config = load_base_config_if_present(
+    let base_configs = load_base_configs_if_present(
         &layout.git_root,
         &merge_base,
         &layout.config_rel,
         &mut report.diagnostics,
     )?;
 
-    let matcher = build_authority_matcher(&layout, stage_cfg, base_config.as_ref())?;
+    let configs = std::iter::once(&loaded.config)
+        .chain(other_configs)
+        .chain(&base_configs);
+    let matcher = build_authority_matcher(&layout, stage_cfg, configs)?;
     let changed_map =
         collect_changed_files(&layout, &matcher, &merge_base, &mut report.diagnostics)?;
 
@@ -450,7 +472,13 @@ fn stage_diff(
         &merge_base,
         &changed_map,
         loaded,
-        base_config.as_ref(),
+        base_configs
+            .iter()
+            .find(|config| config.target.id == loaded.config.target.id)
+            .or(match base_configs.as_slice() {
+                [config] if other_configs.is_empty() => Some(config),
+                _ => None,
+            }),
         &mut report.weakening_signals,
         &mut report.diagnostics,
     )?;
@@ -799,12 +827,12 @@ fn is_hex_oid(s: &str) -> bool {
     (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn load_base_config_if_present(
+fn load_base_configs_if_present(
     git_root: &Path,
     merge_base: &str,
     config_rel: &str,
     diagnostics: &mut Vec<VerifyDiagnostic>,
-) -> Result<Option<Config>, ExitCode> {
+) -> Result<Vec<Config>, ExitCode> {
     let spec = format!("{merge_base}:{config_rel}");
     let (exists_code, _, exists_err) = match run_git_str(git_root, &["cat-file", "-e", &spec]) {
         Ok(v) => v,
@@ -815,7 +843,7 @@ fn load_base_config_if_present(
     };
     if exists_code != Some(0) {
         let _ = exists_err;
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
     let (show_code, content, show_err) = match run_git_str(git_root, &["show", &spec]) {
@@ -834,8 +862,8 @@ fn load_base_config_if_present(
         return Err(ExitCode::ConfigOrSyntaxError);
     }
 
-    match Config::parse_str(&content, Path::new(&spec)) {
-        Ok(cfg) => Ok(Some(cfg)),
+    match parse_config_set(&content, Path::new(&spec)) {
+        Ok(configs) => Ok(configs),
         Err(err) => {
             diagnostics.push(git_diff_diag(
                 "INVALID_BASE_CONFIG",
@@ -890,10 +918,10 @@ fn join_repo_rel(base_rel: &str, sub_rel: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn build_authority_matcher(
+fn build_authority_matcher<'a>(
     layout: &RepoLayout,
     stage_cfg: &StageConfigOk,
-    base_config: Option<&Config>,
+    configs: impl IntoIterator<Item = &'a Config>,
 ) -> Result<AuthorityMatcher, ExitCode> {
     let mut m = AuthorityMatcher::default();
 
@@ -958,17 +986,9 @@ fn build_authority_matcher(
         }
     }
 
-    // Collect paths from BOTH current config and base config (prevents config-redirect bypass)
-    let mut configs = vec![(
-        &stage_cfg.loaded.config,
-        stage_cfg.extracted.ir.target_id.clone(),
-    )];
-    if let Some(base_cfg) = base_config {
-        configs.push((base_cfg, base_cfg.target.id.clone()));
-    }
-
-    for (cfg, target_id) in configs {
-        for rel in expected_managed_rel_paths_from_config(cfg, &target_id) {
+    // Include base paths so a config edit cannot redirect protection away from old files.
+    for cfg in configs {
+        for rel in expected_managed_rel_paths_from_config(cfg, &cfg.target.id) {
             if let Ok(repo_rel) = join_repo_rel(&layout.project_rel, &rel) {
                 m.generated_exact.insert(repo_rel.clone());
                 m.extra_untracked_scan_roots.push(repo_rel);
@@ -3330,5 +3350,335 @@ cases_file = "lean-bridge/cases.jsonl"
                 "expected no weakening signals for {label}, got {sigs:?}"
             );
         }
+    }
+
+    #[test]
+    fn detects_nested_tautologies_without_flagging_nontrivial_definitions() {
+        for (source, expected) in [
+            (
+                "abbrev Spec.inv : Bool := (((Bool.true)))",
+                Some("TAUTOLOGICAL_INV"),
+            ),
+            (
+                "def Local.post : Bool → Bool := fun _ => (true)",
+                Some("TAUTOLOGICAL_POST"),
+            ),
+            (
+                "def Local.post : Bool → Bool := λ _ => true",
+                Some("TAUTOLOGICAL_POST"),
+            ),
+            (
+                "def inv (b : Bool) : Bool := match b with\n | true => (true)\n | false => true",
+                Some("TAUTOLOGICAL_INV"),
+            ),
+            (
+                "def post : Bool → Bool\n | true => true\n | false => false",
+                None,
+            ),
+            ("def inv : Bool := (true) && (false)", None),
+            ("def inv : Bool := ((true) && (false))", None),
+            ("def post : Bool → Bool\n | _ => List.isEmpty []", None),
+            (
+                "def post : Bool → Bool\n | _ => (fun _ => true) { x := false }",
+                None,
+            ),
+            ("def post : Bool → Bool\n | _ =>", None),
+            ("def inv : Bool := fun", None),
+            ("def inv : Bool := (true))", None),
+            ("def post := match b with", None),
+            ("def inv : Bool", None),
+            ("def unrelated : Bool := true", None),
+        ] {
+            let mut signals = Vec::new();
+            detect_tautological_defs("Model.lean", source, &mut signals);
+            assert_eq!(
+                signals.iter().map(|s| s.code.as_str()).collect::<Vec<_>>(),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn literal_contents_are_ignored_without_losing_diagnostic_locations() {
+        let source = r####"def string := "escaped \" sorry
+multiline"
+def raw := r##"raw "# initialize
+multiline"##
+def char := '\u{22}'
+def apostrophe' := '\''
+def number := '\x41'
+@[simp [foo]] theorem example : True := trivial
+attribute [-simp] example
+def inv : Bool := (true)
+"####;
+        let cleaned = strip_lean_comments_and_strings(source);
+        assert_eq!(source.lines().count(), cleaned.lines().count());
+        assert!(!cleaned.contains("sorry"));
+        assert!(!cleaned.contains("initialize"));
+        assert!(cleaned.contains("apostrophe'"));
+        let mut signals = Vec::new();
+        assert!(!detect_unsound_lean_tokens(
+            "Model.lean",
+            &cleaned,
+            &mut signals
+        ));
+        assert!(signals.is_empty());
+        detect_tautological_defs("Model.lean", &cleaned, &mut signals);
+        assert_eq!(signals.len(), 1);
+        assert_eq!(signals[0].code, "TAUTOLOGICAL_INV");
+        assert_eq!(signals[0].line, Some(10));
+    }
+
+    #[test]
+    fn reports_each_changed_sampling_control_and_a_narrowed_range() {
+        let tmp = TestTempDir::new("sg-sampling-controls");
+        let config = setup_unit_git_repo(tmp.path(), None);
+        let original = fs::read_to_string(&config).unwrap();
+        let updated = original
+            .replace("max_rejects = 10000", "max_rejects = 10")
+            .replace("seed = 42", "seed = 43")
+            .replace("oracle_timeout_ms = 5000", "oracle_timeout_ms = 3000")
+            .replace("test_timeout_ms = 120000", "test_timeout_ms = 100000")
+            .replace("[0, 3]", "[0, 2]");
+        let mut signals = Vec::new();
+        collect_config_weakening_signals(
+            "lean-bridge.toml",
+            &Config::parse_str(&original, &config).unwrap(),
+            &Config::parse_str(&updated, &config).unwrap(),
+            &mut signals,
+        );
+        assert_eq!(signals.len(), 5, "{signals:?}");
+        for field in [
+            "verification.max_rejects",
+            "verification.seed",
+            "verification.oracle_timeout_ms",
+            "verification.test_timeout_ms",
+            "generation.ranges.State.count",
+        ] {
+            assert!(
+                signals.iter().any(|s| {
+                    s.code == "CONFIG_VERIFICATION_WEAKENED" && s.detail.starts_with(field)
+                }),
+                "{field}: {signals:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_fixture_deletion_but_distinguishes_an_appended_fixture() {
+        let tmp = TestTempDir::new("sg-fixture-deletion");
+        let config = setup_unit_git_repo(tmp.path(), None);
+        let path = tmp.path().join("lean-bridge/cases.jsonl");
+        let original = fs::read_to_string(&path).unwrap();
+        let opts = SpecGuardOptions {
+            config_path: config,
+            base_ref: "main".to_owned(),
+            allow_approved_spec_changes: false,
+            format: VerifyFormat::Json,
+        };
+        let runner = MockAuditRunner::new(&tmp.path().join("spec"), true);
+
+        fs::write(
+            &path,
+            format!("{original}{}\n", original.lines().next().unwrap()),
+        )
+        .unwrap();
+        let appended = run_spec_guard_with_runner(&opts, &runner);
+        assert_eq!(appended.exit_code, ExitCode::SpecGuardViolation);
+        assert!(appended.report.weakening_signals.is_empty());
+
+        fs::remove_file(path).unwrap();
+        let deleted = run_spec_guard_with_runner(&opts, &runner);
+        assert_eq!(deleted.exit_code, ExitCode::SpecGuardViolation);
+        assert_eq!(deleted.report.weakening_signals.len(), 1);
+        assert_eq!(
+            deleted.report.weakening_signals[0].code,
+            "FIXTURE_REMOVED_OR_EDITED"
+        );
+    }
+
+    #[test]
+    fn report_write_errors_change_success_but_preserve_an_existing_verdict() {
+        let tmp = TestTempDir::new("sg-report-write");
+        let config = setup_unit_git_repo(tmp.path(), None);
+        let mut opts = SpecGuardOptions {
+            config_path: config,
+            base_ref: "main".to_owned(),
+            allow_approved_spec_changes: false,
+            format: VerifyFormat::Json,
+        };
+        let report = run_spec_guard_with_runner(
+            &opts,
+            &MockAuditRunner::new(&tmp.path().join("spec"), true),
+        )
+        .report;
+        let not_directory = tmp.path().join("regular-file");
+        fs::write(&not_directory, "").unwrap();
+        for (mode, before, expected, diagnostic) in [
+            (
+                VerifyFormat::Json,
+                ExitCode::Success,
+                ExitCode::RuntimeOrIpcError,
+                true,
+            ),
+            (
+                VerifyFormat::Human,
+                ExitCode::SpecGuardViolation,
+                ExitCode::SpecGuardViolation,
+                true,
+            ),
+            (
+                VerifyFormat::Json,
+                ExitCode::SpecGuardViolation,
+                ExitCode::SpecGuardViolation,
+                false,
+            ),
+        ] {
+            opts.format = mode;
+            let out = finalize_spec_guard(
+                &opts,
+                Instant::now(),
+                report.clone(),
+                Some(&not_directory),
+                before,
+            );
+            assert_eq!(out.exit_code, expected);
+            assert!(!out.report.passed);
+            assert_eq!(
+                out.report
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "SPEC_GUARD_REPORT_WRITE_FAILED"),
+                diagnostic
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_paths_and_unexpected_git_status_records() {
+        assert_eq!(
+            join_repo_rel("projects/counter", "../shared").unwrap(),
+            "projects/shared"
+        );
+        assert!(join_repo_rel("", "../outside").is_err());
+        let root = if cfg!(windows) {
+            "C:/outside"
+        } else {
+            "/outside"
+        };
+        assert!(join_repo_rel("projects/counter", root).is_err());
+
+        for (record, reason) in [
+            (
+                b"R100\0old.lean\0new.lean\0".as_slice(),
+                "unexpected rename/copy",
+            ),
+            (
+                b"C100\0old.lean\0new.lean\0".as_slice(),
+                "unexpected rename/copy",
+            ),
+            (b"M", "missing path"),
+            (b"M\0../outside\0", "unsafe or invalid git path"),
+        ] {
+            let mut paths = BTreeMap::new();
+            let err = parse_diff_name_status_z(record, &mut paths).unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert!(paths.is_empty());
+        }
+    }
+
+    #[test]
+    fn reports_invalid_base_configuration_and_disconnected_histories() {
+        let tmp = TestTempDir::new("sg-invalid-base");
+        let cfg = setup_unit_git_repo(tmp.path(), None);
+        let opts = SpecGuardOptions {
+            config_path: cfg.clone(),
+            base_ref: "main".to_owned(),
+            allow_approved_spec_changes: false,
+            format: VerifyFormat::Json,
+        };
+        let runner = MockAuditRunner::new(&tmp.path().join("spec"), true);
+        git_cmd(tmp.path(), &["checkout", "main"]);
+        fs::write(&cfg, "schema_version = false\n").unwrap();
+        git_cmd(tmp.path(), &["add", "lean-bridge.toml"]);
+        git_cmd(tmp.path(), &["commit", "-m", "invalid base config"]);
+        let invalid_base = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(tmp.path())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        git_cmd(tmp.path(), &["checkout", "feat/work"]);
+        // Make the invalid revision the merge base while keeping the working configuration valid.
+        git_cmd(
+            tmp.path(),
+            &["merge", "--no-ff", "--no-edit", "-s", "ours", "main"],
+        );
+        let out = run_spec_guard_with_runner(&opts, &runner);
+        assert_eq!(out.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert!(
+            out.report.diagnostics.iter().any(|d| {
+                d.code == "INVALID_BASE_CONFIG" && d.reason.contains(invalid_base.trim())
+            }),
+            "{:?}",
+            out.report.diagnostics
+        );
+
+        git_cmd(tmp.path(), &["checkout", "--orphan", "separate"]);
+        git_cmd(
+            tmp.path(),
+            &["commit", "--allow-empty", "-m", "unrelated history"],
+        );
+        let out = run_spec_guard_with_runner(&opts, &runner);
+        assert_eq!(out.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert!(out
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "GIT_MERGE_BASE_FAILED"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_configured_fixture_symlinks_and_resolved_paths_outside_git() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TestTempDir::new("sg-fixture-symlink");
+        let root = tmp.path().join("repo");
+        let config = setup_unit_git_repo(&root, None);
+        let cases = root.join("lean-bridge/cases.jsonl");
+        let renamed_cases = root.join("lean-bridge/backup.jsonl");
+        let opts = SpecGuardOptions {
+            config_path: config,
+            base_ref: "main".to_owned(),
+            allow_approved_spec_changes: false,
+            format: VerifyFormat::Json,
+        };
+        let runner = MockAuditRunner::new(&root.join("spec"), true);
+
+        fs::rename(&cases, &renamed_cases).unwrap();
+        symlink(&renamed_cases, &cases).unwrap();
+        let out = run_spec_guard_with_runner(&opts, &runner);
+        assert_eq!(out.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert!(out
+            .report
+            .diagnostics
+            .iter()
+            .any(|d| { d.code == "SYMLINK_ESCAPE" && d.reason.contains("is a symlink") }));
+
+        fs::remove_file(&cases).unwrap();
+        fs::rename(&renamed_cases, &cases).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::rename(root.join("lean-bridge"), &outside).unwrap();
+        symlink(&outside, root.join("lean-bridge")).unwrap();
+        let out = run_spec_guard_with_runner(&opts, &runner);
+        assert_eq!(out.exit_code, ExitCode::ConfigOrSyntaxError);
+        assert!(out.report.diagnostics.iter().any(|d| {
+            d.code == "SYMLINK_ESCAPE" && d.reason.contains("outside git repository root")
+        }));
     }
 }

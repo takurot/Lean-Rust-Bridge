@@ -3,15 +3,16 @@
 use crate::cargo_meta::{resolve_cargo_lib, CargoMetaError};
 use crate::config::{ConfigError, LoadedConfig};
 use crate::extract::{
-    extract_from_file, validate_config_against_ir, ExtractContext, ExtractError, ExtractedTarget,
+    extract_from_file_with_lengths, validate_config_against_ir, ExtractContext, ExtractError,
+    ExtractedTarget,
 };
 use crate::ir::normalize_source_rel_path;
 use crate::sync_engine::{
-    execute_sync, ManagedDirScan, MarkerKind, SyncEngineError, SyncPlan, SyncReport,
+    execute_sync_ignoring, ManagedDirScan, MarkerKind, SyncEngineError, SyncPlan, SyncReport,
 };
 use crate::test_gen::{generate_rust_test_file, TestGenError};
 use lean_bridge_runtime::oracle::ExitCode;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -66,6 +67,14 @@ impl GenTestsError {
 /// Generates or checks `project.generated_tests_path` from `lean-bridge.toml` and the Rust AST.
 pub fn run_gen_tests(opts: &GenTestsOptions) -> Result<GenTestsOutcome, GenTestsError> {
     let loaded = LoadedConfig::load_from_file(&opts.config_path)?;
+    run_gen_tests_target(&loaded, opts.check, &BTreeSet::new())
+}
+
+pub(crate) fn run_gen_tests_target(
+    loaded: &LoadedConfig,
+    check: bool,
+    known_tests: &BTreeSet<String>,
+) -> Result<GenTestsOutcome, GenTestsError> {
     let cargo = resolve_cargo_lib(&loaded.resolved.rust_manifest)?;
 
     let ctx = ExtractContext {
@@ -74,9 +83,13 @@ pub fn run_gen_tests(opts: &GenTestsOptions) -> Result<GenTestsOutcome, GenTests
         module: loaded.config.target.module.clone(),
         source_rel_path: loaded.config.target.source.clone(),
     };
-    let extracted = extract_from_file(&loaded.resolved.target_source, &ctx)?;
-    validate_config_against_ir(&loaded, &extracted)?;
-    run_gen_tests_loaded(&loaded, &extracted, opts.check)
+    let extracted = extract_from_file_with_lengths(
+        &loaded.resolved.target_source,
+        &ctx,
+        &loaded.config.generation.max_lengths,
+    )?;
+    validate_config_against_ir(loaded, &extracted)?;
+    run_gen_tests_loaded(loaded, &extracted, check, known_tests)
 }
 
 /// Generates or checks `project.generated_tests_path` using an already-loaded config and extracted IR.
@@ -84,6 +97,7 @@ pub(crate) fn run_gen_tests_loaded(
     loaded: &LoadedConfig,
     extracted: &ExtractedTarget,
     check: bool,
+    known_tests: &BTreeSet<String>,
 ) -> Result<GenTestsOutcome, GenTestsError> {
     let gen_path_norm = normalize_source_rel_path(&loaded.config.project.generated_tests_path)
         .map_err(|_| {
@@ -113,7 +127,7 @@ pub(crate) fn run_gen_tests_loaded(
         managed_dirs,
     };
 
-    let report = execute_sync(&plan, check)?;
+    let report = execute_sync_ignoring(&plan, check, known_tests)?;
     let summary = format!(
         "ir_digest={}\n{}",
         extracted.ir_digest,

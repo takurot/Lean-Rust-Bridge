@@ -6,7 +6,8 @@ use crate::cargo_meta::{
 };
 use crate::config::{ConfigError, LoadedConfig};
 use crate::extract::{
-    extract_from_file, validate_config_against_ir, ExtractContext, ExtractError, ExtractedTarget,
+    extract_from_file_with_lengths, validate_config_against_ir, ExtractContext, ExtractError,
+    ExtractedTarget,
 };
 use crate::gen_tests::{run_gen_tests_loaded, GenTestsError};
 use crate::ir::normalize_source_rel_path;
@@ -381,6 +382,7 @@ pub(crate) struct StageConfigOk {
     pub(crate) cargo: CargoLibInfo,
     pub(crate) cargo_lock_path: PathBuf,
     pub(crate) extracted: ExtractedTarget,
+    pub(crate) known_tests: BTreeSet<String>,
 }
 
 pub(crate) struct StageAuditOk {
@@ -404,6 +406,7 @@ pub(crate) fn init_execution_record<R: VerifyRunner>(runner: &R) -> ExecutionRec
     }
 }
 
+#[cfg(test)]
 pub(crate) fn stage_config(
     config_path: &Path,
     report_target: &mut Option<String>,
@@ -411,7 +414,25 @@ pub(crate) fn stage_config(
     hashes: &mut ExecutionHashes,
     diagnostics: &mut Vec<VerifyDiagnostic>,
 ) -> Result<StageConfigOk, (ExitCode, Option<PathBuf>)> {
-    let loaded = match LoadedConfig::load_from_file(config_path) {
+    stage_target_config(
+        LoadedConfig::load_from_file(config_path),
+        None,
+        report_target,
+        report_ir_digest,
+        hashes,
+        diagnostics,
+    )
+}
+
+pub(crate) fn stage_target_config(
+    loaded: Result<LoadedConfig, ConfigError>,
+    known_tests: Option<&BTreeSet<String>>,
+    report_target: &mut Option<String>,
+    report_ir_digest: &mut Option<String>,
+    hashes: &mut ExecutionHashes,
+    diagnostics: &mut Vec<VerifyDiagnostic>,
+) -> Result<StageConfigOk, (ExitCode, Option<PathBuf>)> {
+    let loaded = match loaded {
         Ok(cfg) => cfg,
         Err(err) => {
             push_config_diagnostics("config", &err, diagnostics);
@@ -424,7 +445,10 @@ pub(crate) fn stage_config(
     hashes.target_source = hash_optional_file(&loaded.resolved.target_source);
     hashes.cases_file = hash_optional_file(&loaded.resolved.cases_file);
 
-    let artifact_dir = loaded.base_dir.join("target/lean-bridge");
+    let mut artifact_dir = loaded.base_dir.join("target/lean-bridge");
+    if known_tests.is_some() {
+        artifact_dir.push(&loaded.config.target.id);
+    }
     let cargo = match resolve_cargo_lib(&loaded.resolved.rust_manifest) {
         Ok(c) => c,
         Err(err) => {
@@ -450,7 +474,11 @@ pub(crate) fn stage_config(
         module: loaded.config.target.module.clone(),
         source_rel_path: loaded.config.target.source.clone(),
     };
-    let extracted = match extract_from_file(&loaded.resolved.target_source, &ctx) {
+    let extracted = match extract_from_file_with_lengths(
+        &loaded.resolved.target_source,
+        &ctx,
+        &loaded.config.generation.max_lengths,
+    ) {
         Ok(e) => e,
         Err(err) => {
             push_extract_diagnostics("config", &err, diagnostics);
@@ -472,6 +500,7 @@ pub(crate) fn stage_config(
         cargo,
         cargo_lock_path,
         extracted,
+        known_tests: known_tests.cloned().unwrap_or_default(),
     })
 }
 
@@ -483,7 +512,7 @@ pub(crate) fn stage_drift(
     let loaded = &stage_cfg.loaded;
     let extracted = &stage_cfg.extracted;
     let sync_res = run_sync_loaded(loaded, extracted, true);
-    let gen_res = run_gen_tests_loaded(loaded, extracted, true);
+    let gen_res = run_gen_tests_loaded(loaded, extracted, true, &stage_cfg.known_tests);
 
     let mut stage2_exit: Option<ExitCode> = None;
     let mut promote_exit = |code: ExitCode| {
@@ -914,6 +943,20 @@ pub(crate) fn build_base_test_envs(
 
 /// Runs the 5-stage `lean-bridge verify` pipeline against an arbitrary [`VerifyRunner`].
 pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R) -> VerifyOutcome {
+    run_verify_target(
+        opts,
+        runner,
+        LoadedConfig::load_from_file(&opts.config_path),
+        None,
+    )
+}
+
+pub(crate) fn run_verify_target<R: VerifyRunner>(
+    opts: &VerifyOptions,
+    runner: &R,
+    loaded: Result<LoadedConfig, ConfigError>,
+    known_tests: Option<&BTreeSet<String>>,
+) -> VerifyOutcome {
     let started_at = Instant::now();
     let run_id = generate_run_id();
 
@@ -966,8 +1009,9 @@ pub fn run_verify_with_runner<R: VerifyRunner>(opts: &VerifyOptions, runner: &R)
         None => None,
     };
 
-    let stage_cfg = match stage_config(
-        &opts.config_path,
+    let stage_cfg = match stage_target_config(
+        loaded,
+        known_tests,
         &mut report.target,
         &mut report.ir_digest,
         &mut report.execution_record.hashes,
@@ -1549,8 +1593,7 @@ fn load_and_attach_counterexample(
         }
     }
 
-    let (replay_file, replay_command) =
-        build_replay_strings(&opts.config_path, loaded, run_id, case_path);
+    let (replay_file, replay_command) = build_replay_strings(&opts.config_path, case_path);
     report.failure = Some(FailureSummary {
         stage: rec.stage,
         code: rec.failure_code,
@@ -1585,26 +1628,15 @@ fn load_and_attach_counterexample(
     Ok(())
 }
 
-pub(crate) fn build_replay_strings(
-    config_path: &Path,
-    loaded: &LoadedConfig,
-    run_id: &str,
-    case_path: &Path,
-) -> (String, String) {
+pub(crate) fn build_replay_strings(config_path: &Path, case_path: &Path) -> (String, String) {
     let default_cfg = is_default_config_path(config_path);
-    let replay_file = if default_cfg {
-        format!("target/lean-bridge/run-{run_id}/case.json")
-    } else if let Ok(cwd) = env::current_dir() {
-        let abs_case = loaded
-            .base_dir
-            .join(format!("target/lean-bridge/run-{run_id}/case.json"));
-        abs_case
-            .strip_prefix(&cwd)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| case_path.display().to_string())
-    } else {
-        case_path.display().to_string()
-    };
+    let absolute_case = abs_path(case_path);
+    let replay_file = env::current_dir()
+        .ok()
+        .and_then(|cwd| absolute_case.strip_prefix(cwd).ok())
+        .unwrap_or(case_path)
+        .display()
+        .to_string();
 
     let replay_command = if default_cfg {
         format!("lean-bridge replay {}", shell_quote(&replay_file))
@@ -3601,6 +3633,123 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
     }
 
     #[test]
+    fn verifies_cargo_executable_metadata_and_preserves_diagnostics() {
+        let root = TestTempDir::new("cargo-output");
+        let manifest = root.path().join("Cargo.toml");
+        let executable = root.path().join("conformance");
+        let mut lines = [
+            serde_json::json!({"reason": "compiler-artifact"}),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "conformance", "kind": ["bin"]},
+                "executable": root.path().join("wrong-kind")
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "conformance", "kind": ["test"]},
+                "manifest_path": root.path().join("other/Cargo.toml"),
+                "executable": root.path().join("wrong-package")
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "conformance", "kind": ["test"]},
+                "manifest_path": manifest
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "conformance", "kind": ["test"]},
+                "executable": executable
+            }),
+        ]
+        .map(|line| line.to_string())
+        .join("\n");
+        lines.push_str("\ncompilation finished");
+        assert_eq!(
+            extract_test_executable(&lines, &manifest, "conformance").unwrap(),
+            executable
+        );
+
+        let silent = ok_capture(" \n", "");
+        assert_eq!(
+            extract_test_failure_detail(&silent),
+            "no diagnostic output from test binary"
+        );
+        let prefix = "a".repeat(1023);
+        assert_eq!(
+            compact_stderr(&format!("  {prefix}é  ")),
+            format!("{prefix}...")
+        );
+        assert_eq!(drain_capped(std::io::Cursor::new(b"123456"), 3), "123");
+        assert_eq!(drain_capped(std::io::Cursor::new(b"123456"), 0), "");
+
+        let lock = root.path().join("Cargo.lock");
+        fs::write(
+            &lock,
+            r#"
+[[package]]
+name = "proptest"
+source = "registry+https://example.invalid"
+version = "1.2.3"
+[[package]]
+name = "unrelated"
+version = "9.9.9"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_cargo_lock_package_version(&lock, "proptest").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(extract_cargo_lock_package_version(&lock, "missing"), None);
+    }
+
+    #[test]
+    fn fails_closed_when_audit_build_or_test_process_cannot_complete() {
+        let (_temp, config_path, _) = setup_synced_counter_project("verify-process-errors");
+        let opts = VerifyOptions {
+            config_path,
+            format: VerifyFormat::Json,
+            seed_override: None,
+        };
+        for status_code in [None, Some(0)] {
+            let mut runner = MockRunner::healthy(true);
+            runner.lake_build.status_code = status_code;
+            runner.lake_build.timed_out = status_code.is_some();
+            let out = run_verify_with_runner(&opts, &runner);
+            assert_eq!(out.exit_code, ExitCode::RuntimeOrIpcError);
+            assert_eq!(out.report.failed_stage.as_deref(), Some("audit"));
+
+            let mut runner = MockRunner::healthy(false);
+            runner.cargo_build.status_code = status_code;
+            runner.cargo_build.timed_out = status_code.is_some();
+            let out = run_verify_with_runner(&opts, &runner);
+            assert_eq!(out.exit_code, ExitCode::RuntimeOrIpcError);
+            assert_eq!(out.report.failed_stage.as_deref(), Some("rust_build"));
+
+            let runner = MockRunner::healthy(true);
+            *runner.run_action.borrow_mut() = Some(Box::new(move |_, _| CommandCaptureResult {
+                status_code,
+                timed_out: status_code.is_some(),
+                spawn_error: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            }));
+            let out = run_verify_with_runner(&opts, &runner);
+            assert_eq!(out.exit_code, ExitCode::RuntimeOrIpcError);
+            assert_eq!(
+                out.report.diagnostics[0].code,
+                "CONFORMANCE_ABNORMAL_TERMINATION"
+            );
+        }
+
+        let mut runner = MockRunner::healthy(false);
+        runner.cargo_build.spawn_error = Some("cargo missing".to_owned());
+        let out = run_verify_with_runner(&opts, &runner);
+        assert_eq!(out.exit_code, ExitCode::RuntimeOrIpcError);
+        assert_eq!(out.report.failed_stage.as_deref(), Some("rust_build"));
+    }
+
+    #[test]
     fn verify_covers_exhaustive_and_auto_modes_and_contradictions() {
         use lean_bridge_runtime::coverage::{
             CoverageDimension, CoverageReport, DomainScope, ExecutionMode,
@@ -3660,56 +3809,129 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
         };
 
         // 1. Healthy exhaustive run -> Exit 0
-        let d_ok = ir_digest.clone();
         let cov_ok = make_cov(
             RuntimeVerificationMode::Exhaustive,
             ExecutionMode::Exhaustive,
             None,
         );
-        *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
-            let rid = &envs["LEAN_BRIDGE_RUN_ID"];
-            let rec = CompletionRecord {
-                schema_version: RECORD_SCHEMA_VERSION,
-                target_id: "Counter".to_owned(),
-                run_id: rid.clone(),
-                ir_digest: d_ok.clone(),
-                exit_code: 0,
-                passed: true,
-                fixture_cases_executed: 1,
-                random_valid_cases_executed: 0,
-                random_rejected_cases: 0,
-                exhaustive_valid_cases_executed: 8,
-                exhaustive_rejected_cases: 0,
-                event_counts: BTreeMap::from([("Inc".to_owned(), 4), ("Dec".to_owned(), 4)]),
-                result_counts: ResultCounts {
-                    ok: 6,
-                    err: 2,
-                    panic: 0,
+        let exhaustive_run = |change: fn(&mut CompletionRecord), format| {
+            let d_ok = ir_digest.clone();
+            let cov_ok = cov_ok.clone();
+            *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+                let rid = &envs["LEAN_BRIDGE_RUN_ID"];
+                let mut rec = CompletionRecord {
+                    schema_version: RECORD_SCHEMA_VERSION,
+                    target_id: "Counter".to_owned(),
+                    run_id: rid.clone(),
+                    ir_digest: d_ok.clone(),
+                    exit_code: 0,
+                    passed: true,
+                    fixture_cases_executed: 1,
+                    random_valid_cases_executed: 0,
+                    random_rejected_cases: 0,
+                    exhaustive_valid_cases_executed: 8,
+                    exhaustive_rejected_cases: 0,
+                    event_counts: BTreeMap::from([("Inc".to_owned(), 4), ("Dec".to_owned(), 4)]),
+                    result_counts: ResultCounts {
+                        ok: 6,
+                        err: 2,
+                        panic: 0,
+                    },
+                    duration_ms: 12,
+                    seed: 42,
+                    rng_algorithm: "ChaCha".to_owned(),
+                    failure_code: None,
+                    case_file: None,
+                    coverage: Some(cov_ok.clone()),
+                };
+                change(&mut rec);
+                write_json_atomic(&completion_json_path(art_dir, rid).unwrap(), &rec).unwrap();
+                ok_capture("test lean_bridge_conformance ... ok\n", "")
+            }));
+            run_verify_with_runner(
+                &VerifyOptions {
+                    config_path: cfg_path.clone(),
+                    format,
+                    seed_override: None,
                 },
-                duration_ms: 12,
-                seed: 42,
-                rng_algorithm: "ChaCha".to_owned(),
-                failure_code: None,
-                case_file: None,
-                coverage: Some(cov_ok.clone()),
-            };
-            write_json_atomic(&completion_json_path(art_dir, rid).unwrap(), &rec).unwrap();
-            ok_capture("test lean_bridge_conformance ... ok\n", "")
-        }));
-        let out_ok = run_verify_with_runner(
-            &VerifyOptions {
-                config_path: cfg_path.clone(),
-                format: VerifyFormat::Human,
-                seed_override: None,
-            },
-            &runner,
-        );
+                &runner,
+            )
+        };
+        let out_ok = exhaustive_run(|_| {}, VerifyFormat::Human);
         assert_eq!(out_ok.exit_code, ExitCode::Success, "{}", out_ok.stdout);
         assert!(out_ok.stdout.contains(
             "Coverage: mode=exhaustive (requested=exhaustive), exhaustive_within_domain=true"
         ));
         assert!(out_ok.stdout.contains("transitions=8/8 (100.00%)"));
         assert!(out_ok.stdout.contains("Scope: test disclaimer"));
+
+        type Change = fn(&mut CompletionRecord);
+        let cases: &[(&str, ExitCode, &str, Change)] = &[
+            (
+                "unexpected failure code",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| r.failure_code = Some(HarnessFailureCode::RustPanic),
+            ),
+            (
+                "unexpected counterexample",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| r.case_file = Some("case.json".to_owned()),
+            ),
+            (
+                "wrong execution mode",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| {
+                    r.coverage.as_mut().unwrap().domain_scope.effective_mode = ExecutionMode::Random
+                },
+            ),
+            (
+                "exhaustive coverage claims an incomplete domain",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| {
+                    r.coverage
+                        .as_mut()
+                        .unwrap()
+                        .domain_scope
+                        .exhaustive_within_configured_domain = false
+                },
+            ),
+            (
+                "too many inputs scanned",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| r.exhaustive_valid_cases_executed = 9,
+            ),
+            (
+                "no fixtures",
+                ExitCode::InsufficientCases,
+                "INSUFFICIENT_CASES",
+                |r| r.fixture_cases_executed = 0,
+            ),
+            (
+                "all inputs rejected",
+                ExitCode::InsufficientCases,
+                "INSUFFICIENT_CASES",
+                |r| {
+                    r.exhaustive_valid_cases_executed = 0;
+                    r.exhaustive_rejected_cases = 8;
+                },
+            ),
+            (
+                "domain only partly scanned",
+                ExitCode::InsufficientCases,
+                "INSUFFICIENT_CASES",
+                |r| r.exhaustive_valid_cases_executed = 7,
+            ),
+        ];
+        for &(scenario, code, diagnostic, change) in cases {
+            let out = exhaustive_run(change, VerifyFormat::Json);
+            assert_eq!(out.exit_code, code, "{scenario}");
+            assert_eq!(out.report.diagnostics[0].code, diagnostic, "{scenario}");
+        }
 
         // 2. Contradiction in exhaustive mode: random_valid > 0 -> Exit 6
         let d_bad = ir_digest.clone();
