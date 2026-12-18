@@ -450,7 +450,7 @@ namespace Spec
 theorem init_ok : InitGoal := rfl
 theorem step_ok : StepGoal := by
   intro s e hs
-  cases e <;> decide
+  cases e <;> exact ⟨rfl, rfl⟩
 end Spec
 "#,
     )
@@ -464,6 +464,17 @@ end Spec
     )
     .unwrap();
 
+    let lake = Command::new("lake")
+        .args(["build", "audit", "oracle"])
+        .current_dir(root.join("spec"))
+        .output()
+        .unwrap();
+    assert!(
+        lake.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&lake.stdout),
+        String::from_utf8_lossy(&lake.stderr)
+    );
     let (code, report, out) = run_verify_json(&config, &target);
     assert_eq!(
         code,
@@ -472,11 +483,11 @@ end Spec
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(
-        report["coverage"]["domain_scope"]["configured_input_space"],
+        report["conformance"]["coverage"]["domain_scope"]["configured_input_space"],
         "2060"
     );
     assert_eq!(
-        report["coverage"]["domain_scope"]["exhaustive_within_configured_domain"],
+        report["conformance"]["coverage"]["domain_scope"]["exhaustive_within_configured_domain"],
         true
     );
 

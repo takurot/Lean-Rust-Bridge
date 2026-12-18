@@ -2243,7 +2243,7 @@ mod tests {
     use super::*;
     use crate::cargo_meta::resolve_cargo_lib;
     use crate::config::{Config, LoadedConfig, RangeSpec, ResolvedPaths};
-    use crate::ir::{IrPrimitive, IrTypeKind, IrTypeRef, IrVariantFields, IR_SCHEMA_VERSION};
+    use crate::ir::{IrPrimitive, IrTypeKind, IrTypeRef, IR_SCHEMA_VERSION};
     use lean_bridge_runtime::test_support::TestTempDir;
     use std::fs;
 
