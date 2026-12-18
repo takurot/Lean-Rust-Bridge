@@ -91,9 +91,12 @@ pub fn vec_strategy<T: fmt::Debug + 'static>(
     items: BoxedStrategy<T>,
     max_len: usize,
 ) -> BoxedStrategy<Vec<T>> {
-    let mut lengths = vec![0, max_len];
-    if max_len > 1 {
+    let mut lengths = vec![0];
+    if max_len > 0 {
         lengths.push(1);
+    }
+    if max_len > 1 {
+        lengths.push(max_len);
     }
     let mut cases = vec![(
         4,

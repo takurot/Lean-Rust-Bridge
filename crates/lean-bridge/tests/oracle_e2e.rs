@@ -1255,4 +1255,32 @@ end Spec
     assert_eq!(code, Some(1), "{stdout}\n{stderr}");
     assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
     assert!(stderr.contains("invalid UTF-8"), "{stderr}");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let model_path = spec.join("Models/Counter.lean");
+    let oversize_model = fs::read_to_string(&model_path)
+        .unwrap()
+        .replace("⟨[some name]⟩", "⟨[some (name ++ \"abcde\")]⟩");
+    fs::write(&model_path, oversize_model).unwrap();
+    let built = Command::new("lake")
+        .args(["build", "audit", "oracle"])
+        .current_dir(&spec)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stdout)
+    );
+    let request = serde_json::json!({
+        "v": 1,
+        "id": 1,
+        "op": "check",
+        "state": {"notes":[]},
+        "event": {"tag":"Rename", "value":"a"},
+        "actual": {"ok":{"notes":[]}},
+    });
+    let (code, stdout, stderr) = run_raw_oracle(&oracle, format!("{handshake}\n{request}\n"));
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
+    assert!(stderr.contains("string exceeds 4 UTF-8 bytes"), "{stderr}");
 }

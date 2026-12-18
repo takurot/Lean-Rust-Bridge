@@ -1101,7 +1101,7 @@ def handleLine (lastId : Option Nat) (line : String) : Except String HandleActio
     let actual ← _root_.BridgeCodec.decodeResult (← _root_.BridgeCodec.getField pairs "actual")
     let valid := _root_.Spec.inv s
     let expected := _root_.Spec.__TRANSITION__ s e
-    let expectedValid := _root_.Spec.validResult expected
+__EXPECTED_PREP__    let expectedValid := _root_.Spec.validResult expected
     let expectedPost := _root_.Spec.post s e expected
     let actualValid := _root_.Spec.validResult actual
     let postOk := _root_.Spec.post s e actual
@@ -1109,7 +1109,7 @@ def handleLine (lastId : Option Nat) (line : String) : Except String HandleActio
       ("v", Json.num 1),
       ("id", Json.num id),
       ("valid", Json.bool valid),
-      ("expected", _root_.BridgeCodec.encodeResult expected),
+      ("expected", __EXPECTED_WIRE__),
       ("expectedValid", Json.bool expectedValid),
       ("expectedPost", Json.bool expectedPost),
       ("actualValid", Json.bool actualValid),
@@ -1142,7 +1142,7 @@ def main : IO UInt32 := do
 "#;
 
 fn render_oracle_module(ir: &IrDocument, ir_digest: &str, header: &str) -> String {
-    let strict_utf8 = ir
+    let has_collections = ir
         .types
         .iter()
         .flat_map(IrTypeDef::type_refs)
@@ -1150,14 +1150,30 @@ fn render_oracle_module(ir: &IrDocument, ir_digest: &str, header: &str) -> Strin
     ORACLE_TEMPLATE
         .replace(
             "__STRICT_LINE_READER__",
-            if strict_utf8 { STRICT_LINE_READER } else { "" },
+            if has_collections { STRICT_LINE_READER } else { "" },
         )
         .replace(
             "__READ_LOOP__",
-            if strict_utf8 {
+            if has_collections {
                 STRICT_READ_LOOP
             } else {
                 LEGACY_READ_LOOP
+            },
+        )
+        .replace(
+            "__EXPECTED_PREP__",
+            if has_collections {
+                "    let expectedWire := _root_.BridgeCodec.encodeResult expected\n    let _ ← _root_.BridgeCodec.decodeResult expectedWire\n"
+            } else {
+                ""
+            },
+        )
+        .replace(
+            "__EXPECTED_WIRE__",
+            if has_collections {
+                "expectedWire"
+            } else {
+                "_root_.BridgeCodec.encodeResult expected"
             },
         )
         .replace("__HEADER__", header)
