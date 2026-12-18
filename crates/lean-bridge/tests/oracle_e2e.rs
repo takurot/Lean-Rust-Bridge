@@ -1150,6 +1150,7 @@ end Spec
 "#,
     )
     .unwrap();
+    fs::create_dir_all(root.join("lean-bridge")).unwrap();
     fs::write(root.join("lean-bridge/cases.jsonl"), r#"{"name":"empty","state":{"notes":[]},"event":{"tag":"Stay"},"expected":{"ok":{"notes":[]}}}
 {"name":"max","state":{"notes":[{"tag":"None"},{"tag":"Some","value":"éé"}]},"event":{"tag":"Rename","value":"🦀"},"expected":{"ok":{"notes":[{"tag":"Some","value":"🦀"}]}}}
 "#).unwrap();
@@ -1204,8 +1205,13 @@ end Spec
     ] {
         let request = serde_json::json!({"v":1,"id":1,"op":"validate","state":{"notes":notes}});
         let (code, stdout, stderr) = run_raw_oracle(&oracle, &format!("{handshake}\n{request}\n"));
-        assert_eq!(code, Some(6), "{request}: {stdout}\n{stderr}");
+        assert_eq!(code, Some(1), "{request}: {stdout}\n{stderr}");
         assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
         assert!(stderr.contains(reason), "{stderr}");
     }
+    let malformed =
+        r#"{"v":1,"id":1,"op":"validate","state":{"notes":[{"tag":"Some","value":"\ud800"}]}}"#;
+    let (code, stdout, stderr) = run_raw_oracle(&oracle, &format!("{handshake}\n{malformed}\n"));
+    assert_eq!(code, Some(1), "{stdout}\n{stderr}");
+    assert!(stderr.contains("unpaired high surrogate"), "{stderr}");
 }
