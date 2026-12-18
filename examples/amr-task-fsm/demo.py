@@ -34,7 +34,9 @@ def main():
     bridge = parser.parse_args().lean_bridge.resolve(strict=True)
     example = Path(__file__).resolve().parent
     runtime = example.parents[1] / "crates" / "lean-bridge-runtime"
-    scratch = Path(tempfile.mkdtemp(prefix="amr-task-fsm-", dir=os.getenv("LEAN_BRIDGE_TEST_TMPDIR")))
+    scratch = Path(
+        tempfile.mkdtemp(prefix="amr-task-fsm-", dir=os.getenv("LEAN_BRIDGE_TEST_TMPDIR"))
+    ).resolve()
     project = scratch / "project"
     os.environ["CARGO_TARGET_DIR"] = str(project / "target")
     print(f"Demo artifacts: {project}", flush=True)
