@@ -1034,7 +1034,7 @@ serde = {{ version = "1", features = ["derive"] }}
         state[field] = bad;
         let request = serde_json::json!({"v": 1, "id": 1, "op": "validate", "state": state});
         let (code, stdout, stderr) =
-            run_raw_oracle(&oracle_bin, &format!("{handshake}\n{request}\n"));
+            run_raw_oracle(&oracle_bin, format!("{handshake}\n{request}\n"));
         assert_eq!(code, Some(1), "{request}: {stdout}\n{stderr}");
         assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
         assert!(stderr.contains("oracle protocol error"), "{stderr}");
@@ -1045,7 +1045,7 @@ serde = {{ version = "1", features = ["derive"] }}
     let request = serde_json::json!({
         "v": 1, "id": 1, "op": "validate", "state": positional_record
     });
-    let (code, stdout, stderr) = run_raw_oracle(&oracle_bin, &format!("{handshake}\n{request}\n"));
+    let (code, stdout, stderr) = run_raw_oracle(&oracle_bin, format!("{handshake}\n{request}\n"));
     assert_eq!(code, Some(1), "{request}: {stdout}\n{stderr}");
 
     let malformed = serde_json::json!({
@@ -1234,14 +1234,14 @@ end Spec
         ),
     ] {
         let request = serde_json::json!({"v":1,"id":1,"op":"validate","state":{"notes":notes}});
-        let (code, stdout, stderr) = run_raw_oracle(&oracle, &format!("{handshake}\n{request}\n"));
+        let (code, stdout, stderr) = run_raw_oracle(&oracle, format!("{handshake}\n{request}\n"));
         assert_eq!(code, Some(1), "{request}: {stdout}\n{stderr}");
         assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
         assert!(stderr.contains(reason), "{stderr}");
     }
     let malformed =
         r#"{"v":1,"id":1,"op":"validate","state":{"notes":[{"tag":"Some","value":"\ud800"}]}}"#;
-    let (code, stdout, stderr) = run_raw_oracle(&oracle, &format!("{handshake}\n{malformed}\n"));
+    let (code, stdout, stderr) = run_raw_oracle(&oracle, format!("{handshake}\n{malformed}\n"));
     assert_eq!(code, Some(1), "{stdout}\n{stderr}");
     assert!(stderr.contains("unpaired high surrogate"), "{stderr}");
     let mut invalid_utf8 = format!("{handshake}\n").into_bytes();

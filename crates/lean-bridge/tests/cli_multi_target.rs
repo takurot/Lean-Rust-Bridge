@@ -215,7 +215,7 @@ fn verifies_both_targets_and_keeps_drift_and_replay_local_to_one_target() {
         .unwrap();
     assert!(eval.status.success(), "{eval:?}");
     let evaluated: Value = serde_json::from_slice(&eval.stdout).unwrap();
-    assert_eq!(evaluated["savedExpected"], failure["expected"]);
+    assert_eq!(evaluated["savedExpected"], report["targets"][1]["expected"]);
     let replay = ["replay", case, "--format", "json"];
     let report: Value = serde_json::from_str(&cli(root, &replay, 3)).unwrap();
     assert_eq!(report["target"], "Backup");
