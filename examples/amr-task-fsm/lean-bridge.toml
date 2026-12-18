@@ -1,0 +1,24 @@
+schema_version = 1
+
+[project]
+rust_manifest = "Cargo.toml"
+lean_dir = "spec"
+generated_tests_path = "tests/lean_bridge_generated.rs"
+
+[target]
+id = "AmrTask"
+source = "src/task.rs"
+module = "task"
+transition = "step"
+cases_file = "lean-bridge/cases.jsonl"
+
+[generation.ranges]
+"State.priority" = [0, 9]
+
+[verification]
+oracle_mode = "bridge"
+proptest_cases = 1000
+max_rejects = 10000
+seed = 42
+oracle_timeout_ms = 5000
+test_timeout_ms = 120000
