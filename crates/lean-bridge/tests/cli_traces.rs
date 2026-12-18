@@ -34,10 +34,25 @@ fn verify_shrinks_and_replays_a_failure_beyond_initial_state_bounds() {
     let manifest = root.join("Cargo.toml");
     fs::write(
         &manifest,
-        fs::read_to_string(&manifest).unwrap().replace(
-            "../../crates/lean-bridge-runtime",
-            repo.join("crates/lean-bridge-runtime").to_str().unwrap(),
-        ),
+        fs::read_to_string(&manifest)
+            .unwrap()
+            .replace(
+                "../../crates/lean-bridge-runtime",
+                repo.join("crates/lean-bridge-runtime").to_str().unwrap(),
+            )
+            .replace(
+                "[dev-dependencies]",
+                "[dependencies]\nproptest = \"1\"\n\n[dev-dependencies]",
+            ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        r#"pub mod counter;
+pub fn trace_start() -> impl proptest::strategy::Strategy<Value = counter::State> {
+    proptest::strategy::Just(counter::State { count: 0 })
+}
+"#,
     )
     .unwrap();
     let config = root.join("lean-bridge.toml");
@@ -85,7 +100,10 @@ fn verify_shrinks_and_replays_a_failure_beyond_initial_state_bounds() {
     std::thread::sleep(std::time::Duration::from_millis(1100));
     fs::write(
         &config,
-        singleton + "\n[verification.trace]\nmax_events = 8\non_error = \"keep_state\"\n",
+        singleton.replace("[0, 0]", "[10, 20]").replace(
+            "[generation.ranges]",
+            "[generation]\nstate_generator = \"trace_start\"\n\n[generation.ranges]",
+        ) + "\n[verification.trace]\nmax_events = 8\non_error = \"keep_state\"\n",
     )
     .unwrap();
     cli(&["gen-tests"], 0);
@@ -102,6 +120,20 @@ fn verify_shrinks_and_replays_a_failure_beyond_initial_state_bounds() {
     assert_eq!(trace["failed_step"], 1);
     assert_eq!(trace["step_state"], serde_json::json!({"count":"1"}));
     assert_eq!(record["failure_code"], "RESULT_TAG_MISMATCH");
+
+    let lean_dir = root.join("spec");
+    let snippet = cli(&["lean-repro", saved_path], 0);
+    fs::write(lean_dir.join("Counterexample.lean"), snippet).unwrap();
+    let eval = Command::new("lake")
+        .args(["env", "lean", "Counterexample.lean"])
+        .current_dir(lean_dir)
+        .output()
+        .unwrap();
+    assert!(eval.status.success(), "{eval:?}");
+    let evaluated: Value = serde_json::from_slice(&eval.stdout).unwrap();
+    assert_eq!(evaluated["expected"], record["expected"]);
+    assert_eq!(evaluated["trace"]["failedStep"], 1);
+    assert_eq!(evaluated["trace"]["onError"], "keep_state");
 
     let replay: Value =
         serde_json::from_str(&cli(&["replay", saved_path, "--format", "json"], 3)).unwrap();

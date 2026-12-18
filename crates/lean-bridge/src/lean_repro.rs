@@ -3,7 +3,7 @@ use crate::ir::IrTransition;
 use crate::verify::{render_diagnostics, stage_target_config, ExecutionHashes};
 use crate::CliError;
 use lean_bridge_runtime::record::{
-    load_counterexample_record, CounterexampleRecord, RecordedActual,
+    load_counterexample_record, CaseStage, CounterexampleRecord, RecordedActual, TraceInput,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -44,7 +44,7 @@ pub(crate) fn run(case_file: &Path, config: &Path) -> Result<String, CliError> {
             saved.target_id, saved.ir_digest, cfg.loaded.config.target.id, cfg.extracted.ir_digest
         )));
     }
-    Ok(render(&saved, &cfg.extracted.ir.transition))
+    render(&saved, &cfg.extracted.ir.transition)
 }
 
 fn json_literal(value: &impl Serialize) -> String {
@@ -52,10 +52,28 @@ fn json_literal(value: &impl Serialize) -> String {
     format!("\"{}\"", json.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-fn render(saved: &CounterexampleRecord, transition: &IrTransition) -> String {
+fn render(saved: &CounterexampleRecord, transition: &IrTransition) -> Result<String, CliError> {
     let input = &saved.shrunk_input;
-    let state = json_literal(&input.state);
-    let event = json_literal(&input.event);
+    let trace = if saved.stage == CaseStage::Trace {
+        let trace: TraceInput<serde_json::Value> = serde_json::from_value(input.event.clone())
+            .map_err(|err| CliError::Usage(format!("invalid trace: {err}")))?;
+        Some(trace)
+    } else {
+        None
+    };
+    let (state, event, trace_metadata) = match trace.as_ref() {
+        Some(trace) => (
+            &trace.step_state,
+            trace.events.get(trace.failed_step).ok_or_else(|| {
+                CliError::Usage("trace failure index is out of bounds".to_owned())
+            })?,
+            serde_json::json!({"failedStep": trace.failed_step, "onError": trace.on_error}),
+        ),
+        None => (&input.state, &input.event, serde_json::Value::Null),
+    };
+    let state = json_literal(state);
+    let event = json_literal(event);
+    let trace = json_literal(&trace_metadata);
     let expected = json_literal(&saved.expected);
     let actual = json_literal(&saved.actual);
     let fixture = json_literal(&saved.fixture_expected);
@@ -68,7 +86,7 @@ fn render(saved: &CounterexampleRecord, transition: &IrTransition) -> String {
         _ => "let actualResult ← BridgeCodec.decodeResult savedActual\n  let actualPost := Json.bool (Spec.post state event actualResult)",
     };
 
-    format!(
+    Ok(format!(
         r#"import Generated.Goals
 import Lean.Data.Json
 
@@ -83,10 +101,12 @@ def evaluate : Except String Json := do
   let savedActual ← BridgeCodec.parseStrictJson {actual}
   let savedFixtureExpected ← BridgeCodec.parseStrictJson {fixture}
   let failure ← BridgeCodec.parseStrictJson {failure}
+  let trace ← BridgeCodec.parseStrictJson {trace}
   let expected := Spec.step state event
   {actual_post}
   return Json.mkObj [
     ("failure", failure),
+    ("trace", trace),
     ("valid", Json.bool (Spec.inv state)),
     ("expected", BridgeCodec.encodeResult expected),
     ("expectedValid", Json.bool (Spec.validResult expected)),
@@ -104,5 +124,5 @@ def evaluate : Except String Json := do
 
 end BridgeCounterexample
 "#
-    )
+    ))
 }

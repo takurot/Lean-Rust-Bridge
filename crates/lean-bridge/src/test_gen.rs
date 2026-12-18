@@ -2220,11 +2220,11 @@ fn lean_bridge_conformance() {
             );
 
 "#,
-    );
-    if let Some(state_generator) = state_generator {
-        let _ = writeln!(
-            out,
-            r#"            let state = if matches!(
+        );
+        if let Some(state_generator) = state_generator {
+            let _ = writeln!(
+                out,
+                r#"            let state = if matches!(
                 harness_cfg.coverage_spec.as_ref().map(|spec| spec.resolve_execution_mode()),
                 Some(Ok((::lean_bridge_runtime::coverage::ExecutionMode::Random, _)))
             ) {{
@@ -2233,12 +2233,12 @@ fn lean_bridge_conformance() {
                 state_strategy()
             }};
             let strategy = (state, event_strategy());"#
-        );
-    } else {
-        out.push_str("            let strategy = (state_strategy(), event_strategy());\n");
-    }
-    out.push_str(
-        r#"            ::lean_bridge_runtime::harness::run_harness_with_enumerator(
+            );
+        } else {
+            out.push_str("            let strategy = (state_strategy(), event_strategy());\n");
+        }
+        out.push_str(
+            r#"            ::lean_bridge_runtime::harness::run_harness_with_enumerator(
                 &harness_cfg,
                 &__LbCodec,
                 &mut oracle,
