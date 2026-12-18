@@ -1,0 +1,13 @@
+{"name":"assign_idle","state":{"phase":{"tag":"Idle"},"priority":"0"},"event":{"tag":"Assign"},"expected":{"ok":{"phase":{"tag":"Assigned"},"priority":"0"}}}
+{"name":"start_assigned","state":{"phase":{"tag":"Assigned"},"priority":"0"},"event":{"tag":"Start"},"expected":{"ok":{"phase":{"tag":"Executing"},"priority":"0"}}}
+{"name":"pause_executing","state":{"phase":{"tag":"Executing"},"priority":"0"},"event":{"tag":"Pause"},"expected":{"ok":{"phase":{"tag":"Paused"},"priority":"0"}}}
+{"name":"resume_paused","state":{"phase":{"tag":"Paused"},"priority":"0"},"event":{"tag":"Resume"},"expected":{"ok":{"phase":{"tag":"Executing"},"priority":"0"}}}
+{"name":"complete_executing","state":{"phase":{"tag":"Executing"},"priority":"0"},"event":{"tag":"Complete"},"expected":{"ok":{"phase":{"tag":"Completed"},"priority":"0"}}}
+{"name":"fail_executing","state":{"phase":{"tag":"Executing"},"priority":"0"},"event":{"tag":"Fail"},"expected":{"ok":{"phase":{"tag":"Failed"},"priority":"0"}}}
+{"name":"cancel_assigned","state":{"phase":{"tag":"Assigned"},"priority":"0"},"event":{"tag":"Cancel"},"expected":{"ok":{"phase":{"tag":"Cancelled"},"priority":"0"}}}
+{"name":"reject_completed_start","state":{"phase":{"tag":"Completed"},"priority":"0"},"event":{"tag":"Start"},"expected":{"err":{"tag":"TerminalTask"}}}
+{"name":"reject_cancelled_start","state":{"phase":{"tag":"Cancelled"},"priority":"0"},"event":{"tag":"Start"},"expected":{"err":{"tag":"TerminalTask"}}}
+{"name":"reject_failed_start","state":{"phase":{"tag":"Failed"},"priority":"0"},"event":{"tag":"Start"},"expected":{"err":{"tag":"TerminalTask"}}}
+{"name":"reject_executing_assign","state":{"phase":{"tag":"Executing"},"priority":"0"},"event":{"tag":"Assign"},"expected":{"err":{"tag":"AlreadyActive"}}}
+{"name":"reject_executing_resume","state":{"phase":{"tag":"Executing"},"priority":"0"},"event":{"tag":"Resume"},"expected":{"err":{"tag":"InvalidTransition"}}}
+{"name":"reject_idle_resume","state":{"phase":{"tag":"Idle"},"priority":"0"},"event":{"tag":"Resume"},"expected":{"err":{"tag":"InvalidTransition"}}}
