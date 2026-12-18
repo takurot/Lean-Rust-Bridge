@@ -479,16 +479,17 @@ pub fn extract_from_str(
         return Err(ExtractError { diagnostics: diags });
     }
 
+    let transition =
+        ir_transition.expect("validated transition must exist when diagnostics are empty");
     let ir = IrDocument {
         ir_version: IR_SCHEMA_VERSION,
         target_id: ctx.target_id.clone(),
         crate_name: ctx.crate_name.clone(),
         module_path: format!("{}::{}", ctx.crate_name, ctx.module),
         source_rel_path: norm_path,
-        mapping_rules: IrMappingRules::for_types(&ir_types),
+        mapping_rules: IrMappingRules::for_types(&ir_types, &transition.event_type),
         types: ir_types,
-        transition: ir_transition
-            .expect("validated transition must exist when diagnostics are empty"),
+        transition,
     };
     let ir_digest = ir.sha256_hex();
 
@@ -2461,6 +2462,7 @@ pub fn step(_state: State, _ev: Event) -> ::core::result::Result<State, Error> {
             panic!("expected Event enum");
         };
         assert_eq!(variants.len(), 3);
+        assert!(!output.ir.mapping_rules.event_unit_only);
         let rendered = serde_json::to_value(variants).unwrap();
         assert_eq!(rendered[0]["fields"]["kind"], "tuple");
         assert_eq!(rendered[0]["fields"]["fields"][0]["name"], "_0");

@@ -121,8 +121,11 @@ impl IrMappingRules {
 }
 
 impl IrMappingRules {
-    pub(crate) fn for_types(types: &[IrTypeDef]) -> Self {
+    pub(crate) fn for_types(types: &[IrTypeDef], event_type: &str) -> Self {
         let mut rules = Self::mvp_v1();
+        rules.event_unit_only = types.iter().find(|ty| ty.name == event_type).is_some_and(|ty| {
+            matches!(&ty.kind, IrTypeKind::Enum { variants } if !variants.iter().any(IrEnumVariant::has_payload))
+        });
         if types
             .iter()
             .flat_map(IrTypeDef::type_refs)
