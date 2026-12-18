@@ -187,6 +187,10 @@ The output shows the current model's result, invariant and postcondition
 checks, and the saved expected and actual results. For a recorded Rust panic,
 `actualPost` is null because the transition returned no value.
 
+For a trace counterexample, the snippet evaluates the saved failing step and includes its
+zero-based index and error policy. For a multi-target project, run Lean in the saved target’s
+Lake package.
+
 ### Event trace verification
 
 Set the following in `lean-bridge.toml` and regenerate the Rust tests with
