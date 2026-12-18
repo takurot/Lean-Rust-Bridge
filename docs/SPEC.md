@@ -213,6 +213,10 @@ test_timeout_ms = 120000
 
 パスは設定ファイル基準。未知キー、空の範囲、型外の端点、0件の試行を拒否する。指定範囲の両端を含む。Cargoのlib名はmetadataから取得する。依存追加はinitで必要なdev-dependenciesと手順を提示し、既存manifestを無断変更しない。
 
+有効状態が稀で棄却上限に達する場合は、`[generation]` の `state_generator = "generators::state"` で構成的な状態生成器を指定できる。パスは対象 Rust ライブラリのルートからの相対指定とし、`crate::` は省略する。対象ライブラリの公開関数は引数を取らず、`proptest::strategy::Strategy<Value = State>` を実装する値を返す。ライブラリの通常依存に `proptest` を追加し、設定後に `lean-bridge gen-tests` を実行する。
+
+生成器はランダム実行時に使う。`auto` がランダム実行を選んだ場合も含む。生成した状態の `validate` と `inv` は従来どおり Lean 側で確認する。`[generation.ranges]` は既定の生成器、全列挙とその切り替え条件、および網羅率の分母を定義する。独自の状態生成器が返す値の範囲は、その関数が決める。回帰例と `replay` は保存された入力を使う。
+
 | コマンド | 契約 |
 |---|---|
 | lean-bridge init --lean-version VERSION | 対応確認済みの正確なLean版を固定。既存プロジェクトは保護 |

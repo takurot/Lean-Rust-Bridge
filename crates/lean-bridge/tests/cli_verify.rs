@@ -181,9 +181,10 @@ fn cli_verify_end_to_end_covers_exit_codes_0_to_7_and_json_contract() {
              [lib]\n\
              name = \"counter_verify_e2e\"\n\
              path = \"src/lib.rs\"\n\n\
+             [dependencies]\n\
+             proptest = \"1\"\n\n\
              [dev-dependencies]\n\
              lean-bridge-runtime = {{ path = {:?} }}\n\
-             proptest = \"1\"\n\
              serde = {{ version = \"1.0\", features = [\"derive\"] }}\n",
             runtime_path.display().to_string()
         ),
@@ -484,14 +485,19 @@ fn cli_verify_end_to_end_covers_exit_codes_0_to_7_and_json_contract() {
     assert_eq!(j2["stages"]["audit"], "failed");
     assert_eq!(j2["stages"]["rust_build"], "skipped");
 
-    // Restore proven Proof & test Exit 7 via invalid-only generation range [10, 20]
+    // Restore the proof. Only 4 of the 256 generated counts satisfy the invariant.
     thread::sleep(Duration::from_millis(1100));
     fs::write(
         root.join("spec/Proofs/Counter.lean"),
         PROVEN_PROOFS_COUNTER_LEAN,
     )
     .unwrap();
-    write_config(root, 10, 20);
+    write_config(root, 0, 255);
+    let rare_config = fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("max_rejects = 200", "max_rejects = 1")
+        .replace("proptest_cases = 24", "proptest_cases = 1000");
+    fs::write(&cfg_path, &rare_config).unwrap();
     assert_eq!(
         Command::new(bin)
             .args(["gen-tests", "--config"])
@@ -512,4 +518,71 @@ fn cli_verify_end_to_end_covers_exit_codes_0_to_7_and_json_contract() {
     let j7: serde_json::Value = parse_strict(&String::from_utf8_lossy(&fail7_out.stdout)).unwrap();
     assert_eq!(j7["exit_code"], 7);
     assert_eq!(j7["stages"]["conformance"], "failed");
+
+    thread::sleep(Duration::from_millis(1100));
+    fs::write(
+        root.join("src/counter.rs"),
+        format!(
+            r#"{COUNTER_RUST_SRC}
+pub fn constructive() -> impl proptest::strategy::Strategy<Value = State> {{
+    use proptest::strategy::Strategy;
+    (0u8..=3).prop_map(|count| State {{ count }})
+}}
+
+pub fn invalid() -> proptest::strategy::Just<State> {{
+    proptest::strategy::Just(State {{ count: 10 }})
+}}
+
+pub fn unused() -> proptest::strategy::Just<State> {{
+    panic!("exhaustive verification must bypass the constructive generator")
+}}
+"#
+        ),
+    )
+    .unwrap();
+    for (function, mode, expected_exit) in [
+        ("invalid", "random", 7),
+        ("constructive", "auto", 0),
+        ("unused", "exhaustive", 0),
+    ] {
+        let mut config = rare_config
+            .replace(
+                "[generation.ranges]",
+                &format!("[generation]\nstate_generator = \"counter::{function}\"\n\n[generation.ranges]"),
+            )
+            .replace(
+                "oracle_mode = \"bridge\"",
+                &format!("oracle_mode = \"bridge\"\nmode = \"{mode}\"\nexhaustive_threshold = 8"),
+            );
+        if mode == "exhaustive" {
+            config = config.replace("[0, 255]", "[0, 3]");
+        }
+        thread::sleep(Duration::from_millis(1100));
+        fs::write(&cfg_path, config).unwrap();
+        let generated = Command::new(bin)
+            .args(["gen-tests", "--config"])
+            .arg(&cfg_path)
+            .output()
+            .unwrap();
+        assert!(generated.status.success(), "{generated:?}");
+        let result = Command::new(bin)
+            .env("CARGO_TARGET_DIR", target_cache.path())
+            .args(["verify", "--format", "json", "--config"])
+            .arg(&cfg_path)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(expected_exit), "{result:?}");
+        let report: serde_json::Value =
+            parse_strict(&String::from_utf8_lossy(&result.stdout)).unwrap();
+        let conformance = &report["conformance"];
+        match function {
+            "constructive" => {
+                assert_eq!(conformance["random_valid_cases_executed"], 1000);
+                assert_eq!(conformance["random_rejected_cases"], 0);
+            }
+            "unused" => assert_eq!(conformance["exhaustive_valid_cases_executed"], 8),
+            "invalid" => assert_eq!(conformance["random_valid_cases_executed"], 0),
+            _ => unreachable!(),
+        }
+    }
 }

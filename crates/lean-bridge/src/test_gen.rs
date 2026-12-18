@@ -2,7 +2,8 @@
 
 use crate::config::{Config, RangeSpec};
 use crate::ident::{
-    is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_target_id_ident,
+    is_reserved_generated_module_name, is_rust_ident, is_rust_lean_ident, is_valid_module_path,
+    is_valid_target_id_ident,
 };
 use crate::ir::{
     normalize_source_rel_path, IrDocument, IrPrimitive, IrTypeDef, IrTypeKind, IrTypeRef,
@@ -104,7 +105,18 @@ pub fn generate_rust_test_file(
         event_ty,
     );
     render_coverage_spec_fn(&mut out, &coverage_spec);
-    render_conformance_test(&mut out, &event_tags, state_ty, event_ty);
+    let state_generator = config
+        .generation
+        .state_generator
+        .as_deref()
+        .map(|path| format!("::{}::{path}", ir.crate_name));
+    render_conformance_test(
+        &mut out,
+        &event_tags,
+        state_ty,
+        event_ty,
+        state_generator.as_deref(),
+    );
 
     Ok(ManagedFile {
         content: out.into_bytes(),
@@ -130,6 +142,16 @@ fn validate_inputs_for_test_gen(
         )));
     }
     validate_module_path_segments(&ir.module_path)?;
+    if config
+        .generation
+        .state_generator
+        .as_deref()
+        .is_some_and(|path| !is_valid_module_path(path) || !is_rust_ident(&ir.crate_name))
+    {
+        return Err(TestGenError::InvalidInput(
+            "invalid crate or generation.state_generator path".to_owned(),
+        ));
+    }
 
     if !is_rust_lean_ident(&ir.transition.name) {
         return Err(TestGenError::InvalidInput(format!(
@@ -1806,7 +1828,13 @@ fn render_domain_schema_expr(schema: &DomainSchema) -> String {
     }
 }
 
-fn render_conformance_test(out: &mut String, event_tags: &[&str], state_ty: &str, event_ty: &str) {
+fn render_conformance_test(
+    out: &mut String,
+    event_tags: &[&str],
+    state_ty: &str,
+    event_ty: &str,
+    state_generator: Option<&str>,
+) {
     let tags_literal: Vec<String> = event_tags
         .iter()
         .map(|t| format!("{t:?}.to_owned()"))
@@ -2074,8 +2102,26 @@ fn lean_bridge_conformance() {
                 __lb_coverage_spec(verification_mode, exhaustive_threshold),
             );
 
-            let strategy = (state_strategy(), event_strategy());
-            ::lean_bridge_runtime::harness::run_harness_with_enumerator(
+"#,
+    );
+    if let Some(state_generator) = state_generator {
+        let _ = writeln!(
+            out,
+            r#"            let state = if matches!(
+                harness_cfg.coverage_spec.as_ref().map(|spec| spec.resolve_execution_mode()),
+                Some(Ok((::lean_bridge_runtime::coverage::ExecutionMode::Random, _)))
+            ) {{
+                ::proptest::strategy::Strategy::boxed({state_generator}())
+            }} else {{
+                state_strategy()
+            }};
+            let strategy = (state, event_strategy());"#
+        );
+    } else {
+        out.push_str("            let strategy = (state_strategy(), event_strategy());\n");
+    }
+    out.push_str(
+        r#"            ::lean_bridge_runtime::harness::run_harness_with_enumerator(
                 &harness_cfg,
                 &__LbCodec,
                 &mut oracle,

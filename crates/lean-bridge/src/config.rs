@@ -125,6 +125,7 @@ pub struct TargetConfig {
 #[serde(deny_unknown_fields, default)]
 pub struct GenerationConfig {
     pub ranges: BTreeMap<String, RangeSpec>,
+    pub state_generator: Option<String>,
 }
 
 /// `[verification]` section of `lean-bridge.toml`.
@@ -269,6 +270,16 @@ impl Config {
                 ),
                 "use a valid ASCII Rust identifier such as `step`",
             ));
+        }
+
+        if let Some(generator) = &self.generation.state_generator {
+            if !is_valid_module_path(generator) {
+                return Err(err(
+                    "generation.state_generator",
+                    &format!("invalid crate-relative Rust function path '{generator}'"),
+                    "use plain ASCII Rust identifiers separated by `::`, such as `generators::state`",
+                ));
+            }
         }
 
         for (key, range) in &self.generation.ranges {
@@ -514,6 +525,34 @@ seed = 42
 oracle_timeout_ms = 5000
 test_timeout_ms = 120000
 "#;
+
+    #[test]
+    fn parses_plain_crate_relative_state_generator_path() {
+        let config_with_hook = |path| {
+            VALID_TOML.replace(
+                "[generation.ranges]",
+                &format!("[generation]\nstate_generator = {path:?}\n\n[generation.ranges]"),
+            )
+        };
+        let as_config = Path::new("lean-bridge.toml");
+        assert!(Config::parse_str(&config_with_hook("counter::state_strategy"), as_config).is_ok());
+        for path in [
+            "",
+            "crate::state_strategy",
+            "::other::strategy",
+            "make()",
+            "生成",
+        ] {
+            assert!(
+                matches!(
+                    Config::parse_str(&config_with_hook(path), as_config),
+                    Err(ConfigError::Validation { field, .. })
+                        if field == "generation.state_generator"
+                ),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn parses_valid_full_config_and_minimal_defaults() {
