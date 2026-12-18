@@ -180,7 +180,11 @@ fn verifies_both_targets_and_keeps_drift_and_replay_local_to_one_target() {
 
     let backup_test = root.join("tests/bridge_backup.rs");
     let original_test = fs::read(&backup_test).unwrap();
-    fs::write(&backup_test, "// drift\n").unwrap();
+    fs::write(
+        &backup_test,
+        [original_test.as_slice(), b"// drift\n"].concat(),
+    )
+    .unwrap();
     let report: Value = serde_json::from_str(&cli(root, &verify, 1)).unwrap();
     assert_eq!(report["targets"][0]["passed"], true);
     assert_eq!(report["targets"][1]["failed_stage"], "drift");
