@@ -675,7 +675,7 @@ printf '{"v":1,"id":1,"valid":true,"expected":{"ok":{"count":"9"}},"expectedVali
     fn stub_oracle_rejects_eof_line_too_long_bad_id_version_and_drains_stderr() {
         // Unexpected EOF with stderr message
         let mut cfg = OracleConfig::new("sh", "Counter", "phase0-counter-v1");
-        cfg.args = vec!["-c".into(), "echo 'boom' >&2; exit 1".into()];
+        cfg.args = vec!["-c".into(), "read -r _; echo 'boom' >&2; exit 1".into()];
         let err = OracleClient::spawn(cfg).err().unwrap();
         assert!(
             matches!(err, OracleError::UnexpectedEof { ref stderr } if stderr.contains("boom"))
@@ -686,7 +686,8 @@ printf '{"v":1,"id":1,"valid":true,"expected":{"ok":{"count":"9"}},"expectedVali
         cfg.max_line_bytes = 32;
         cfg.args = vec![
             "-c".into(),
-            r#"printf '{"v":1,"id":0,"ok":true,"target":"Counter","ir_digest":"phase0-counter-v1"}\n'"#
+            r#"read -r _
+printf '{"v":1,"id":0,"ok":true,"target":"Counter","ir_digest":"phase0-counter-v1"}\n'"#
                 .into(),
         ];
         let err = OracleClient::spawn(cfg).err().unwrap();
