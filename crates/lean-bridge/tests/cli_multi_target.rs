@@ -176,6 +176,10 @@ fn verifies_both_targets_and_keeps_drift_and_replay_local_to_one_target() {
     assert_eq!(report["targets"][0]["passed"], true);
     assert_eq!(report["targets"][1]["failed_stage"], "drift");
     assert_eq!(report["targets"][1]["target"], "Backup");
+    let junit = cli(root, &["verify", "--format", "junit"], 1);
+    assert!(junit.contains(r#"<testsuite name="Counter" tests="5" failures="0""#));
+    assert!(junit.contains(r#"<testsuite name="Backup" tests="5" failures="1""#));
+    assert!(junit.contains(r#"<failure type="exit_1""#));
     fs::write(&backup_test, original_test).unwrap();
 
     let backup_src = root.join("src/backup.rs");
@@ -188,6 +192,17 @@ fn verifies_both_targets_and_keeps_drift_and_replay_local_to_one_target() {
     assert_eq!(report["targets"][0]["passed"], true);
     let case = report["targets"][1]["replay_file"].as_str().unwrap();
     assert!(case.starts_with("target/lean-bridge/Backup/"), "{case}");
+    let backup_lean = root.join("spec/backup");
+    let snippet = cli(root, &["lean-repro", case], 0);
+    fs::write(backup_lean.join("Counterexample.lean"), snippet).unwrap();
+    let eval = Command::new("lake")
+        .args(["env", "lean", "Counterexample.lean"])
+        .current_dir(backup_lean)
+        .output()
+        .unwrap();
+    assert!(eval.status.success(), "{eval:?}");
+    let evaluated: Value = serde_json::from_slice(&eval.stdout).unwrap();
+    assert_eq!(evaluated["savedExpected"], failure["expected"]);
     let replay = ["replay", case, "--format", "json"];
     let report: Value = serde_json::from_str(&cli(root, &replay, 3)).unwrap();
     assert_eq!(report["target"], "Backup");
