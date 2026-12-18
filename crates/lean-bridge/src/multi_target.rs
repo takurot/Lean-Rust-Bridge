@@ -6,7 +6,7 @@ use crate::sync::run_sync_target;
 use crate::verify::{
     run_verify_target, SystemVerifyRunner, VerifyFormat, VerifyOptions, VerifyOutcome,
 };
-use crate::{CliResponse, Commands};
+use crate::{junit, CliResponse, Commands, VerifyOutputFormat};
 use lean_bridge_runtime::oracle::ExitCode;
 use lean_bridge_runtime::record::load_counterexample_record;
 use serde::Serialize;
@@ -57,7 +57,7 @@ pub(crate) fn try_run_multi_command(command: &Commands) -> Option<CliResponse> {
         Commands::Verify { format, seed, .. } => {
             let opts = VerifyOptions {
                 config_path: path.clone(),
-                format: *format,
+                format: format.report_format(),
                 seed_override: seed.clone(),
             };
             let outcomes = run_multi_verify(set, &opts);
@@ -148,7 +148,7 @@ fn render_config_error(command: &Commands, path: &Path, error: ConfigError) -> C
         Commands::Verify { format, seed, .. } => {
             let opts = VerifyOptions {
                 config_path: path.to_owned(),
-                format: *format,
+                format: format.report_format(),
                 seed_override: seed.clone(),
             };
             render_verify_outcomes(
@@ -201,11 +201,24 @@ fn render_config_error(command: &Commands, path: &Path, error: ConfigError) -> C
 }
 
 pub(crate) fn render_verify_outcomes(
-    format: VerifyFormat,
+    format: VerifyOutputFormat,
     outcomes: Vec<VerifyOutcome>,
 ) -> CliResponse {
+    if format == VerifyOutputFormat::Junit {
+        let exit_code = outcomes
+            .iter()
+            .map(|out| out.exit_code)
+            .find(|code| *code != ExitCode::Success)
+            .unwrap_or(ExitCode::Success);
+        let reports: Vec<_> = outcomes.into_iter().map(|out| out.report).collect();
+        return CliResponse {
+            exit_code,
+            stdout: junit::render(&reports),
+            stderr: String::new(),
+        };
+    }
     render_outcomes(
-        format,
+        format.report_format(),
         outcomes
             .into_iter()
             .map(|out| (out.exit_code, out.report, out.stdout, out.stderr)),

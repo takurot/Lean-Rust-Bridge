@@ -53,6 +53,15 @@ pub enum VerifyOutputFormat {
     Junit,
 }
 
+impl VerifyOutputFormat {
+    fn report_format(self) -> VerifyFormat {
+        match self {
+            Self::Human => VerifyFormat::Human,
+            Self::Json | Self::Junit => VerifyFormat::Json,
+        }
+    }
+}
+
 /// Supported CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
@@ -414,10 +423,7 @@ fn execute_verify(
 ) -> CliResponse {
     let out = run_verify(&VerifyOptions {
         config_path: config,
-        format: match format {
-            VerifyOutputFormat::Human => VerifyFormat::Human,
-            VerifyOutputFormat::Json | VerifyOutputFormat::Junit => VerifyFormat::Json,
-        },
+        format: format.report_format(),
         seed_override: seed,
     });
     let stdout = match format {
