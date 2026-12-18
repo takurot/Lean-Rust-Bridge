@@ -268,37 +268,27 @@ pub struct CoverageSpec {
 impl CoverageSpec {
     /// Resolves `(ExecutionMode, fallback_reason)` against `exhaustive_threshold` and `configured_input_space`.
     pub fn resolve_execution_mode(&self) -> Result<(ExecutionMode, Option<String>), String> {
-        let space_str = self
-            .configured_input_space
-            .map_or_else(|| "overflow (> u128::MAX)".to_owned(), |n| n.to_string());
-        let fits = self
-            .configured_input_space
-            .is_some_and(|n| n <= u128::from(self.exhaustive_threshold));
+        if self.requested_mode == VerificationMode::Random {
+            return Ok((ExecutionMode::Random, None));
+        }
+
+        let reason = match self.configured_input_space {
+            Some(size) if size <= u128::from(self.exhaustive_threshold) => {
+                return Ok((ExecutionMode::Exhaustive, None));
+            }
+            Some(size) => format!(
+                "configured input space ({size}) exceeds exhaustive_threshold ({})",
+                self.exhaustive_threshold
+            ),
+            None => "configured input space has no computed cardinality".to_owned(),
+        };
         match self.requested_mode {
-            VerificationMode::Random => Ok((ExecutionMode::Random, None)),
-            VerificationMode::Auto => {
-                if fits {
-                    Ok((ExecutionMode::Exhaustive, None))
-                } else {
-                    Ok((
-                        ExecutionMode::Random,
-                        Some(format!(
-                            "configured input space ({space_str}) exceeds exhaustive_threshold ({}); fell back to random mode",
-                            self.exhaustive_threshold
-                        )),
-                    ))
-                }
-            }
-            VerificationMode::Exhaustive => {
-                if fits {
-                    Ok((ExecutionMode::Exhaustive, None))
-                } else {
-                    Err(format!(
-                        "configured input space ({space_str}) exceeds exhaustive_threshold ({}) in `exhaustive` mode",
-                        self.exhaustive_threshold
-                    ))
-                }
-            }
+            VerificationMode::Auto => Ok((
+                ExecutionMode::Random,
+                Some(format!("{reason}; fell back to random mode")),
+            )),
+            VerificationMode::Exhaustive => Err(format!("{reason} in exhaustive mode")),
+            VerificationMode::Random => unreachable!("random mode handled above"),
         }
     }
 
@@ -535,8 +525,16 @@ mod tests {
         spec.requested_mode = VerificationMode::Exhaustive;
         assert!(spec.resolve_execution_mode().is_err());
 
-        spec.configured_input_space = None; // u128 overflow
-        assert!(spec.resolve_execution_mode().is_err());
+        spec.configured_input_space = None;
+        let error = spec.resolve_execution_mode().unwrap_err();
+        assert!(error.contains("no computed cardinality"));
+        spec.requested_mode = VerificationMode::Auto;
+        let (mode, reason) = spec.resolve_execution_mode().unwrap();
+        assert_eq!(mode, ExecutionMode::Random);
+        assert_eq!(
+            reason.as_deref(),
+            Some("configured input space has no computed cardinality; fell back to random mode"),
+        );
 
         assert_eq!(
             VerificationMode::parse_str("auto").unwrap(),
