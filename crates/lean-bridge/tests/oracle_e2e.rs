@@ -971,13 +971,16 @@ serde = {{ version = "1", features = ["derive"] }}
     let stay = serde_json::json!({
         "name": "stay_min", "state": fixture_min, "event": {"tag": "Stay"}, "expected": {"ok": fixture_min}
     });
+    let stay_max = serde_json::json!({
+        "name": "stay_max", "state": fixture_max, "event": {"tag": "Stay"}, "expected": {"ok": fixture_max}
+    });
     let reject = serde_json::json!({
         "name": "reject_max", "state": fixture_max, "event": {"tag": "Reject"},
         "expected": {"err": {"tag": "Code", "value": {"tag": "Some", "value": fixture_max["big"]}}}
     });
     fs::write(
         tmp.path().join("lean-bridge/cases.jsonl"),
-        format!("{stay}\n{reject}\n"),
+        format!("{stay}\n{stay_max}\n{reject}\n"),
     )
     .unwrap();
 
@@ -1015,20 +1018,24 @@ serde = {{ version = "1", features = ["derive"] }}
     let handshake = serde_json::json!({
         "v": 1, "id": 0, "op": "handshake", "target": "Counter", "ir_digest": ir_digest
     });
-    for bad in [
-        serde_json::json!("9223372036854775808"),
-        serde_json::json!("-9223372036854775809"),
-        serde_json::json!("-0"),
-        serde_json::json!("+1"),
-        serde_json::json!("00"),
-        serde_json::json!(0),
+    for (field, bad) in [
+        ("big", serde_json::json!("9223372036854775808")),
+        ("big", serde_json::json!("-9223372036854775809")),
+        ("big", serde_json::json!("-0")),
+        ("big", serde_json::json!("+1")),
+        ("big", serde_json::json!("00")),
+        ("big", serde_json::json!(0)),
+        ("nested", serde_json::json!({"tag": "Some"})),
+        ("nested", serde_json::json!({"tag": "Some", "value": null})),
+        ("nested", serde_json::json!({"tag": "None", "value": null})),
     ] {
         let mut state = fixture_min.clone();
-        state["big"] = bad;
+        state[field] = bad;
         let request = serde_json::json!({"v": 1, "id": 1, "op": "validate", "state": state});
         let (code, stdout, stderr) =
             run_raw_oracle(&oracle_bin, &format!("{handshake}\n{request}\n"));
-        assert_eq!(code, Some(6), "{request}: {stdout}\n{stderr}");
+        assert_eq!(code, Some(1), "{request}: {stdout}\n{stderr}");
         assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
+        assert!(stderr.contains("oracle protocol error"), "{stderr}");
     }
 }

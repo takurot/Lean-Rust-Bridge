@@ -347,7 +347,7 @@ fn build_type_domain(
         IrTypeRef::Primitive(prim) if prim.signed_bounds().is_some() => {
             let (min, max) = prim.signed_bounds().expect("signed primitive");
             unbounded_out.push(path.to_owned());
-            let card = (i128::from(max) - i128::from(min) + 1).cast_unsigned();
+            let card = u128::from(max.abs_diff(min)) + 1;
             (
                 DomainSchema::Int {
                     min,
