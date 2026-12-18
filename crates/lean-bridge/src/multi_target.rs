@@ -271,3 +271,46 @@ fn record_exit(aggregate: &mut ExitCode, target: ExitCode) {
         *aggregate = target;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_respects_target_order_and_keeps_first_failure() {
+        let outcomes = [
+            (
+                ExitCode::Success,
+                "Counter",
+                "Counter passed\n".to_owned(),
+                String::new(),
+            ),
+            (
+                ExitCode::ConformanceFailure,
+                "Second",
+                String::new(),
+                "Second failed\n".to_owned(),
+            ),
+            (
+                ExitCode::RuntimeOrIpcError,
+                "Third",
+                String::new(),
+                "Third failed\n".to_owned(),
+            ),
+        ];
+
+        let human = render_outcomes(VerifyFormat::Human, outcomes.clone());
+        assert_eq!(human.exit_code, ExitCode::ConformanceFailure);
+        assert_eq!(human.stdout, "Counter passed\n");
+        assert_eq!(human.stderr, "Second failed\nThird failed\n");
+
+        let json = render_outcomes(VerifyFormat::Json, outcomes);
+        let report: serde_json::Value = serde_json::from_str(&json.stdout).unwrap();
+        assert_eq!(report["exit_code"], 3);
+        assert_eq!(report["passed"], false);
+        assert_eq!(
+            report["targets"],
+            serde_json::json!(["Counter", "Second", "Third"])
+        );
+    }
+}

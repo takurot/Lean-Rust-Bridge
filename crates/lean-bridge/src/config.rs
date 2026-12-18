@@ -815,6 +815,121 @@ test_timeout_ms = 120000
 "#;
 
     #[test]
+    fn multi_target_config_rejects_conflicting_file_ownership() {
+        const FIRST: &str = r#"
+schema_version = 1
+[project]
+rust_manifest = "Cargo.toml"
+
+[[targets]]
+id = "Counter"
+source = "src/counter.rs"
+module = "counter"
+transition = "step"
+cases_file = "cases/counter.jsonl"
+lean_dir = "spec/counter"
+generated_tests_path = "tests/counter.rs"
+"#;
+        const SECOND: &str = r#"
+[[targets]]
+id = "Ledger"
+source = "src/ledger.rs"
+module = "ledger"
+transition = "step"
+cases_file = "cases/ledger.jsonl"
+lean_dir = "spec/ledger"
+generated_tests_path = "tests/ledger.rs"
+"#;
+        let label = Path::new("lean-bridge.toml");
+        assert_eq!(
+            parse_config_set(&format!("{FIRST}{SECOND}"), label)
+                .unwrap()
+                .len(),
+            2
+        );
+        let cases = [
+            ("Ledger", "counter", "targets.id"),
+            ("spec/ledger", "spec", "targets.lean_dir"),
+            ("spec/ledger", "spec/counter/nested", "targets.lean_dir"),
+            (
+                "tests/ledger.rs",
+                "other/counter.rs",
+                "targets.generated_tests_path",
+            ),
+            (
+                "cases/ledger.jsonl",
+                "cases/counter.jsonl",
+                "targets.cases_file",
+            ),
+            (
+                "cases/ledger.jsonl",
+                "spec/counter/Generated/ledger.jsonl",
+                "targets.cases_file",
+            ),
+            (
+                "cases/ledger.jsonl",
+                "spec/counter/lakefile.toml",
+                "targets.cases_file",
+            ),
+            (
+                "src/ledger.rs",
+                "tests/counter.rs",
+                "targets.generated_tests_path",
+            ),
+            (
+                "cases/ledger.jsonl",
+                "tests/counter.rs",
+                "targets.generated_tests_path",
+            ),
+            (
+                "tests/ledger.rs",
+                "spec/counter/ledger.rs",
+                "targets.generated_tests_path",
+            ),
+        ];
+        for (original, conflicting, expected_field) in cases {
+            let source = format!("{FIRST}{}", SECOND.replace(original, conflicting));
+            let err = parse_config_set(&source, label).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Validation { field, .. } if field == expected_field),
+                "{conflicting}: {err}"
+            );
+        }
+        let err = parse_config_set(
+            "schema_version = 1\ntargets = []\n[project]\nrust_manifest = \"Cargo.toml\"\n",
+            label,
+        )
+        .unwrap_err();
+        assert!(matches!(err, ConfigError::Validation { field, .. } if field == "targets.targets"));
+    }
+
+    #[test]
+    fn config_reports_invalid_trace_settings_and_paths() {
+        let label = Path::new("lean-bridge.toml");
+        for (suffix, expected_field) in [
+            ("\n[verification.trace]\nmax_events = 1\non_error = \"keep_state\"\n", "verification.trace.max_events"),
+            ("\nmode = \"auto\"\n[verification.trace]\nmax_events = 8\non_error = \"keep_state\"\n", "verification.mode"),
+        ] {
+            let err = Config::parse_str(&format!("{VALID_TOML}{suffix}"), label).unwrap_err();
+            assert!(matches!(&err, ConfigError::Validation { field, .. } if field == expected_field), "{err}");
+        }
+        for invalid in ["", "/Cargo.toml", "\\Cargo.toml", "C:/Cargo.toml"] {
+            let config = VALID_TOML.replace("Cargo.toml", &invalid.replace('\\', "\\\\"));
+            let err = Config::parse_str(&config, label).unwrap_err();
+            assert!(
+                matches!(&err, ConfigError::Validation { field, .. } if field == "project.rust_manifest"),
+                "{err}"
+            );
+        }
+        let config = VALID_TOML.replace("src/counter.rs", "src/counter.rs/");
+        let err = Config::parse_str(&config, label).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::Validation { field, .. } if field == "target.source"),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn parses_plain_crate_relative_state_generator_path() {
         let config_with_hook = |path| {
             VALID_TOML.replace(

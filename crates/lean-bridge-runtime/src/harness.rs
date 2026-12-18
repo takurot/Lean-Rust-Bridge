@@ -2929,4 +2929,161 @@ mod tests {
         assert_eq!(cov_ns.states.covered, 0);
         assert_eq!(cov_ns.transitions.covered, 0);
     }
+    #[test]
+    fn trace_error_policy_controls_which_steps_are_counted() {
+        use crate::record::TraceErrorPolicy::{KeepState, Stop};
+
+        let tmp = TestTempDir::new("trace-policy");
+        let cases = write_cases(tmp.path(), VALID_FIXTURES);
+        for (id, policy, expected_ok) in [("keep", KeepState, 3), ("stop", Stop, 1)] {
+            let mut cfg = base_config(&tmp, id, cases.clone());
+            cfg.proptest_cases = 1;
+            let report = run_harness_with_traces(
+                &cfg,
+                &CounterCodec,
+                &mut MockOracle::healthy(3),
+                Just((
+                    DomainState { count: 0 },
+                    vec![DomainEvent::Dec, DomainEvent::Inc, DomainEvent::Inc],
+                )),
+                healthy_step,
+                policy,
+            );
+
+            assert_eq!(report.exit_code, ExitCode::Success);
+            let completion = report.completion.unwrap();
+            assert_eq!(completion.fixture_cases_executed, 2);
+            assert_eq!(completion.random_valid_cases_executed, 1);
+            assert_eq!(completion.result_counts.err, 2);
+            assert_eq!(completion.result_counts.ok, expected_ok);
+            assert!(completion.coverage.is_none());
+        }
+    }
+
+    #[test]
+    fn trace_rejects_invalid_candidates_and_preserves_infrastructure_errors() {
+        use crate::record::{TraceErrorPolicy::KeepState, MAX_TRACE_EVENTS};
+
+        let tmp = TestTempDir::new("trace-invalid");
+        let cases = write_cases(tmp.path(), VALID_FIXTURES);
+        for (id, count, events, fail_validate, fail_check, expected) in [
+            ("empty", 0, 0, None, None, ExitCode::ConfigOrSyntaxError),
+            (
+                "oversize",
+                0,
+                MAX_TRACE_EVENTS + 1,
+                None,
+                None,
+                ExitCode::ConfigOrSyntaxError,
+            ),
+            ("invalid", 4, 1, None, None, ExitCode::InsufficientCases),
+            ("validate", 0, 1, Some(3), None, ExitCode::RuntimeOrIpcError),
+            ("check", 0, 1, None, Some(3), ExitCode::RuntimeOrIpcError),
+        ] {
+            let mut cfg = base_config(&tmp, id, cases.clone());
+            cfg.proptest_cases = 1;
+            cfg.max_rejects = 1;
+            let mut oracle = MockOracle::healthy(3);
+            oracle.fail_validate_at = fail_validate;
+            oracle.fail_check_at = fail_check;
+            let report = run_harness_with_traces(
+                &cfg,
+                &CounterCodec,
+                &mut oracle,
+                Just((DomainState { count }, vec![DomainEvent::Inc; events])),
+                healthy_step,
+                KeepState,
+            );
+
+            assert_eq!(report.exit_code, expected, "{id}: {}", report.diagnostic);
+            assert!(report.case_path.is_none());
+            let completion = report.completion.unwrap();
+            assert_eq!(completion.fixture_cases_executed, 2);
+            assert_eq!(
+                completion.random_valid_cases_executed,
+                usize::from(id == "check")
+            );
+            if id == "invalid" {
+                assert!(completion.random_rejected_cases > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn trace_reports_the_failing_step_and_replays_the_fix() {
+        use crate::record::TraceErrorPolicy::KeepState;
+
+        let tmp = TestTempDir::new("trace-replay");
+        let cases = write_cases(tmp.path(), VALID_FIXTURES);
+        for (id, step, code) in [
+            (
+                "mismatch",
+                (|s: DomainState, e| {
+                    if s.count == 1 {
+                        return Err(DomainError::Full);
+                    }
+                    healthy_step(s, e)
+                })
+                    as fn(DomainState, DomainEvent) -> Result<DomainState, DomainError>,
+                HarnessFailureCode::ResultTagMismatch,
+            ),
+            (
+                "panic",
+                (|s: DomainState, e| {
+                    assert_ne!(s.count, 1, "transition panics on the second step");
+                    healthy_step(s, e)
+                })
+                    as fn(DomainState, DomainEvent) -> Result<DomainState, DomainError>,
+                HarnessFailureCode::RustPanic,
+            ),
+        ] {
+            let cfg = base_config(&tmp, id, cases.clone());
+            let strategy = prop::collection::vec(Just(DomainEvent::Inc), 2..=8)
+                .prop_map(|events| (DomainState { count: 0 }, events));
+            let failed = run_harness_with_traces(
+                &cfg,
+                &CounterCodec,
+                &mut MockOracle::healthy(3),
+                strategy,
+                step,
+                KeepState,
+            );
+            assert_eq!(failed.exit_code, ExitCode::ConformanceFailure);
+            let case = failed.counterexample.unwrap();
+            assert_eq!(case.failure_code, code);
+            assert_eq!(case.stage, CaseStage::Trace);
+            if code == HarnessFailureCode::RustPanic {
+                assert!(case.expected.is_none());
+                assert!(matches!(case.actual, RecordedActual::Panic(_)));
+            }
+            assert_eq!(case.shrunk_input.event["failed_step"], 1);
+            assert_eq!(case.shrunk_input.event["step_state"]["count"], "1");
+            assert_eq!(
+                case.shrunk_input.event["events"].as_array().unwrap().len(),
+                2
+            );
+
+            let mut replay = ReplayConfig::new(
+                "Counter",
+                format!("{id}-replay"),
+                "digest-v1",
+                failed.case_path.unwrap(),
+            );
+            replay.artifact_dir = cfg.artifact_dir;
+            let reproduced =
+                run_replay_with_traces(&replay, &CounterCodec, &mut MockOracle::healthy(3), step);
+            assert_eq!(reproduced.exit_code, ExitCode::ConformanceFailure);
+            assert_eq!(reproduced.counterexample.unwrap().failure_code, code);
+
+            replay.run_id.push_str("-fixed");
+            let fixed = run_replay_with_traces(
+                &replay,
+                &CounterCodec,
+                &mut MockOracle::healthy(3),
+                healthy_step,
+            );
+            assert_eq!(fixed.exit_code, ExitCode::Success, "{}", fixed.diagnostic);
+            assert_eq!(fixed.completion.unwrap().random_valid_cases_executed, 1);
+        }
+    }
 }

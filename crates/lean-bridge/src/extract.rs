@@ -3031,6 +3031,171 @@ pub const fn step(s: State, _e: Event) -> std::result::Result<State, Error> {
     }
 
     #[test]
+    fn rejects_ambiguous_signatures_and_model_declarations() {
+        let cases = [
+            ("pub count: u8", "pub débit: u8", "INVALID_IDENTIFIER"),
+            (
+                "s: State, e: Event",
+                "r#s: State, e: Event",
+                "INVALID_IDENTIFIER",
+            ),
+            (
+                "pub fn step",
+                "pub extern \"C\" fn step",
+                "UNSUPPORTED_FN_MODIFIER",
+            ),
+            ("pub fn step", "pub fn step<T>", "GENERICS_NOT_SUPPORTED"),
+            (
+                "Result<State, Error> {",
+                "Result<State, Error> where State: Clone {",
+                "GENERICS_NOT_SUPPORTED",
+            ),
+            (
+                "pub enum Event",
+                "pub enum Event<T>",
+                "GENERICS_NOT_SUPPORTED",
+            ),
+            (
+                "pub enum Event {",
+                "pub enum Event where State: Clone {",
+                "GENERICS_NOT_SUPPORTED",
+            ),
+            (
+                "pub struct State {",
+                "pub struct State where Event: Clone {",
+                "GENERICS_NOT_SUPPORTED",
+            ),
+            ("    Dec,", "    Inc,", "DUPLICATE_MEMBER"),
+            (
+                "    Dec,",
+                "    Dec { amount: u8, amount: u8 },",
+                "DUPLICATE_MEMBER",
+            ),
+            (
+                "derive(Clone, Debug)",
+                "derive(Clone = \"wrong\", Debug)",
+                "MISSING_DERIVE",
+            ),
+            (
+                "derive(Clone, Debug)",
+                "derive(Clone, Debug<u8>)",
+                "MISSING_DERIVE",
+            ),
+            (
+                "pub count: u8",
+                "pub count: <State as Traits>::Item",
+                "UNSUPPORTED_TYPE",
+            ),
+            ("pub count: u8", "pub count: ::External", "UNSUPPORTED_TYPE"),
+            (
+                "pub count: u8",
+                "pub count: external::External",
+                "UNSUPPORTED_TYPE",
+            ),
+            (
+                "pub count: u8",
+                "pub count: External<u8>",
+                "UNSUPPORTED_TYPE",
+            ),
+            (
+                "pub count: u8",
+                "pub count: r#External",
+                "INVALID_IDENTIFIER",
+            ),
+            (
+                "pub count: u8",
+                "pub count: Vec<u8, u8>",
+                "UNSUPPORTED_TYPE",
+            ),
+            ("pub count: u8", "pub count: Vec<3>", "UNSUPPORTED_TYPE"),
+        ];
+        for (original, replacement, expected) in cases {
+            assert!(COUNTER_SRC.contains(original), "{original}");
+            let input = COUNTER_SRC.replacen(original, replacement, 1);
+            let err = extract_from_str(&input, &counter_ctx()).unwrap_err();
+            assert!(
+                err.diagnostics.iter().any(|diag| diag.code == expected),
+                "{replacement}: {err}"
+            );
+        }
+        for return_type in [
+            "",
+            "-> (State, Error)",
+            "-> <State as Trait>::Output",
+            "-> Result",
+            "-> Result<State>",
+            "-> std::<u8>::result::Result<State, Error>",
+        ] {
+            let source = COUNTER_SRC.replace("-> Result<State, Error>", return_type);
+            let err = extract_from_str(&source, &counter_ctx()).unwrap_err();
+            assert!(
+                err.diagnostics
+                    .iter()
+                    .any(|diag| diag.code == "INVALID_RETURN_TYPE"),
+                "{return_type}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_standard_result_imports_and_rejects_shadowed_option() {
+        for import in [
+            "use std::result::Result;",
+            "use core::result::Result;",
+            "use std::result::Result as Result;",
+            "use core::result::Result as Result;",
+            "use std::fmt::Debug as TraceDebug;",
+        ] {
+            let input = format!("{import}\n{COUNTER_SRC}");
+            assert!(extract_from_str(&input, &counter_ctx()).is_ok(), "{import}");
+        }
+        for import in [
+            "use local::Option;",
+            "use local::Alias as Option;",
+            "use std::option::Alias as Option;",
+        ] {
+            let source = COUNTER_SRC.replace("pub count: u8", "pub count: Option<u8>");
+            let input = format!("{import}\n{source}");
+            let err = extract_from_str(&input, &counter_ctx()).unwrap_err();
+            assert!(
+                err.diagnostics
+                    .iter()
+                    .any(|diag| diag.code == "SHADOWED_STD_TYPE"),
+                "{import}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn applies_collection_bounds_through_shared_event_payload_models() {
+        let source = format!(
+            "{}\n/// @lean_bridge model\n#[derive(Clone, Debug)]\npub struct Note {{ pub label: String }}",
+            COUNTER_SRC.replace("    Inc,\n    Dec,", "    Inc { note: Note },\n    Dec(Note),"),
+        );
+        let limits = BTreeMap::from([("Note.label".to_owned(), 20)]);
+        let output = extract_from_str_with_lengths(&source, &counter_ctx(), &limits).unwrap();
+        let note = output.ir.types.iter().find(|ty| ty.name == "Note").unwrap();
+        let IrTypeKind::Struct { fields } = &note.kind else {
+            panic!("expected Note struct")
+        };
+        assert_eq!(fields[0].ty, IrTypeRef::String(20));
+        let event = output
+            .ir
+            .types
+            .iter()
+            .find(|ty| ty.name == "Event")
+            .unwrap();
+        let IrTypeKind::Enum { variants } = &event.kind else {
+            panic!("expected Event enum")
+        };
+        assert_eq!(
+            variants[0].fields.as_ref().unwrap().fields()[0].ty,
+            IrTypeRef::Model("Note".into())
+        );
+        assert_eq!(variants[1].payload, Some(IrTypeRef::Model("Note".into())));
+    }
+
+    #[test]
     fn validates_config_against_ir_and_diagnoses_mismatches() {
         let ext = extract_from_str(COUNTER_SRC, &counter_ctx()).unwrap();
 

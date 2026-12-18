@@ -477,6 +477,118 @@ mod tests {
     }
 
     #[test]
+    fn collection_boundaries_use_byte_lengths_and_ignore_interior_lengths() {
+        let text = DomainSchema::BoundedString { max_bytes: 3 };
+        let sequence = DomainSchema::BoundedVec {
+            max_len: 2,
+            element: Box::new(DomainSchema::Bool),
+        };
+        let mut hits = BTreeSet::new();
+        for (value, in_domain) in [
+            ("", true),
+            ("a", true),
+            ("é", true),
+            ("éa", true),
+            ("éé", false),
+        ] {
+            let text_value = CanonicalValue::Text(value.to_owned());
+            assert_eq!(text.is_in_domain(&text_value), in_domain, "{value:?}");
+            text.collect_boundary_hits(&text_value, "text", &mut hits);
+        }
+        for (values, in_domain) in [
+            (vec![], true),
+            (vec![CanonicalValue::Bool(true); 2], true),
+            (vec![CanonicalValue::Bool(false); 3], false),
+            (vec![CanonicalValue::U8(1)], false),
+        ] {
+            let array = CanonicalValue::Sequence(values);
+            assert_eq!(sequence.is_in_domain(&array), in_domain);
+            if in_domain {
+                sequence.collect_boundary_hits(&array, "items", &mut hits);
+            }
+        }
+        assert_eq!(
+            hits,
+            [
+                "items.length=0",
+                "items.length=2",
+                "text.length=0",
+                "text.length=1",
+                "text.length=3"
+            ]
+            .map(str::to_owned)
+            .into(),
+        );
+    }
+
+    #[test]
+    fn boundary_hits_distinguish_integer_widths_and_absent_fields() {
+        let uint = DomainSchema::Uint {
+            min: 0,
+            max: 256,
+            boundaries: vec![0, 256],
+        };
+        let signed = DomainSchema::Int {
+            min: -2,
+            max: 2,
+            boundaries: vec![-2, 2],
+        };
+        let mut hits = BTreeSet::new();
+        for (path, value) in [
+            ("short", CanonicalValue::U16(256)),
+            ("medium", CanonicalValue::U32(256)),
+            ("wide", CanonicalValue::U64(256)),
+            ("interior", CanonicalValue::U64(1)),
+        ] {
+            assert!(uint.is_in_domain(&value));
+            uint.collect_boundary_hits(&value, path, &mut hits);
+        }
+        for (value, in_domain) in [
+            (CanonicalValue::I8(-2), true),
+            (CanonicalValue::I16(1), true),
+            (CanonicalValue::I32(2), true),
+            (CanonicalValue::I64(3), false),
+            (CanonicalValue::U8(2), false),
+        ] {
+            assert_eq!(signed.is_in_domain(&value), in_domain);
+            signed.collect_boundary_hits(&value, "signed", &mut hits);
+        }
+        let record = DomainSchema::Struct {
+            fields: vec![("value".to_owned(), signed.clone())],
+        };
+        let empty = CanonicalValue::Struct(BTreeMap::new());
+        assert!(!record.is_in_domain(&empty));
+        record.collect_boundary_hits(&empty, "missing", &mut hits);
+
+        let tagged = DomainSchema::Enum {
+            variants: vec![
+                ("Signed".to_owned(), Some(signed)),
+                ("Unit".to_owned(), None),
+            ],
+        };
+        for tag in ["Unknown", "Signed", "Unit"] {
+            let absent = CanonicalValue::Enum {
+                tag: tag.to_owned(),
+                value: None,
+            };
+            assert_eq!(tagged.is_in_domain(&absent), tag == "Unit");
+            tagged.collect_boundary_hits(&absent, "tagged", &mut hits);
+        }
+        assert_eq!(
+            hits,
+            [
+                "short=256",
+                "medium=256",
+                "wide=256",
+                "signed=-2",
+                "signed=2"
+            ]
+            .map(str::to_owned)
+            .into(),
+        );
+    }
+
+    #[test]
     fn coverage_dimension_uses_floor_division_and_handles_zero_and_overflow() {
         let near = CoverageDimension::new(99_999, Some(100_000));
         assert_eq!(near.pct_bps, Some(9999));

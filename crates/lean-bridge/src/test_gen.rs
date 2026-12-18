@@ -2565,6 +2565,141 @@ mod tests {
     }
 
     #[test]
+    fn rejects_invalid_rust_generation_metadata() {
+        let ir = sample_ir();
+        let cfg = sample_config();
+        let digest = sample_digest();
+        let err = generate_rust_test_file(&ir, &"z".repeat(64), &cfg).unwrap_err();
+        assert!(err.to_string().contains("hex SHA-256"));
+
+        type InvalidModel = (&'static str, fn(&mut IrDocument));
+        let invalid_models: [InvalidModel; 9] = [
+            ("target.id", |ir| ir.target_id = "invalid-id".into()),
+            ("transition name", |ir| {
+                ir.transition.name = "bad-step".into()
+            }),
+            ("model type name", |ir| ir.types[0].name = "bad-type".into()),
+            ("duplicate model type", |ir| {
+                ir.types.push(ir.types[0].clone())
+            }),
+            ("struct 'State' cannot be empty", |ir| {
+                ir.types[0].kind = IrTypeKind::Struct { fields: Vec::new() }
+            }),
+            ("invalid struct field", |ir| {
+                let IrTypeKind::Struct { fields } = &mut ir.types[0].kind else {
+                    unreachable!()
+                };
+                fields[0].name = "bad-field".into();
+            }),
+            ("enum 'Event' cannot be empty", |ir| {
+                ir.types[1].kind = IrTypeKind::Enum {
+                    variants: Vec::new(),
+                }
+            }),
+            ("invalid enum variant", |ir| {
+                let IrTypeKind::Enum { variants } = &mut ir.types[1].kind else {
+                    unreachable!()
+                };
+                variants[0].name = "bad-variant".into();
+            }),
+            ("invalid enum variant", |ir| {
+                let IrTypeKind::Enum { variants } = &mut ir.types[1].kind else {
+                    unreachable!()
+                };
+                variants[0].fields = Some(crate::ir::IrVariantFields::Named(Vec::new()));
+            }),
+        ];
+        for (message, change) in invalid_models {
+            let mut candidate = ir.clone();
+            change(&mut candidate);
+            let err = generate_rust_test_file(&candidate, &digest, &cfg).unwrap_err();
+            assert!(err.to_string().contains(message), "{err}");
+        }
+        for (path, crate_name) in [("bad-path", "valid"), ("generator", "bad-crate")] {
+            let mut ir = ir.clone();
+            ir.crate_name = crate_name.into();
+            let mut cfg = cfg.clone();
+            cfg.generation.state_generator = Some(path.into());
+            let err = generate_rust_test_file(&ir, &digest, &cfg).unwrap_err();
+            assert!(err.to_string().contains("state_generator path"), "{err}");
+        }
+        for (test_ms, threshold) in [(0, 10), (10, 0)] {
+            let mut cfg = cfg.clone();
+            cfg.verification.test_timeout_ms = test_ms;
+            cfg.verification.exhaustive_threshold = threshold;
+            let err = generate_rust_test_file(&ir, &digest, &cfg).unwrap_err();
+            assert!(err.to_string().contains("must be > 0"), "{err}");
+        }
+        for (max_events, mode) in [(1, VerificationMode::Random), (8, VerificationMode::Auto)] {
+            let mut cfg = cfg.clone();
+            cfg.verification.trace = Some(TraceConfig {
+                max_events,
+                on_error: lean_bridge_runtime::record::TraceErrorPolicy::KeepState,
+            });
+            cfg.verification.mode = mode;
+            let err = generate_rust_test_file(&ir, &digest, &cfg).unwrap_err();
+            assert!(
+                err.to_string().contains("trace generation requires"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ranges_outside_unsigned_struct_fields() {
+        let digest = sample_digest();
+        for (key, field_type, message) in [
+            (
+                "State",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "invalid range key",
+            ),
+            (
+                "State.count.nested",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "invalid nested range",
+            ),
+            (
+                "Missing.count",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "unknown model",
+            ),
+            (
+                "Event.Inc",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "targets enum",
+            ),
+            (
+                "State.missing",
+                IrTypeRef::Primitive(IrPrimitive::U8),
+                "has no field",
+            ),
+            (
+                "State.count",
+                IrTypeRef::Model("Error".into()),
+                "non-primitive field",
+            ),
+            (
+                "State.count",
+                IrTypeRef::Primitive(IrPrimitive::Bool),
+                "does not accept integer ranges",
+            ),
+        ] {
+            let mut ir = sample_ir();
+            let IrTypeKind::Struct { fields } = &mut ir.types[0].kind else {
+                unreachable!()
+            };
+            fields[0].ty = field_type;
+            let mut cfg = sample_config();
+            cfg.generation
+                .ranges
+                .insert(key.into(), RangeSpec { min: 0, max: 1 });
+            let err = generate_rust_test_file(&ir, &digest, &cfg).unwrap_err();
+            assert!(err.to_string().contains(message), "{key}: {err}");
+        }
+    }
+
+    #[test]
     fn compute_coverage_spec_handles_u64_max_struct_error_overflow_and_enumerators() {
         let mut ir = sample_ir();
         ir.types[0] = IrTypeDef {

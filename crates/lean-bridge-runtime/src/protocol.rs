@@ -286,6 +286,25 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_payload_serializes_and_deserializer_rejects_repeated_members() {
+        let wire: WireEnum = parse_strict(r#"{"tag":"Limit","value":null}"#).unwrap();
+        assert_eq!(
+            serde_json::to_value(&wire).unwrap(),
+            serde_json::json!({"tag": "Limit", "value": null}),
+        );
+
+        for (input, field) in [
+            (r#"{"tag":"A","tag":"B"}"#, "tag"),
+            (r#"{"tag":"A","value":null,"value":42}"#, "value"),
+        ] {
+            let error = serde_json::from_str::<WireEnum>(input).unwrap_err();
+            assert!(error
+                .to_string()
+                .contains(&format!("duplicate field `{field}`")));
+        }
+    }
+
+    #[test]
     fn wire_enum_and_payload_enum_enforce_unit_null_and_strict_fields() {
         let unit = WireEnum::unit("Inc");
         let json = serde_json::to_string(&unit).unwrap();

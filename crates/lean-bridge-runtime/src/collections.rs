@@ -171,6 +171,30 @@ mod tests {
     }
 
     #[test]
+    fn collection_boundaries_generate_and_serialize_legal_wire_values() {
+        use proptest::strategy::ValueTree;
+        use proptest::test_runner::TestRunner;
+
+        let mut runner = TestRunner::deterministic();
+        let empty = vec_strategy(Just(false).boxed(), 0);
+        assert!(empty.new_tree(&mut runner).unwrap().current().is_empty());
+        let singleton = vec_strategy(Just(true).boxed(), 1);
+        let strings = string_strategy(0);
+        for _ in 0..16 {
+            assert!(singleton.new_tree(&mut runner).unwrap().current().len() <= 1);
+            assert_eq!(strings.new_tree(&mut runner).unwrap().current(), "");
+        }
+        assert_eq!(
+            serde_json::to_string(&WireVec::<bool, 1>(vec![true])).unwrap(),
+            "[true]",
+        );
+        assert_eq!(
+            serde_json::to_string(&WireString::<2>("é".to_owned())).unwrap(),
+            "\"é\"",
+        );
+    }
+
+    #[test]
     fn strict_collection_codecs_reject_oversize_and_malformed_values() {
         assert_eq!(
             parse_strict::<WireVec<bool, 2>>("[true,false]").unwrap().0,

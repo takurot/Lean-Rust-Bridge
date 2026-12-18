@@ -1460,6 +1460,47 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
         write_json_atomic(&case_path, &saved).unwrap();
         assert!(verify(&completion).is_ok());
 
+        for (reported_path, failure_code, diagnostic) in [
+            (None, completion.failure_code, None),
+            (
+                Some(temp.path().join("wrong.json").display().to_string()),
+                completion.failure_code,
+                Some("COMPLETION_INCONSISTENT"),
+            ),
+            (
+                completion.case_file.clone(),
+                Some(HarnessFailureCode::RustPanic),
+                Some("COMPLETION_INCONSISTENT"),
+            ),
+        ] {
+            let mut candidate = completion.clone();
+            candidate.case_file = reported_path;
+            candidate.failure_code = failure_code;
+            assert_eq!(verify(&candidate).err().map(|(code, _)| code), diagnostic);
+        }
+
+        let mut changed = saved.clone();
+        changed.seed += 1;
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+
+        changed.seed = saved.seed;
+        changed.stage = CaseStage::Proptest;
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+
+        changed.stage = CaseStage::Trace;
+        changed.shrunk_input.state = serde_json::json!({"count": "1"});
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+
+        changed.shrunk_input = saved.shrunk_input.clone();
+        changed.shrunk_input.event["on_error"] = "stop".into();
+        changed.original_input = changed.shrunk_input.clone();
+        write_json_atomic(&case_path, &changed).unwrap();
+        assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+        write_json_atomic(&case_path, &saved).unwrap();
+
         completion.result_counts.ok = 0;
         assert_eq!(
             verify(&completion).unwrap_err().0,
@@ -1470,6 +1511,159 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
         changed.shrunk_input.event["events"][0]["tag"] = "Inc".into();
         write_json_atomic(&case_path, &changed).unwrap();
         assert_eq!(verify(&completion).unwrap_err().0, "REPLAY_RECORD_INVALID");
+    }
+
+    #[test]
+    fn replay_rejects_contradictory_process_results_and_completion_records() {
+        let (_temp, root, meta) = setup_synced_counter_project("replay-contradictions");
+        let (target_id, digest) = parse_meta(&meta);
+        let config_path = root.join("lean-bridge.toml");
+        let cfg = crate::verify::stage_config(
+            &config_path,
+            &mut None,
+            &mut None,
+            &mut crate::verify::ExecutionHashes::default(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        let run_id = "current";
+        let case_file = case_json_path(&cfg.artifact_dir, run_id).unwrap();
+        write_sample_case(
+            &case_file,
+            target_id,
+            run_id,
+            digest,
+            CaseStage::Fixtures,
+            HarnessFailureCode::ResultTagMismatch,
+            Some(serde_json::json!({"ok": {"count": "2"}})),
+            42,
+        );
+        let saved = load_counterexample_record(&case_file).unwrap();
+        std::fs::remove_file(&case_file).unwrap();
+        let opts = ReplayOptions {
+            case_file: root.join("saved.json"),
+            config_path,
+            format: VerifyFormat::Json,
+        };
+        let success = CompletionRecord {
+            schema_version: RECORD_SCHEMA_VERSION,
+            target_id: target_id.to_owned(),
+            run_id: run_id.to_owned(),
+            ir_digest: digest.to_owned(),
+            exit_code: 0,
+            passed: true,
+            fixture_cases_executed: 1,
+            random_valid_cases_executed: 0,
+            random_rejected_cases: 0,
+            exhaustive_valid_cases_executed: 0,
+            exhaustive_rejected_cases: 0,
+            event_counts: BTreeMap::new(),
+            result_counts: ResultCounts {
+                ok: 1,
+                ..ResultCounts::default()
+            },
+            duration_ms: 1,
+            seed: saved.seed,
+            rng_algorithm: saved.rng_algorithm.clone(),
+            failure_code: None,
+            case_file: None,
+            coverage: None,
+        };
+        let mut failure = success.clone();
+        failure.exit_code = 3;
+        failure.passed = false;
+        failure.failure_code = Some(saved.failure_code);
+        failure.case_file = Some(case_file.display().to_string());
+        type Change = fn(&mut CompletionRecord);
+        let cases: &[(&str, &CompletionRecord, i32, Change)] = &[
+            (
+                "successful record with failing process",
+                &success,
+                101,
+                |_| {},
+            ),
+            (
+                "successful record with a failure code",
+                &success,
+                0,
+                |rec| rec.failure_code = Some(HarnessFailureCode::RustPanic),
+            ),
+            ("successful record with a case file", &success, 0, |rec| {
+                rec.case_file = Some("other.json".to_owned())
+            }),
+            ("no fixture replayed", &success, 0, |rec| {
+                rec.fixture_cases_executed = 0
+            }),
+            ("extra random input", &success, 0, |rec| {
+                rec.random_valid_cases_executed = 1
+            }),
+            ("random input rejected", &success, 0, |rec| {
+                rec.random_rejected_cases = 1
+            }),
+            ("exhaustive input rejected", &success, 0, |rec| {
+                rec.exhaustive_rejected_cases = 1
+            }),
+            ("panic reported as success", &success, 0, |rec| {
+                rec.result_counts = ResultCounts {
+                    panic: 1,
+                    ..ResultCounts::default()
+                }
+            }),
+            (
+                "failure record with successful process",
+                &failure,
+                0,
+                |_| {},
+            ),
+            ("failure record without a reason", &failure, 101, |rec| {
+                rec.failure_code = None
+            }),
+            ("failure record without a case file", &failure, 101, |rec| {
+                rec.case_file = None
+            }),
+            (
+                "failure record with no replayed fixture",
+                &failure,
+                101,
+                |rec| rec.fixture_cases_executed = 0,
+            ),
+            (
+                "failed replay with random rejection",
+                &failure,
+                101,
+                |rec| rec.random_rejected_cases = 1,
+            ),
+            (
+                "failed replay with exhaustive rejection",
+                &failure,
+                101,
+                |rec| rec.exhaustive_rejected_cases = 1,
+            ),
+            (
+                "invalid input with successful process",
+                &failure,
+                0,
+                |rec| rec.exit_code = 4,
+            ),
+        ];
+
+        for &(scenario, baseline, status, change) in cases {
+            let mut record = baseline.clone();
+            change(&mut record);
+            write_json_atomic(
+                &completion_json_path(&cfg.artifact_dir, run_id).unwrap(),
+                &record,
+            )
+            .unwrap();
+            let mut run = ok_capture("", "");
+            run.status_code = Some(status);
+            let mut diagnostics = Vec::new();
+            let verdict =
+                reconcile_stage6(&opts, &cfg, run_id, digest, &saved, &run, &mut diagnostics);
+            assert_eq!(verdict.exit_code, ExitCode::RuntimeOrIpcError, "{scenario}");
+            assert_eq!(diagnostics[0].code, "COMPLETION_INCONSISTENT", "{scenario}");
+            assert!(!verdict.resolved, "{scenario}");
+        }
     }
 
     #[test]

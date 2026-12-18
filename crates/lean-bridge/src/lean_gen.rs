@@ -1671,6 +1671,90 @@ pub fn apply_event(s: State, _e: Event) -> Result<State, Error> {
     }
 
     #[test]
+    fn rejects_ir_names_and_shapes_that_cannot_generate_lean() {
+        let (ir, digest) = extract_vault();
+        let err = generate_lean_bundle(&ir, &"z".repeat(64)).unwrap_err();
+        assert!(err.to_string().contains("hex SHA-256"));
+
+        type InvalidModel = (&'static str, fn(&mut IrDocument));
+        let cases: [InvalidModel; 16] = [
+            ("target.id", |ir| ir.target_id = "bad-target".into()),
+            ("target.id", |ir| ir.target_id = "Oracle".into()),
+            ("target.id", |ir| ir.target_id = "UInt8".into()),
+            ("transition name", |ir| {
+                ir.transition.name = "bad-step".into()
+            }),
+            ("transition name", |ir| ir.transition.name = "UInt8".into()),
+            ("model type", |ir| ir.types[0].name = "bad-type".into()),
+            ("model type", |ir| ir.types[0].name = "UInt8".into()),
+            ("collides with transition", |ir| {
+                ir.types[0].name = ir.transition.name.clone()
+            }),
+            ("duplicate model type", |ir| {
+                ir.types.push(ir.types[0].clone())
+            }),
+            ("cannot be empty", |ir| {
+                ir.types[0].kind = IrTypeKind::Struct { fields: Vec::new() }
+            }),
+            ("cannot be empty", |ir| {
+                ir.types[0].kind = IrTypeKind::Enum {
+                    variants: Vec::new(),
+                }
+            }),
+            ("struct field", |ir| {
+                ir.types[0].kind = IrTypeKind::Struct {
+                    fields: vec![IrStructField {
+                        name: "bad-field".into(),
+                        ty: IrTypeRef::Primitive(IrPrimitive::Bool),
+                    }],
+                }
+            }),
+            ("enum variant", |ir| {
+                ir.types[0].kind = IrTypeKind::Enum {
+                    variants: vec![IrEnumVariant {
+                        name: "Valid".into(),
+                        payload: None,
+                        fields: Some(crate::ir::IrVariantFields::Named(Vec::new())),
+                    }],
+                }
+            }),
+            ("struct field", |ir| {
+                ir.types[0].kind = IrTypeKind::Struct {
+                    fields: vec![IrStructField {
+                        name: "mk".into(),
+                        ty: IrTypeRef::Primitive(IrPrimitive::Bool),
+                    }],
+                }
+            }),
+            ("enum variant", |ir| {
+                ir.types[0].kind = IrTypeKind::Enum {
+                    variants: vec![IrEnumVariant {
+                        name: "bad-variant".into(),
+                        payload: None,
+                        fields: None,
+                    }],
+                }
+            }),
+            ("enum variant", |ir| {
+                ir.types[0].kind = IrTypeKind::Enum {
+                    variants: vec![IrEnumVariant {
+                        name: "recOn".into(),
+                        payload: None,
+                        fields: None,
+                    }],
+                }
+            }),
+        ];
+        for (message, change) in cases {
+            let mut candidate = ir.clone();
+            change(&mut candidate);
+            let err = generate_lean_bundle(&candidate, &digest).unwrap_err();
+            assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
+            assert!(err.to_string().contains(message), "{err}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_cycles_unknown_refs_and_reserved_names() {
         let (mut ir, digest) = extract_vault();
         assert_eq!(

@@ -626,6 +626,36 @@ mod tests {
     }
 
     #[test]
+    fn strict_parser_classifies_malformed_literals_numbers_and_objects() {
+        let nested_object = format!(
+            "{}null{}",
+            "{\"nested\":".repeat(MAX_JSON_DEPTH + 1),
+            "}".repeat(MAX_JSON_DEPTH + 1),
+        );
+        assert_eq!(
+            parse_strict::<serde_json::Value>(&nested_object),
+            Err(StrictJsonError::MaxDepthExceeded),
+        );
+
+        for (input, diagnostic) in [
+            (r#"{unquoted:1}"#, "expected object string key"),
+            (r#"{"key";1}"#, "expected ':' after key"),
+            ("1.", "expected digit after decimal point"),
+            ("1e+", "expected digit in exponent"),
+            ("trux", "expected literal true"),
+            (r#""\uD800\n""#, "expected \\u for low surrogate"),
+            (r#""\uD800\u0000""#, "invalid low surrogate"),
+            (r#""\uDC00""#, "unexpected low surrogate"),
+        ] {
+            let error = parse_strict::<serde_json::Value>(input).unwrap_err();
+            assert!(
+                matches!(error, StrictJsonError::Syntax(reason) if reason.contains(diagnostic)),
+                "unexpected diagnosis for {input:?}",
+            );
+        }
+    }
+
+    #[test]
     fn validates_canonical_uint_strings_and_a06_boundaries() {
         assert_eq!(parse_u8_str("0").unwrap(), 0);
         assert_eq!(parse_u8_str("255").unwrap(), 255);
@@ -731,6 +761,17 @@ mod tests {
 #[cfg(test)]
 mod extended_scalar_tests {
     use super::*;
+
+    #[test]
+    fn signed_decimal_requires_a_magnitude_but_allows_canonical_zero() {
+        assert_eq!(parse_i64_str("0").unwrap(), 0);
+        for malformed in ["", "-", "-0", "00"] {
+            assert!(matches!(
+                parse_i64_str(malformed),
+                Err(StrictJsonError::InvalidInt { .. })
+            ));
+        }
+    }
 
     #[test]
     fn signed_decimal_and_nested_option_wire_format() {

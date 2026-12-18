@@ -630,6 +630,105 @@ mod tests {
     }
 
     #[test]
+    fn trace_records_reject_inconsistent_lengths_policies_and_fixture_metadata() {
+        let dir = TestTempDir::new("trace-record-schema");
+        let path = dir.path().join("case.json");
+        let input = serde_json::json!({
+            "state": {"count":"0"},
+            "event": {
+                "events": [{"tag":"Inc"}],
+                "on_error": "stop",
+                "failed_step": 0,
+                "step_state": {"count":"0"}
+            }
+        });
+        let valid = serde_json::json!({
+            "schema_version": RECORD_SCHEMA_VERSION,
+            "target_id": "Counter", "run_id": "31", "ir_digest": "abc123",
+            "stage": "trace", "failure_code": "RUST_PANIC",
+            "original_input": input.clone(), "shrunk_input": input,
+            "shrink_steps": 0, "expected": null, "fixture_expected": null,
+            "actual": {"panic": {"message": "test"}},
+            "invariant_passed": false, "postcondition_passed": false,
+            "seed": "42", "rng_algorithm": "ChaCha", "dependency_versions": {},
+        });
+        write_json_atomic(&path, &valid).unwrap();
+        assert_eq!(
+            load_counterexample_record(&path).unwrap().stage,
+            CaseStage::Trace
+        );
+        for (field, value) in [
+            (
+                "/schema_version",
+                serde_json::json!(RECORD_SCHEMA_VERSION + 1),
+            ),
+            (
+                "/original_input/event/events",
+                serde_json::json!(vec![serde_json::json!({"tag":"Inc"}); MAX_TRACE_EVENTS + 1]),
+            ),
+            ("/original_input/event/failed_step", serde_json::json!(1)),
+            (
+                "/shrunk_input/event/on_error",
+                serde_json::json!("keep_state"),
+            ),
+            (
+                "/fixture_expected",
+                serde_json::json!({"ok": {"count": "1"}}),
+            ),
+            ("/failure_code", serde_json::json!("FIXTURE_MODEL_MISMATCH")),
+        ] {
+            let mut broken = valid.clone();
+            *broken.pointer_mut(field).unwrap() = value;
+            write_json_atomic(&path, &broken).unwrap();
+            assert!(
+                matches!(
+                    load_counterexample_record(&path),
+                    Err(RecordError::CounterexampleMismatch(_))
+                ),
+                "accepted invalid field {field}",
+            );
+        }
+    }
+
+    #[test]
+    fn artifact_validation_preserves_existing_directory_and_rejects_invalid_completion() {
+        let dir = TestTempDir::new("failed-artifact-rename");
+        let destination = dir.path().join("completion.json");
+        fs::create_dir(&destination).unwrap();
+        let record = sample_completion("42");
+        assert!(matches!(
+            write_json_atomic(&destination, &record),
+            Err(RecordError::Io { .. })
+        ));
+        assert!(destination.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        assert!(matches!(
+            verify_completion_record(&destination, "Counter", "42", "abc123"),
+            Err(RecordError::Io { .. }),
+        ));
+        assert!(matches!(
+            load_counterexample_record(&destination),
+            Err(RecordError::Io { .. })
+        ));
+        fs::remove_dir(&destination).unwrap();
+        for (schema_version, exit_code) in
+            [(RECORD_SCHEMA_VERSION + 1, 0), (RECORD_SCHEMA_VERSION, 8)]
+        {
+            let invalid = CompletionRecord {
+                schema_version,
+                exit_code,
+                ..record.clone()
+            };
+            write_json_atomic(&destination, &invalid).unwrap();
+            assert!(matches!(
+                verify_completion_record(&destination, "Counter", "42", "abc123"),
+                Err(RecordError::CompletionMismatch(_)),
+            ));
+        }
+    }
+
+    #[test]
     fn validates_artifact_ids_and_verifies_completion_freshness() {
         for bad in ["", ".", "..", "a/b", "a\\b", "bad\0id"] {
             let err = validate_safe_artifact_id("run_id", bad).unwrap_err();

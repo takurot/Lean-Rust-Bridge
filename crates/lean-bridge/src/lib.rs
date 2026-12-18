@@ -514,4 +514,38 @@ pub fn step(s: State) -> State { s }
             assert_eq!(err.exit_code(), ExitCode::ConfigOrSyntaxError);
         }
     }
+    #[test]
+    fn cli_error_keeps_config_diagnostics_in_the_requested_format() {
+        let temp = lean_bridge_runtime::test_support::TestTempDir::new("cli-config-error");
+        let config = temp.path().join("missing.toml");
+        let config = config.to_str().unwrap();
+        for (command, args) in [
+            ("verify", vec![]),
+            ("replay", vec!["case.json"]),
+            ("spec-guard", vec!["--base-ref", "HEAD"]),
+        ] {
+            for format in ["human", "json"] {
+                let mut invocation = vec![
+                    "lean-bridge",
+                    command,
+                    "--config",
+                    config,
+                    "--format",
+                    format,
+                ];
+                invocation.extend_from_slice(&args);
+                let error = run_cli(invocation).unwrap_err();
+                assert_eq!(error.exit_code(), ExitCode::ConfigOrSyntaxError);
+                let message = error.to_string();
+                if format == "json" {
+                    let report: serde_json::Value = serde_json::from_str(&message)
+                        .unwrap_or_else(|e| panic!("{command}: {message}: {e}"));
+                    assert_eq!(report["exit_code"], 4);
+                    assert_eq!(report["failed_stage"], "config");
+                } else {
+                    assert!(message.contains("missing.toml"), "{command}: {message}");
+                }
+            }
+        }
+    }
 }

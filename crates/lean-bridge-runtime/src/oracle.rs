@@ -913,6 +913,141 @@ exit 0
     }
 
     #[test]
+    fn response_metadata_errors_are_fatal_for_each_operation() {
+        let hello = serde_json::json!({
+            "v": 1, "id": 0, "ok": true, "target": "Counter", "ir_digest": "phase0-counter-v1"
+        });
+        let spawn = |handshake: &serde_json::Value, reply: Option<&serde_json::Value>| {
+            let mut cfg = OracleConfig::new("sh", "Counter", "phase0-counter-v1");
+            let mut script = format!("read -r _\nprintf '%s\\n' '{handshake}'\n");
+            if let Some(reply) = reply {
+                script.push_str(&format!("read -r _\nprintf '%s\\n' '{reply}'\n"));
+            }
+            cfg.args = vec!["-c".into(), script];
+            OracleClient::spawn(cfg)
+        };
+        for (field, value, expected) in [
+            (
+                "v",
+                serde_json::json!(2),
+                OracleError::VersionMismatch { actual: 2 },
+            ),
+            (
+                "id",
+                serde_json::json!(7),
+                OracleError::IdMismatch {
+                    expected: 0,
+                    actual: 7,
+                },
+            ),
+            (
+                "target",
+                serde_json::json!("Other"),
+                OracleError::Handshake {
+                    reason: String::new(),
+                },
+            ),
+            (
+                "ir_digest",
+                serde_json::json!("wrong-digest"),
+                OracleError::Handshake {
+                    reason: String::new(),
+                },
+            ),
+        ] {
+            let mut invalid = hello.clone();
+            invalid[field] = value;
+            let error = spawn(&invalid, None).err().expect("invalid handshake");
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected),
+                "{error}"
+            );
+        }
+
+        let state = DummyState { count: "0".into() };
+        let mut client = spawn(
+            &hello,
+            Some(&serde_json::json!({"v":2,"id":1,"valid":true})),
+        )
+        .unwrap();
+        assert!(matches!(
+            client.validate(&state),
+            Err(OracleError::VersionMismatch { actual: 2 })
+        ));
+        assert!(client.child_pid().is_none());
+
+        let event = WireUnitEnum { tag: "Inc".into() };
+        let actual: WireResult<DummyState, WireUnitEnum> =
+            WireResult::Ok(DummyState { count: "1".into() });
+        for (field, value, expected) in [
+            (
+                "v",
+                serde_json::json!(2),
+                OracleError::VersionMismatch { actual: 2 },
+            ),
+            (
+                "id",
+                serde_json::json!(7),
+                OracleError::IdMismatch {
+                    expected: 1,
+                    actual: 7,
+                },
+            ),
+            (
+                "expectedPost",
+                serde_json::json!(false),
+                OracleError::ExpectedModelInconsistency {
+                    expected_valid: true,
+                    expected_post: false,
+                },
+            ),
+        ] {
+            let mut response = serde_json::json!({
+                "v": 1, "id": 1, "valid": true, "expected": actual,
+                "expectedValid": true, "expectedPost": true, "actualValid": true, "post": true
+            });
+            response[field] = value;
+            let mut client = spawn(&hello, Some(&response)).unwrap();
+            let error = client.check(&state, &event, &actual).unwrap_err();
+            assert_eq!(
+                std::mem::discriminant(&error),
+                std::mem::discriminant(&expected),
+                "{error}"
+            );
+            assert!(client.child_pid().is_none());
+        }
+    }
+
+    #[test]
+    fn stream_framing_accepts_crlf_and_final_line_and_rejects_oversize() {
+        let (tx, rx) = mpsc::channel();
+        read_stdout_lines(&b"first\r\nlast"[..], 6, tx);
+        assert_eq!(rx.recv().unwrap().unwrap().as_deref(), Some("first"));
+        assert_eq!(rx.recv().unwrap().unwrap().as_deref(), Some("last"));
+        assert!(rx.recv().unwrap().unwrap().is_none());
+
+        let (tx, rx) = mpsc::channel();
+        read_stdout_lines(&b"123456789"[..], 4, tx);
+        assert!(matches!(
+            rx.recv().unwrap(),
+            Err(OracleError::LineTooLong { limit: 4 })
+        ));
+        assert!(rx.recv().is_err());
+    }
+
+    #[test]
+    fn stderr_diagnostics_are_capped_even_after_a_full_read() {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let noise = vec![b'x'; MAX_STDERR_BYTES + 4096];
+        drain_stderr(noise.as_slice(), Arc::clone(&buffer));
+        assert_eq!(
+            buffer.lock().unwrap().as_slice(),
+            &noise[..MAX_STDERR_BYTES]
+        );
+    }
+
+    #[test]
     fn exit_code_numeric_values_match_spec() {
         assert_eq!(ExitCode::Success.as_i32(), 0);
         assert_eq!(ExitCode::Drift.as_i32(), 1);

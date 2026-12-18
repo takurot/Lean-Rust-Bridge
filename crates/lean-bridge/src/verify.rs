@@ -3633,6 +3633,123 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
     }
 
     #[test]
+    fn verifies_cargo_executable_metadata_and_preserves_diagnostics() {
+        let root = TestTempDir::new("cargo-output");
+        let manifest = root.path().join("Cargo.toml");
+        let executable = root.path().join("conformance");
+        let mut lines = [
+            serde_json::json!({"reason": "compiler-artifact"}),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "conformance", "kind": ["bin"]},
+                "executable": root.path().join("wrong-kind")
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "conformance", "kind": ["test"]},
+                "manifest_path": root.path().join("other/Cargo.toml"),
+                "executable": root.path().join("wrong-package")
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "conformance", "kind": ["test"]},
+                "manifest_path": manifest
+            }),
+            serde_json::json!({
+                "reason": "compiler-artifact",
+                "target": {"name": "conformance", "kind": ["test"]},
+                "executable": executable
+            }),
+        ]
+        .map(|line| line.to_string())
+        .join("\n");
+        lines.push_str("\ncompilation finished");
+        assert_eq!(
+            extract_test_executable(&lines, &manifest, "conformance").unwrap(),
+            executable
+        );
+
+        let silent = ok_capture(" \n", "");
+        assert_eq!(
+            extract_test_failure_detail(&silent),
+            "no diagnostic output from test binary"
+        );
+        let prefix = "a".repeat(1023);
+        assert_eq!(
+            compact_stderr(&format!("  {prefix}é  ")),
+            format!("{prefix}...")
+        );
+        assert_eq!(drain_capped(std::io::Cursor::new(b"123456"), 3), "123");
+        assert_eq!(drain_capped(std::io::Cursor::new(b"123456"), 0), "");
+
+        let lock = root.path().join("Cargo.lock");
+        fs::write(
+            &lock,
+            r#"
+[[package]]
+name = "proptest"
+source = "registry+https://example.invalid"
+version = "1.2.3"
+[[package]]
+name = "unrelated"
+version = "9.9.9"
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_cargo_lock_package_version(&lock, "proptest").as_deref(),
+            Some("1.2.3")
+        );
+        assert_eq!(extract_cargo_lock_package_version(&lock, "missing"), None);
+    }
+
+    #[test]
+    fn fails_closed_when_audit_build_or_test_process_cannot_complete() {
+        let (_temp, config_path, _) = setup_synced_counter_project("verify-process-errors");
+        let opts = VerifyOptions {
+            config_path,
+            format: VerifyFormat::Json,
+            seed_override: None,
+        };
+        for status_code in [None, Some(0)] {
+            let mut runner = MockRunner::healthy(true);
+            runner.lake_build.status_code = status_code;
+            runner.lake_build.timed_out = status_code.is_some();
+            let out = run_verify_with_runner(&opts, &runner);
+            assert_eq!(out.exit_code, ExitCode::RuntimeOrIpcError);
+            assert_eq!(out.report.failed_stage.as_deref(), Some("audit"));
+
+            let mut runner = MockRunner::healthy(false);
+            runner.cargo_build.status_code = status_code;
+            runner.cargo_build.timed_out = status_code.is_some();
+            let out = run_verify_with_runner(&opts, &runner);
+            assert_eq!(out.exit_code, ExitCode::RuntimeOrIpcError);
+            assert_eq!(out.report.failed_stage.as_deref(), Some("rust_build"));
+
+            let runner = MockRunner::healthy(true);
+            *runner.run_action.borrow_mut() = Some(Box::new(move |_, _| CommandCaptureResult {
+                status_code,
+                timed_out: status_code.is_some(),
+                spawn_error: None,
+                stdout: String::new(),
+                stderr: String::new(),
+            }));
+            let out = run_verify_with_runner(&opts, &runner);
+            assert_eq!(out.exit_code, ExitCode::RuntimeOrIpcError);
+            assert_eq!(
+                out.report.diagnostics[0].code,
+                "CONFORMANCE_ABNORMAL_TERMINATION"
+            );
+        }
+
+        let mut runner = MockRunner::healthy(false);
+        runner.cargo_build.spawn_error = Some("cargo missing".to_owned());
+        let out = run_verify_with_runner(&opts, &runner);
+        assert_eq!(out.exit_code, ExitCode::RuntimeOrIpcError);
+        assert_eq!(out.report.failed_stage.as_deref(), Some("rust_build"));
+    }
+
+    #[test]
     fn verify_covers_exhaustive_and_auto_modes_and_contradictions() {
         use lean_bridge_runtime::coverage::{
             CoverageDimension, CoverageReport, DomainScope, ExecutionMode,
@@ -3692,56 +3809,129 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
         };
 
         // 1. Healthy exhaustive run -> Exit 0
-        let d_ok = ir_digest.clone();
         let cov_ok = make_cov(
             RuntimeVerificationMode::Exhaustive,
             ExecutionMode::Exhaustive,
             None,
         );
-        *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
-            let rid = &envs["LEAN_BRIDGE_RUN_ID"];
-            let rec = CompletionRecord {
-                schema_version: RECORD_SCHEMA_VERSION,
-                target_id: "Counter".to_owned(),
-                run_id: rid.clone(),
-                ir_digest: d_ok.clone(),
-                exit_code: 0,
-                passed: true,
-                fixture_cases_executed: 1,
-                random_valid_cases_executed: 0,
-                random_rejected_cases: 0,
-                exhaustive_valid_cases_executed: 8,
-                exhaustive_rejected_cases: 0,
-                event_counts: BTreeMap::from([("Inc".to_owned(), 4), ("Dec".to_owned(), 4)]),
-                result_counts: ResultCounts {
-                    ok: 6,
-                    err: 2,
-                    panic: 0,
+        let exhaustive_run = |change: fn(&mut CompletionRecord), format| {
+            let d_ok = ir_digest.clone();
+            let cov_ok = cov_ok.clone();
+            *runner.run_action.borrow_mut() = Some(Box::new(move |art_dir, envs| {
+                let rid = &envs["LEAN_BRIDGE_RUN_ID"];
+                let mut rec = CompletionRecord {
+                    schema_version: RECORD_SCHEMA_VERSION,
+                    target_id: "Counter".to_owned(),
+                    run_id: rid.clone(),
+                    ir_digest: d_ok.clone(),
+                    exit_code: 0,
+                    passed: true,
+                    fixture_cases_executed: 1,
+                    random_valid_cases_executed: 0,
+                    random_rejected_cases: 0,
+                    exhaustive_valid_cases_executed: 8,
+                    exhaustive_rejected_cases: 0,
+                    event_counts: BTreeMap::from([("Inc".to_owned(), 4), ("Dec".to_owned(), 4)]),
+                    result_counts: ResultCounts {
+                        ok: 6,
+                        err: 2,
+                        panic: 0,
+                    },
+                    duration_ms: 12,
+                    seed: 42,
+                    rng_algorithm: "ChaCha".to_owned(),
+                    failure_code: None,
+                    case_file: None,
+                    coverage: Some(cov_ok.clone()),
+                };
+                change(&mut rec);
+                write_json_atomic(&completion_json_path(art_dir, rid).unwrap(), &rec).unwrap();
+                ok_capture("test lean_bridge_conformance ... ok\n", "")
+            }));
+            run_verify_with_runner(
+                &VerifyOptions {
+                    config_path: cfg_path.clone(),
+                    format,
+                    seed_override: None,
                 },
-                duration_ms: 12,
-                seed: 42,
-                rng_algorithm: "ChaCha".to_owned(),
-                failure_code: None,
-                case_file: None,
-                coverage: Some(cov_ok.clone()),
-            };
-            write_json_atomic(&completion_json_path(art_dir, rid).unwrap(), &rec).unwrap();
-            ok_capture("test lean_bridge_conformance ... ok\n", "")
-        }));
-        let out_ok = run_verify_with_runner(
-            &VerifyOptions {
-                config_path: cfg_path.clone(),
-                format: VerifyFormat::Human,
-                seed_override: None,
-            },
-            &runner,
-        );
+                &runner,
+            )
+        };
+        let out_ok = exhaustive_run(|_| {}, VerifyFormat::Human);
         assert_eq!(out_ok.exit_code, ExitCode::Success, "{}", out_ok.stdout);
         assert!(out_ok.stdout.contains(
             "Coverage: mode=exhaustive (requested=exhaustive), exhaustive_within_domain=true"
         ));
         assert!(out_ok.stdout.contains("transitions=8/8 (100.00%)"));
         assert!(out_ok.stdout.contains("Scope: test disclaimer"));
+
+        type Change = fn(&mut CompletionRecord);
+        let cases: &[(&str, ExitCode, &str, Change)] = &[
+            (
+                "unexpected failure code",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| r.failure_code = Some(HarnessFailureCode::RustPanic),
+            ),
+            (
+                "unexpected counterexample",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| r.case_file = Some("case.json".to_owned()),
+            ),
+            (
+                "wrong execution mode",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| {
+                    r.coverage.as_mut().unwrap().domain_scope.effective_mode = ExecutionMode::Random
+                },
+            ),
+            (
+                "exhaustive coverage claims an incomplete domain",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| {
+                    r.coverage
+                        .as_mut()
+                        .unwrap()
+                        .domain_scope
+                        .exhaustive_within_configured_domain = false
+                },
+            ),
+            (
+                "too many inputs scanned",
+                ExitCode::RuntimeOrIpcError,
+                "COMPLETION_CONTRADICTION",
+                |r| r.exhaustive_valid_cases_executed = 9,
+            ),
+            (
+                "no fixtures",
+                ExitCode::InsufficientCases,
+                "INSUFFICIENT_CASES",
+                |r| r.fixture_cases_executed = 0,
+            ),
+            (
+                "all inputs rejected",
+                ExitCode::InsufficientCases,
+                "INSUFFICIENT_CASES",
+                |r| {
+                    r.exhaustive_valid_cases_executed = 0;
+                    r.exhaustive_rejected_cases = 8;
+                },
+            ),
+            (
+                "domain only partly scanned",
+                ExitCode::InsufficientCases,
+                "INSUFFICIENT_CASES",
+                |r| r.exhaustive_valid_cases_executed = 7,
+            ),
+        ];
+        for &(scenario, code, diagnostic, change) in cases {
+            let out = exhaustive_run(change, VerifyFormat::Json);
+            assert_eq!(out.exit_code, code, "{scenario}");
+            assert_eq!(out.report.diagnostics[0].code, diagnostic, "{scenario}");
+        }
 
         // 2. Contradiction in exhaustive mode: random_valid > 0 -> Exit 6
         let d_bad = ir_digest.clone();
