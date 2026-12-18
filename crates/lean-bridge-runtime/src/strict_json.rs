@@ -49,6 +49,26 @@ pub fn parse_strict<T: DeserializeOwned>(input: &str) -> Result<T, StrictJsonErr
     serde_json::from_str::<T>(input).map_err(|e| StrictJsonError::Schema(e.to_string()))
 }
 
+/// Decodes a named wire record using only the JSON object representation.
+pub struct ObjectOnlyDeserializer<D>(pub D);
+
+impl<'de, D: Deserializer<'de>> Deserializer<'de> for ObjectOnlyDeserializer<D> {
+    type Error = D::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0.deserialize_map(visitor)
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
 macro_rules! define_decimal_serde_mod {
     ($mod_name:ident, $ty:ty, $parse_fn:ident, $ty_name:literal) => {
         /// Serde helper (`#[serde(with = "...")]`) enforcing canonical decimal string encoding.

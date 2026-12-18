@@ -772,13 +772,22 @@ fn render_wire_codecs(
     event_ty: &str,
     error_ty: &str,
 ) {
+    let strict_records = ordered_types.iter().any(|ty| {
+        ty.type_refs().any(|ty_ref| match ty_ref {
+            IrTypeRef::Primitive(primitive) => primitive.signed_bounds().is_some(),
+            IrTypeRef::Model(_) => false,
+            IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_) => true,
+        }) || matches!(&ty.kind, IrTypeKind::Enum { variants } if variants.iter().any(|variant| {
+            variant.fields.is_some() || (ty.name == event_ty && variant.has_payload())
+        }))
+    });
     for &ty in ordered_types {
         match &ty.kind {
             IrTypeKind::Struct { fields } => {
-                render_struct_wire_type(out, ty, fields, crate_mod_prefix)
+                render_struct_wire_type(out, ty, fields, crate_mod_prefix, strict_records);
             }
             IrTypeKind::Enum { variants } => {
-                render_enum_wire_type(out, ty, variants, crate_mod_prefix)
+                render_enum_wire_type(out, ty, variants, crate_mod_prefix, strict_records);
             }
         }
     }
@@ -919,9 +928,17 @@ fn render_decimal_serde_mod(prim: IrPrimitive) -> Option<&'static str> {
     }
 }
 
-fn render_wire_record(out: &mut String, wire_name: &str, fields: &[crate::ir::IrStructField]) {
+fn render_wire_record(
+    out: &mut String,
+    wire_name: &str,
+    fields: &[crate::ir::IrStructField],
+    strict_records: bool,
+) {
     out.push_str("#[derive(::serde::Serialize, ::serde::Deserialize)]\n");
     out.push_str("#[serde(deny_unknown_fields)]\n");
+    if strict_records {
+        out.push_str("#[serde(remote = \"Self\")]\n");
+    }
     let _ = writeln!(out, "struct {wire_name} {{");
     for field in fields {
         if let IrTypeRef::Primitive(prim) = field.ty {
@@ -937,6 +954,21 @@ fn render_wire_record(out: &mut String, wire_name: &str, fields: &[crate::ir::Ir
         );
     }
     out.push_str("}\n");
+    if strict_records {
+        let _ = writeln!(
+            out,
+            r#"impl ::serde::Serialize for {wire_name} {{
+    fn serialize<S: ::serde::Serializer>(&self, serializer: S) -> ::std::result::Result<S::Ok, S::Error> {{
+        Self::serialize(self, serializer)
+    }}
+}}
+impl<'de> ::serde::Deserialize<'de> for {wire_name} {{
+    fn deserialize<D: ::serde::Deserializer<'de>>(deserializer: D) -> ::std::result::Result<Self, D::Error> {{
+        Self::deserialize(::lean_bridge_runtime::strict_json::ObjectOnlyDeserializer(deserializer))
+    }}
+}}"#
+        );
+    }
 
     let _ = writeln!(
         out,
@@ -963,11 +995,12 @@ fn render_struct_wire_type(
     ty: &IrTypeDef,
     fields: &[crate::ir::IrStructField],
     crate_mod_prefix: &str,
+    strict_records: bool,
 ) {
     let wire_name = format!("__LbWire_{}", ty.name);
     let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
 
-    render_wire_record(out, &wire_name, fields);
+    render_wire_record(out, &wire_name, fields, strict_records);
 
     // encode helper
     let _ = writeln!(
@@ -1029,13 +1062,19 @@ fn render_enum_wire_type(
     ty: &IrTypeDef,
     variants: &[crate::ir::IrEnumVariant],
     crate_mod_prefix: &str,
+    strict_records: bool,
 ) {
     let wire_name = format!("__LbWire_{}", ty.name);
     let domain_path = format!("{crate_mod_prefix}::{}", ty.name);
 
     for (idx, variant) in variants.iter().enumerate() {
         if let Some(fields) = &variant.fields {
-            render_wire_record(out, &format!("{wire_name}_V{idx}"), fields.fields());
+            render_wire_record(
+                out,
+                &format!("{wire_name}_V{idx}"),
+                fields.fields(),
+                strict_records,
+            );
         }
     }
 

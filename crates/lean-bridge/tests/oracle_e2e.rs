@@ -1039,6 +1039,36 @@ serde = {{ version = "1", features = ["derive"] }}
         assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
         assert!(stderr.contains("oracle protocol error"), "{stderr}");
     }
+
+    let mut positional_record = fixture_max.clone();
+    positional_record["nested"]["value"]["value"] = serde_json::json!(["-1"]);
+    let request = serde_json::json!({
+        "v": 1, "id": 1, "op": "validate", "state": positional_record
+    });
+    let (code, stdout, stderr) = run_raw_oracle(&oracle_bin, &format!("{handshake}\n{request}\n"));
+    assert_eq!(code, Some(1), "{request}: {stdout}\n{stderr}");
+
+    let malformed = serde_json::json!({
+        "name": "positional_nested_record", "state": positional_record,
+        "event": {"tag": "Stay"}, "expected": {"ok": positional_record}
+    });
+    fs::write(
+        tmp.path().join("lean-bridge/cases.jsonl"),
+        format!("{malformed}\n{reject}\n"),
+    )
+    .unwrap();
+    let rejected = Command::new(bin)
+        .args(["verify", "--format", "json", "--config"])
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        rejected.status.code(),
+        Some(4),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&rejected.stdout),
+        String::from_utf8_lossy(&rejected.stderr),
+    );
 }
 
 #[test]
