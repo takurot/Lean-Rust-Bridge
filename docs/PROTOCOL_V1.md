@@ -124,6 +124,8 @@ If all four pass, the transition conforms (`ConformanceComparison::Match`).
 |---|---|---|
 | `bool` | `true` / `false` | JSON boolean only |
 | `u8`, `u16`, `u32`, `u64` | `"0"`, `"1"`, `"18446744073709551615"` | Canonical base-10 ASCII string matching `0` or `[1-9][0-9]*`; no leading zeros (`"01"`), no sign (`"+1"`, `"-1"`), no whitespace/underscores, no JSON numbers (prevents IEEE-754 `2^53` precision loss) |
+| Bounded `Vec<T>` | JSON array | Each element uses its own codec. Reject more than the configured number of elements. |
+| Bounded `String` | JSON string | Count UTF-8 bytes after decoding escapes. Reject invalid UTF-8 and sizes above the configured maximum. |
 | Struct | `{"fieldA":...,"fieldB":...}` | Exact fields only, no duplicates, deterministic key order (`BTreeMap`) in `CanonicalValue` |
 | Unit enum | `{"tag":"Variant"}` | `value` key MUST be omitted (`"value": null` MUST be rejected) |
 | Payload enum | `{"tag":"Variant","value":<Payload>}` | Payload under `"value"`, exact keys `["tag","value"]` |

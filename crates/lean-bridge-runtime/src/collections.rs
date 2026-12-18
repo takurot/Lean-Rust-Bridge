@@ -1,4 +1,5 @@
 use crate::value::{CanonicalValue, ToCanonicalValue};
+use proptest::strategy::{BoxedStrategy, Just, Strategy};
 use serde::de::{Error as _, SeqAccess, Visitor};
 use serde::ser::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -85,10 +86,86 @@ impl<const MAX: usize> ToCanonicalValue for WireString<MAX> {
     }
 }
 
+/// Generates arrays including boundary lengths, with normal proptest element and length shrinking.
+pub fn vec_strategy<T: fmt::Debug + 'static>(
+    items: BoxedStrategy<T>,
+    max_len: usize,
+) -> BoxedStrategy<Vec<T>> {
+    let mut lengths = vec![0, max_len];
+    if max_len > 1 {
+        lengths.push(1);
+    }
+    let mut cases = vec![(
+        4,
+        proptest::collection::vec(items.clone(), 0..=max_len).boxed(),
+    )];
+    cases.extend(
+        lengths
+            .into_iter()
+            .map(|len| (1, proptest::collection::vec(items.clone(), len).boxed())),
+    );
+    proptest::strategy::Union::new_weighted(cases).boxed()
+}
+
+/// Generates Unicode strings and biases cases toward exact UTF-8 byte boundaries.
+pub fn string_strategy(max_bytes: usize) -> BoxedStrategy<String> {
+    if max_bytes == 0 {
+        return Just(String::new()).boxed();
+    }
+    let arbitrary = proptest::collection::vec(proptest::char::any(), 0..=max_bytes)
+        .prop_map(move |chars| {
+            let mut string = String::new();
+            for ch in chars {
+                if string.len() + ch.len_utf8() > max_bytes {
+                    break;
+                }
+                string.push(ch);
+            }
+            string
+        })
+        .boxed();
+    let boundaries = proptest::sample::select(vec![0, 1, max_bytes])
+        .prop_map(|len| "a".repeat(len))
+        .boxed();
+    proptest::strategy::Union::new_weighted(vec![(4, arbitrary), (1, boundaries)]).boxed()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::strict_json::parse_strict;
+
+    #[test]
+    fn generated_collections_cover_boundaries_and_arrays_shrink() {
+        use proptest::test_runner::{TestCaseError, TestError, TestRunner};
+        let vectors = vec_strategy(proptest::bool::ANY.boxed(), 8);
+        let strings = string_strategy(8);
+        let mut runner = TestRunner::deterministic();
+        let mut vector_lengths = std::collections::BTreeSet::new();
+        let mut string_lengths = std::collections::BTreeSet::new();
+        for _ in 0..256 {
+            use proptest::strategy::ValueTree;
+            vector_lengths.insert(vectors.new_tree(&mut runner).unwrap().current().len());
+            string_lengths.insert(strings.new_tree(&mut runner).unwrap().current().len());
+        }
+        for len in [0, 1, 8] {
+            assert!(vector_lengths.contains(&len), "vector boundary {len}");
+            assert!(string_lengths.contains(&len), "string boundary {len}");
+        }
+
+        let shrinkable = vec_strategy(proptest::bool::ANY.boxed(), 8);
+        let result = runner.run(&shrinkable, |values| {
+            if values.len() >= 2 {
+                Err(TestCaseError::fail("at least two elements"))
+            } else {
+                Ok(())
+            }
+        });
+        let Err(TestError::Fail(_, shrunk)) = result else {
+            panic!("expected a reproducible failure");
+        };
+        assert_eq!(shrunk.len(), 2);
+    }
 
     #[test]
     fn strict_collection_codecs_reject_oversize_and_malformed_values() {

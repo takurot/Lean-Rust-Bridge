@@ -236,6 +236,14 @@ pub fn extract_from_str(
     source: &str,
     ctx: &ExtractContext,
 ) -> Result<ExtractedTarget, ExtractError> {
+    extract_from_str_with_lengths(source, ctx, &BTreeMap::new())
+}
+
+fn extract_from_str_with_lengths(
+    source: &str,
+    ctx: &ExtractContext,
+    max_lengths: &BTreeMap<String, u32>,
+) -> Result<ExtractedTarget, ExtractError> {
     let norm_path = validate_extract_context(ctx)?;
 
     let file = syn::parse_file(source).map_err(|e| {
@@ -481,7 +489,7 @@ pub fn extract_from_str(
 
     let transition =
         ir_transition.expect("validated transition must exist when diagnostics are empty");
-    let ir = IrDocument {
+    let mut ir = IrDocument {
         ir_version: IR_SCHEMA_VERSION,
         target_id: ctx.target_id.clone(),
         crate_name: ctx.crate_name.clone(),
@@ -491,6 +499,7 @@ pub fn extract_from_str(
         types: ir_types,
         transition,
     };
+    configure_collection_lengths(&mut ir, max_lengths)?;
     let ir_digest = ir.sha256_hex();
 
     Ok(ExtractedTarget {
@@ -498,6 +507,179 @@ pub fn extract_from_str(
         ir_digest,
         spans,
     })
+}
+
+fn configure_collection_lengths(
+    ir: &mut IrDocument,
+    configured: &BTreeMap<String, u32>,
+) -> Result<(), ExtractError> {
+    let mut unused = configured.clone();
+    let mut missing = Vec::new();
+    for ty in &mut ir.types {
+        match &mut ty.kind {
+            IrTypeKind::Struct { fields } => {
+                for field in fields {
+                    set_collection_length(
+                        &mut field.ty,
+                        &format!("{}.{}", ty.name, field.name),
+                        &mut unused,
+                        &mut missing,
+                    );
+                }
+            }
+            IrTypeKind::Enum { variants } => {
+                for variant in variants {
+                    let key = format!("{}::{}", ty.name, variant.name);
+                    if let Some(payload) = &mut variant.payload {
+                        set_collection_length(payload, &key, &mut unused, &mut missing);
+                    }
+                    if let Some(fields) = &mut variant.fields {
+                        let fields = match fields {
+                            IrVariantFields::Tuple(fields) | IrVariantFields::Named(fields) => {
+                                fields
+                            }
+                        };
+                        for field in fields {
+                            set_collection_length(
+                                &mut field.ty,
+                                &format!("{key}.{}", field.name),
+                                &mut unused,
+                                &mut missing,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut diagnostics = Vec::new();
+    for key in missing {
+        diagnostics.push(make_diag(
+            &ir.source_rel_path,
+            None,
+            "MISSING_COLLECTION_LENGTH",
+            format!("collection at '{key}' needs a length limit"),
+            "add the quoted declaration path to `[generation.max_lengths]`",
+        ));
+    }
+    for key in unused.keys() {
+        diagnostics.push(make_diag(
+            &ir.source_rel_path,
+            None,
+            "UNUSED_COLLECTION_LENGTH",
+            format!("length limit at '{key}' does not refer to a collection"),
+            "correct or remove the length limit in `[generation.max_lengths]`",
+        ));
+    }
+    if !diagnostics.is_empty() {
+        return Err(ExtractError { diagnostics });
+    }
+    if configured.is_empty() {
+        return Ok(());
+    }
+
+    let types = ir.types.iter().map(|ty| (ty.name.as_str(), ty)).collect();
+    let mut sizes = BTreeMap::new();
+    let mut model_size =
+        |name: &str| collection_wire_size(&IrTypeRef::Model(name.to_owned()), &types, &mut sizes);
+    let state = model_size(&ir.transition.state_type);
+    let event = model_size(&ir.transition.event_type);
+    let error = model_size(&ir.transition.error_type);
+    // Eval may carry input state, event, and an actual result in the same frame.
+    // 256 bytes covers envelope keys, request ID, result wrapper, and line ending.
+    if state
+        .saturating_add(event)
+        .saturating_add(state.max(error))
+        .saturating_add(256)
+        > lean_bridge_runtime::protocol::MAX_LINE_BYTES
+    {
+        return Err(err_single(make_diag(
+            &ir.source_rel_path,
+            None,
+            "COLLECTION_FRAME_LIMIT",
+            "configured collections can exceed the JSON Lines IPC frame limit",
+            "reduce collection limits to fit the largest encoded input and output",
+        )));
+    }
+    Ok(())
+}
+
+fn set_collection_length(
+    ty: &mut IrTypeRef,
+    path: &str,
+    unused: &mut BTreeMap<String, u32>,
+    missing: &mut Vec<String>,
+) {
+    let limit = match ty {
+        IrTypeRef::String(max) => max,
+        IrTypeRef::Vec { max_len, element } => {
+            set_collection_length(element, &format!("{path}.item"), unused, missing);
+            max_len
+        }
+        IrTypeRef::Option(inner) => {
+            set_collection_length(inner, &format!("{path}.some"), unused, missing);
+            return;
+        }
+        IrTypeRef::Primitive(_) | IrTypeRef::Model(_) => return,
+    };
+    match unused.remove(path) {
+        Some(max) => *limit = max,
+        None => missing.push(path.to_owned()),
+    }
+}
+
+fn collection_wire_size<'a>(
+    ty: &IrTypeRef,
+    types: &BTreeMap<&'a str, &'a IrTypeDef>,
+    sizes: &mut BTreeMap<&'a str, usize>,
+) -> usize {
+    fn record_size<'a>(
+        fields: &[IrStructField],
+        types: &BTreeMap<&'a str, &'a IrTypeDef>,
+        sizes: &mut BTreeMap<&'a str, usize>,
+    ) -> usize {
+        fields.iter().fold(2, |size: usize, field| {
+            size.saturating_add(field.name.len() + 4)
+                .saturating_add(collection_wire_size(&field.ty, types, sizes))
+        })
+    }
+
+    match ty {
+        IrTypeRef::Primitive(_) => 22,
+        IrTypeRef::String(max) => (*max as usize).saturating_mul(6).saturating_add(2),
+        IrTypeRef::Vec { max_len, element } => (collection_wire_size(element, types, sizes)
+            .saturating_add(1))
+        .saturating_mul(*max_len as usize)
+        .saturating_add(2),
+        IrTypeRef::Option(inner) => collection_wire_size(inner, types, sizes).saturating_add(24),
+        IrTypeRef::Model(name) => {
+            if let Some(size) = sizes.get(name.as_str()) {
+                return *size;
+            }
+            let model = types[name.as_str()];
+            let size = match &model.kind {
+                IrTypeKind::Struct { fields } => record_size(fields, types, sizes),
+                IrTypeKind::Enum { variants } => variants
+                    .iter()
+                    .map(|variant| {
+                        let payload = if let Some(fields) = &variant.fields {
+                            record_size(fields.fields(), types, sizes)
+                        } else {
+                            variant
+                                .payload
+                                .as_ref()
+                                .map_or(0, |ty| collection_wire_size(ty, types, sizes))
+                        };
+                        payload.saturating_add(variant.name.len() + 20)
+                    })
+                    .max()
+                    .unwrap_or(0),
+            };
+            sizes.insert(model.name.as_str(), size);
+            size
+        }
+    }
 }
 
 fn strip_trailing_components(full: &Path, rel: &Path) -> Option<PathBuf> {
@@ -523,6 +705,14 @@ fn strip_trailing_components(full: &Path, rel: &Path) -> Option<PathBuf> {
 pub fn extract_from_file(
     source_path: &Path,
     ctx: &ExtractContext,
+) -> Result<ExtractedTarget, ExtractError> {
+    extract_from_file_with_lengths(source_path, ctx, &BTreeMap::new())
+}
+
+pub(crate) fn extract_from_file_with_lengths(
+    source_path: &Path,
+    ctx: &ExtractContext,
+    max_lengths: &BTreeMap<String, u32>,
 ) -> Result<ExtractedTarget, ExtractError> {
     let norm_path = validate_extract_context(ctx)?;
     let meta = fs::symlink_metadata(source_path).map_err(|e| {
@@ -561,7 +751,7 @@ pub fn extract_from_file(
             "verify `target.source` exists and is valid UTF-8",
         ))
     })?;
-    extract_from_str(&source, ctx)
+    extract_from_str_with_lengths(&source, ctx, max_lengths)
 }
 
 /// Validates `[target]` identity/source/module/transition and `[generation.ranges]` against extracted IR.
@@ -1728,31 +1918,46 @@ fn resolve_field_or_payload_type(
         .map(|segment| segment.ident.to_string())
         .collect::<Vec<_>>();
     let segments = segments.iter().map(String::as_str).collect::<Vec<_>>();
-    let unqualified_option = segments == ["Option"] && tp.path.leading_colon.is_none();
-    let qualified_option = matches!(segments.as_slice(), ["std" | "core", "option", "Option"]);
-    if tp.qself.is_none()
-        && (unqualified_option || qualified_option)
-        && tp
+    let collection_or_option = match segments.as_slice() {
+        [name @ ("Option" | "Vec" | "String")] if tp.path.leading_colon.is_none() => {
+            if symbols.shadowed_std.contains(*name) {
+                diags.push(make_diag(
+                    path,
+                    Some(ty.span()),
+                    "SHADOWED_STD_TYPE",
+                    format!(
+                        "standard type `{name}` is shadowed by a local declaration in this file"
+                    ),
+                    "qualify the standard type or rename the local declaration",
+                ));
+                return None;
+            }
+            Some(*name)
+        }
+        ["std" | "core", "option", "Option"] => Some("Option"),
+        ["std", "vec", "Vec"] => Some("Vec"),
+        ["std", "string", "String"] => Some("String"),
+        _ => None,
+    };
+    if let Some(name) = collection_or_option.filter(|_| {
+        tp.qself.is_none()
+            && tp
+                .path
+                .segments
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|segment| matches!(segment.arguments, PathArguments::None))
+    }) {
+        let args = &tp
             .path
             .segments
-            .iter()
-            .rev()
-            .skip(1)
-            .all(|segment| matches!(segment.arguments, PathArguments::None))
-    {
-        if unqualified_option && symbols.shadowed_std.contains("Option") {
-            diags.push(make_diag(
-                path,
-                Some(ty.span()),
-                "SHADOWED_STD_TYPE",
-                "standard type `Option` is shadowed by a local declaration in this file",
-                "refer to `::core::option::Option` or rename the local declaration",
-            ));
-            return None;
-        }
-        let last = tp.path.segments.last().expect("Option path has a segment");
-        if let PathArguments::AngleBracketed(args) = &last.arguments {
-            if args.args.len() == 1 {
+            .last()
+            .expect("type name is present")
+            .arguments;
+        match (name, args) {
+            ("String", PathArguments::None) => return Some(IrTypeRef::String(0)),
+            ("Vec" | "Option", PathArguments::AngleBracketed(args)) if args.args.len() == 1 => {
                 if let Some(GenericArgument::Type(inner)) = args.args.first() {
                     return resolve_field_or_payload_type(
                         path,
@@ -1761,16 +1966,27 @@ fn resolve_field_or_payload_type(
                         symbols,
                         diags,
                     )
-                    .map(|inner| IrTypeRef::Option(Box::new(inner)));
+                    .map(|inner| {
+                        let element = Box::new(inner);
+                        if name == "Vec" {
+                            IrTypeRef::Vec {
+                                max_len: 0,
+                                element,
+                            }
+                        } else {
+                            IrTypeRef::Option(element)
+                        }
+                    });
                 }
             }
+            _ => {}
         }
         diags.push(make_diag(
             path,
             Some(ty.span()),
             "UNSUPPORTED_TYPE",
-            "`Option` requires exactly one supported type argument",
-            "write `Option<T>` with a supported field or payload type",
+            format!("invalid `{name}` generic arguments"),
+            "write `String`, `Vec<T>`, or `Option<T>` with a supported element type",
         ));
         return None;
     }
@@ -1918,12 +2134,12 @@ fn validate_transition_signature(
             ));
             None
         }
-        Some(IrTypeRef::Option(_)) => {
+        Some(IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)) => {
             diags.push(make_diag(
                 path,
                 Some(trans.arg1.span()),
                 "INVALID_ROLE_TYPE",
-                "transition role cannot use `Option` directly",
+                "transition role cannot use a collection or `Option` directly",
                 "pass a registered model as the first parameter",
             ));
             None
@@ -1960,12 +2176,12 @@ fn validate_transition_signature(
             ));
             None
         }
-        Some(IrTypeRef::Option(_)) => {
+        Some(IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)) => {
             diags.push(make_diag(
                 path,
                 Some(trans.arg2.span()),
                 "INVALID_EVENT_TYPE",
-                "transition role cannot use `Option` directly",
+                "transition role cannot use a collection or `Option` directly",
                 "pass a registered enum model as the second parameter",
             ));
             None
@@ -2007,12 +2223,12 @@ fn validate_transition_signature(
             ));
             None
         }
-        Some(IrTypeRef::Option(_)) => {
+        Some(IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)) => {
             diags.push(make_diag(
                 path,
                 Some(err_ty.span()),
                 "INVALID_ROLE_TYPE",
-                "transition role cannot use `Option` directly",
+                "transition role cannot use a collection or `Option` directly",
                 "use a registered model for the error type",
             ));
             None
@@ -2442,6 +2658,39 @@ pub fn step(_state: State, _ev: Event) -> ::core::result::Result<State, Error> {
         let reordered_variants = COUNTER_SRC.replace("Inc,\n    Dec,", "Dec,\n    Inc,");
         let d_var = extract_from_str(&reordered_variants, &counter_ctx()).unwrap();
         assert_ne!(base.ir_digest, d_var.ir_digest);
+    }
+
+    #[test]
+    fn collection_length_paths_are_required_and_fit_the_wire_frame() {
+        let source = COUNTER_SRC.replace("pub count: u8", "pub count: Vec<Option<String>>");
+        let limits = BTreeMap::from([
+            ("State.count".to_owned(), 2),
+            ("State.count.item.some".to_owned(), 4),
+        ]);
+        let extracted = extract_from_str_with_lengths(&source, &counter_ctx(), &limits).unwrap();
+        let payload = serde_json::to_value(&extracted.ir.types[0]).unwrap();
+        assert_eq!(payload["fields"][0]["ty"]["name"]["max_len"], 2);
+        assert_eq!(
+            payload["fields"][0]["ty"]["name"]["element"]["name"]["name"],
+            4
+        );
+        let mut wrong = limits.clone();
+        wrong.remove("State.count.item.some");
+        wrong.insert("State.count.items.some".to_owned(), 4);
+        let err = extract_from_str_with_lengths(&source, &counter_ctx(), &wrong).unwrap_err();
+        assert!(err
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "MISSING_COLLECTION_LENGTH"));
+        assert!(err
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "UNUSED_COLLECTION_LENGTH"));
+
+        let mut too_large = limits;
+        too_large.insert("State.count.item.some".to_owned(), 50_000);
+        let err = extract_from_str_with_lengths(&source, &counter_ctx(), &too_large).unwrap_err();
+        assert_eq!(err.diagnostics[0].code, "COLLECTION_FRAME_LIMIT");
     }
 
     #[test]

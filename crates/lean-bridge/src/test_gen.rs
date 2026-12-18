@@ -350,6 +350,29 @@ fn build_type_domain(
 ) -> (DomainSchema, Option<u128>) {
     match ty_ref {
         IrTypeRef::Primitive(IrPrimitive::Bool) => (DomainSchema::Bool, Some(2)),
+        IrTypeRef::String(max_bytes) => (
+            DomainSchema::BoundedString {
+                max_bytes: *max_bytes,
+            },
+            None,
+        ),
+        IrTypeRef::Vec { max_len, element } => {
+            let (element, _) = build_type_domain(
+                element,
+                None,
+                &format!("{path}.item"),
+                type_map,
+                ranges,
+                unbounded_out,
+            );
+            (
+                DomainSchema::BoundedVec {
+                    max_len: *max_len,
+                    element: Box::new(element),
+                },
+                None,
+            )
+        }
         IrTypeRef::Option(inner) => {
             let (schema, count) = build_type_domain(
                 inner,
@@ -806,6 +829,11 @@ fn render_wire_codecs(
 fn render_wire_field_type(ty_ref: &IrTypeRef) -> String {
     match ty_ref {
         IrTypeRef::Primitive(p) => format!("::std::primitive::{}", p.rust_name()),
+        IrTypeRef::Vec { max_len, element } => format!(
+            "::lean_bridge_runtime::collections::WireVec<{}, {max_len}>",
+            render_nested_wire_field_type(element)
+        ),
+        IrTypeRef::String(max) => format!("::lean_bridge_runtime::collections::WireString<{max}>"),
         IrTypeRef::Option(inner) => format!(
             "::lean_bridge_runtime::strict_json::WireOption<{}>",
             render_nested_wire_field_type(inner)
@@ -824,33 +852,46 @@ fn render_nested_wire_field_type(ty_ref: &IrTypeRef) -> String {
     }
 }
 
-fn render_encode_option(inner: &IrTypeRef, input: &str) -> String {
-    let value = match inner {
-        IrTypeRef::Primitive(IrPrimitive::Bool) => "*__lb_item".to_owned(),
-        IrTypeRef::Primitive(_) => {
-            "::lean_bridge_runtime::strict_json::WireDecimal(*__lb_item)".to_owned()
+fn render_encode_container(ty: &IrTypeRef, input: &str) -> String {
+    match ty {
+        IrTypeRef::String(_) => {
+            format!("::lean_bridge_runtime::collections::WireString(({input}).clone())")
         }
-        IrTypeRef::Model(name) => format!("__lb_encode_{name}(__lb_item)"),
-        IrTypeRef::Option(sub) => render_encode_option(sub, "__lb_item"),
-    };
-    format!("::lean_bridge_runtime::strict_json::WireOption(({input}).as_ref().map(|__lb_item| {value}))")
+        IrTypeRef::Primitive(IrPrimitive::Bool) => format!("*({input})"),
+        IrTypeRef::Primitive(_) => {
+            format!("::lean_bridge_runtime::strict_json::WireDecimal(*({input}))")
+        }
+        IrTypeRef::Model(name) => format!("__lb_encode_{name}({input})"),
+        IrTypeRef::Option(inner) => {
+            let value = render_encode_container(inner, "__lb_item");
+            format!("::lean_bridge_runtime::strict_json::WireOption(({input}).as_ref().map(|__lb_item| {value}))")
+        }
+        IrTypeRef::Vec { element, .. } => {
+            let value = render_encode_container(element, "__lb_item");
+            format!("::lean_bridge_runtime::collections::WireVec(({input}).iter().map(|__lb_item| {value}).collect())")
+        }
+    }
 }
 
-fn render_decode_option(inner: &IrTypeRef, input: &str) -> String {
-    match inner {
-        IrTypeRef::Primitive(IrPrimitive::Bool) => format!("({input}).0"),
-        IrTypeRef::Primitive(_) => format!("({input}).0.as_ref().map(|__lb_item| __lb_item.0)"),
-        IrTypeRef::Model(name) => {
-            format!("({input}).0.as_ref().map(__lb_decode_{name}).transpose()?")
-        }
-        IrTypeRef::Option(sub) if sub.model_name().is_some() => {
-            let value = render_decode_option(sub, "__lb_item");
-            format!("({input}).0.as_ref().map(|__lb_item| -> ::std::result::Result<_, ::std::string::String> {{ ::std::result::Result::Ok({value}) }}).transpose()?")
-        }
-        IrTypeRef::Option(sub) => {
-            let value = render_decode_option(sub, "__lb_item");
-            format!("({input}).0.as_ref().map(|__lb_item| {value})")
-        }
+fn render_decode_container(ty: &IrTypeRef, input: &str) -> String {
+    let (inner, iter, collect, fallible_finish) = match ty {
+        IrTypeRef::String(_) => return format!("({input}).0.clone()"),
+        IrTypeRef::Primitive(IrPrimitive::Bool) => return format!("*({input})"),
+        IrTypeRef::Primitive(_) => return format!("({input}).0"),
+        IrTypeRef::Model(name) => return format!("__lb_decode_{name}({input})?"),
+        IrTypeRef::Option(inner) => (inner, "as_ref()", "", ".transpose()?"),
+        IrTypeRef::Vec { element, .. } => (
+            element,
+            "iter()",
+            ".collect()",
+            ".collect::<::std::result::Result<_, _>>()?",
+        ),
+    };
+    let value = render_decode_container(inner, "__lb_item");
+    if inner.model_name().is_some() {
+        format!("({input}).0.{iter}.map(|__lb_item| -> ::std::result::Result<_, ::std::string::String> {{ ::std::result::Result::Ok({value}) }}){fallible_finish}")
+    } else {
+        format!("({input}).0.{iter}.map(|__lb_item| {value}){collect}")
     }
 }
 
@@ -930,8 +971,8 @@ fn render_struct_wire_type(
             IrTypeRef::Primitive(_) => {
                 let _ = writeln!(out, "        {name}: __lb_v.{name},", name = field.name);
             }
-            IrTypeRef::Option(inner) => {
-                let expr = render_encode_option(inner, &format!("&__lb_v.{}", field.name));
+            ty_ref @ (IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)) => {
+                let expr = render_encode_container(ty_ref, &format!("&__lb_v.{}", field.name));
                 let _ = writeln!(out, "        {}: {expr},", field.name);
             }
             IrTypeRef::Model(dep) => {
@@ -957,8 +998,8 @@ fn render_struct_wire_type(
             IrTypeRef::Primitive(_) => {
                 let _ = writeln!(out, "        {name}: __lb_w.{name},", name = field.name);
             }
-            IrTypeRef::Option(inner) => {
-                let expr = render_decode_option(inner, &format!("&__lb_w.{}", field.name));
+            ty_ref @ (IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)) => {
+                let expr = render_decode_container(ty_ref, &format!("&__lb_w.{}", field.name));
                 let _ = writeln!(out, "        {}: {expr},", field.name);
             }
             IrTypeRef::Model(dep) => {
@@ -1056,7 +1097,12 @@ fn render_enum_wire_type(
                     variant.name
                 );
             }
-            Some(IrTypeRef::Model(_) | IrTypeRef::Option(_)) => {
+            Some(
+                IrTypeRef::Model(_)
+                | IrTypeRef::Option(_)
+                | IrTypeRef::Vec { .. }
+                | IrTypeRef::String(_),
+            ) => {
                 let _ = writeln!(
                     out,
                     "            Self::__LbV{idx}(__lb_p) => ::serde::Serialize::serialize(&::lean_bridge_runtime::protocol::WirePayloadEnum {{ tag: {:?}.to_owned(), value: __lb_p }}, __lb_ser),",
@@ -1182,7 +1228,9 @@ fn render_enum_wire_type(
                     let expr = match &field.ty {
                         IrTypeRef::Primitive(_) => format!("*{binding}"),
                         IrTypeRef::Model(dep) => format!("__lb_encode_{dep}({binding})"),
-                        IrTypeRef::Option(inner) => render_encode_option(inner, binding),
+                        ty_ref @ (IrTypeRef::Option(_)
+                        | IrTypeRef::Vec { .. }
+                        | IrTypeRef::String(_)) => render_encode_container(ty_ref, binding),
                     };
                     format!("{}: {expr}", field.name)
                 })
@@ -1209,8 +1257,10 @@ fn render_enum_wire_type(
                     variant.name
                 );
             }
-            Some(IrTypeRef::Option(inner)) => {
-                let expr = render_encode_option(inner, "__lb_p");
+            Some(
+                ty_ref @ (IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)),
+            ) => {
+                let expr = render_encode_container(ty_ref, "__lb_p");
                 let _ = writeln!(
                     out,
                     "        {domain_path}::{}(__lb_p) => {wire_name}::__LbV{idx}({expr}),",
@@ -1246,8 +1296,10 @@ fn render_enum_wire_type(
                     match &field.ty {
                         IrTypeRef::Primitive(_) => format!("__lb_p.{member}"),
                         IrTypeRef::Model(dep) => format!("__lb_decode_{dep}(&__lb_p.{member})?"),
-                        IrTypeRef::Option(inner) => {
-                            render_decode_option(inner, &format!("&__lb_p.{member}"))
+                        ty_ref @ (IrTypeRef::Option(_)
+                        | IrTypeRef::Vec { .. }
+                        | IrTypeRef::String(_)) => {
+                            render_decode_container(ty_ref, &format!("&__lb_p.{member}"))
                         }
                     }
                 })
@@ -1274,8 +1326,10 @@ fn render_enum_wire_type(
                     variant.name
                 );
             }
-            Some(IrTypeRef::Option(inner)) => {
-                let expr = render_decode_option(inner, "__lb_p");
+            Some(
+                ty_ref @ (IrTypeRef::Option(_) | IrTypeRef::Vec { .. } | IrTypeRef::String(_)),
+            ) => {
+                let expr = render_decode_container(ty_ref, "__lb_p");
                 let _ = writeln!(out, "        {wire_name}::__LbV{idx}(__lb_p) => ::std::result::Result::Ok({domain_path}::{}({expr})),", variant.name);
             }
             Some(IrTypeRef::Model(dep)) => {
@@ -1419,6 +1473,13 @@ fn render_variant_strategy(enum_name: &str, variant: &crate::ir::IrEnumVariant) 
 fn render_type_ref_strategy(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>) -> String {
     match ty_ref {
         IrTypeRef::Primitive(prim) => render_primitive_strategy(*prim, custom_range),
+        IrTypeRef::Vec { max_len, element } => format!(
+            "::lean_bridge_runtime::collections::vec_strategy({}, {max_len})",
+            render_type_ref_strategy(element, None)
+        ),
+        IrTypeRef::String(max) => {
+            format!("::lean_bridge_runtime::collections::string_strategy({max})")
+        }
         IrTypeRef::Option(inner) => format!(
             "::proptest::strategy::Strategy::boxed(::proptest::option::of({}))",
             render_type_ref_strategy(inner, None)
@@ -1653,6 +1714,9 @@ fn render_type_ref_enum_expr(ty_ref: &IrTypeRef, custom_range: Option<RangeSpec>
         IrTypeRef::Primitive(IrPrimitive::Bool) => {
             "::std::boxed::Box::new([false, true].into_iter())".to_owned()
         }
+        IrTypeRef::Vec { .. } | IrTypeRef::String(_) => {
+            "::std::boxed::Box::new(::std::iter::empty())".to_owned()
+        }
         IrTypeRef::Option(inner) => {
             let inner = render_type_ref_enum_expr(inner, None);
             format!("::std::boxed::Box::new(::std::iter::once(::std::option::Option::None).chain({inner}.map(::std::option::Option::Some)))")
@@ -1798,6 +1862,11 @@ fn render_domain_schema_expr(schema: &DomainSchema) -> String {
                 "::lean_bridge_runtime::coverage::DomainSchema::Int {{ min: {min}i64, max: {max}i64, boundaries: ::std::vec![{}] }}",
                 boundaries.join(", ")
             )
+        }
+        DomainSchema::BoundedString { max_bytes } => format!("::lean_bridge_runtime::coverage::DomainSchema::BoundedString {{ max_bytes: {max_bytes} }}"),
+        DomainSchema::BoundedVec { max_len, element } => {
+            let element = render_domain_schema_expr(element);
+            format!("::lean_bridge_runtime::coverage::DomainSchema::BoundedVec {{ max_len: {max_len}, element: ::std::boxed::Box::new({element}) }}")
         }
         DomainSchema::Struct { fields } => {
             let f_exprs: Vec<String> = fields

@@ -157,22 +157,43 @@ pub enum IrTypeRef {
     Primitive(IrPrimitive),
     Model(String),
     Option(Box<IrTypeRef>),
+    Vec {
+        max_len: u32,
+        element: Box<IrTypeRef>,
+    },
+    String(u32),
 }
 
 impl IrTypeRef {
     pub(crate) fn model_name(&self) -> Option<&str> {
         match self {
             Self::Model(name) => Some(name),
-            Self::Option(inner) => inner.model_name(),
-            Self::Primitive(_) => None,
+            Self::Option(inner) | Self::Vec { element: inner, .. } => inner.model_name(),
+            Self::Primitive(_) | Self::String(_) => None,
+        }
+    }
+
+    pub(crate) fn uses_collection(&self) -> bool {
+        match self {
+            Self::Vec { .. } | Self::String(_) => true,
+            Self::Option(inner) => inner.uses_collection(),
+            Self::Primitive(_) | Self::Model(_) => false,
+        }
+    }
+
+    pub(crate) fn uses_option(&self) -> bool {
+        match self {
+            Self::Option(_) => true,
+            Self::Vec { element, .. } => element.uses_option(),
+            Self::Primitive(_) | Self::String(_) | Self::Model(_) => false,
         }
     }
 
     pub(crate) fn uses_signed_integer(&self) -> bool {
         match self {
             Self::Primitive(primitive) => primitive.signed_bounds().is_some(),
-            Self::Option(inner) => inner.uses_signed_integer(),
-            Self::Model(_) => false,
+            Self::Option(inner) | Self::Vec { element: inner, .. } => inner.uses_signed_integer(),
+            Self::Model(_) | Self::String(_) => false,
         }
     }
 }

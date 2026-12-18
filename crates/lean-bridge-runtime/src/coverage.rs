@@ -91,6 +91,13 @@ pub enum DomainSchema {
         max: i64,
         boundaries: Vec<i64>,
     },
+    BoundedString {
+        max_bytes: u32,
+    },
+    BoundedVec {
+        max_len: u32,
+        element: Box<DomainSchema>,
+    },
     Struct {
         fields: Vec<(String, DomainSchema)>,
     },
@@ -106,6 +113,12 @@ fn signed_value(value: &CanonicalValue) -> Option<i64> {
         CanonicalValue::I32(n) => Some(i64::from(*n)),
         CanonicalValue::I64(n) => Some(*n),
         _ => None,
+    }
+}
+
+fn collect_collection_boundary(path: &str, length: usize, max: u32, hits: &mut BTreeSet<String>) {
+    if length <= max as usize && (length <= 1 || length == max as usize) {
+        hits.insert(format!("{path}.length={length}"));
     }
 }
 
@@ -126,6 +139,13 @@ impl DomainSchema {
             (Self::Uint { min, max, .. }, CanonicalValue::U64(n)) => (*min..=*max).contains(n),
             (Self::Int { min, max, .. }, value) => {
                 signed_value(value).is_some_and(|n| (*min..=*max).contains(&n))
+            }
+            (Self::BoundedString { max_bytes }, CanonicalValue::Text(value)) => {
+                value.len() <= *max_bytes as usize
+            }
+            (Self::BoundedVec { max_len, element }, CanonicalValue::Sequence(values)) => {
+                values.len() <= *max_len as usize
+                    && values.iter().all(|value| element.is_in_domain(value))
             }
             (Self::Struct { fields }, CanonicalValue::Struct(map)) => {
                 fields.len() == map.len()
@@ -153,6 +173,9 @@ impl DomainSchema {
             Self::Bool => 2,
             Self::Uint { boundaries, .. } => boundaries.len(),
             Self::Int { boundaries, .. } => boundaries.len(),
+            Self::BoundedString { max_bytes: max } | Self::BoundedVec { max_len: max, .. } => {
+                (*max).min(2) as usize + 1
+            }
             Self::Struct { fields } => fields.iter().map(|(_, s)| s.total_boundary_targets()).sum(),
             Self::Enum { variants } => variants
                 .iter()
@@ -199,6 +222,12 @@ impl DomainSchema {
                 if let Some(n) = signed_value(value).filter(|n| boundaries.contains(n)) {
                     hits.insert(format!("{path}={n}"));
                 }
+            }
+            (Self::BoundedString { max_bytes }, CanonicalValue::Text(value)) => {
+                collect_collection_boundary(path, value.len(), *max_bytes, hits);
+            }
+            (Self::BoundedVec { max_len, .. }, CanonicalValue::Sequence(values)) => {
+                collect_collection_boundary(path, values.len(), *max_len, hits);
             }
             (Self::Struct { fields }, CanonicalValue::Struct(map)) => {
                 for (name, sub) in fields {

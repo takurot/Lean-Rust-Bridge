@@ -127,6 +127,7 @@ pub struct TargetConfig {
 pub struct GenerationConfig {
     pub ranges: BTreeMap<String, RangeSpec>,
     pub state_generator: Option<String>,
+    pub max_lengths: BTreeMap<String, u32>,
 }
 
 /// `[verification]` section of `lean-bridge.toml`.

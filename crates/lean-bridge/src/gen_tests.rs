@@ -3,7 +3,8 @@
 use crate::cargo_meta::{resolve_cargo_lib, CargoMetaError};
 use crate::config::{ConfigError, LoadedConfig};
 use crate::extract::{
-    extract_from_file, validate_config_against_ir, ExtractContext, ExtractError, ExtractedTarget,
+    extract_from_file_with_lengths, validate_config_against_ir, ExtractContext, ExtractError,
+    ExtractedTarget,
 };
 use crate::ir::normalize_source_rel_path;
 use crate::sync_engine::{
@@ -82,7 +83,11 @@ pub(crate) fn run_gen_tests_target(
         module: loaded.config.target.module.clone(),
         source_rel_path: loaded.config.target.source.clone(),
     };
-    let extracted = extract_from_file(&loaded.resolved.target_source, &ctx)?;
+    let extracted = extract_from_file_with_lengths(
+        &loaded.resolved.target_source,
+        &ctx,
+        &loaded.config.generation.max_lengths,
+    )?;
     validate_config_against_ir(loaded, &extracted)?;
     run_gen_tests_loaded(loaded, &extracted, check, known_tests)
 }

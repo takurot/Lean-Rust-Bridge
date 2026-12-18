@@ -96,11 +96,15 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
 | u8, u16, u32, u64 | UInt8, UInt16, UInt32, UInt64 | 通信は符号なし10進文字列。範囲外は拒否 |
 | i8, i16, i32, i64 | Int8, Int16, Int32, Int64 | 通信は符号付き10進文字列。範囲外、先頭ゼロ、正符号、負のゼロは拒否 |
 | Option<T> | Option T | `{"tag":"None"}` または `{"tag":"Some","value":...}`。フィールド省略と null は拒否 |
+| Vec<T> | List T | JSON配列。要素数の上限を設定する |
+| String | String | JSON文字列。UTF-8バイト数の上限を設定する |
 | 名前付きstruct | structure | 全フィールド公開、空でない |
 | enum | inductive | unit、タプルペイロード、名前付きペイロード。Event も同じ形式 |
 | Result<T,E> | Except E T | 最上位の返り値のみ。Okとerrorの順序に注意 |
 
-生成型にReprとDecidableEqを導出する。識別子はASCIIに限定し、予約語・重複は診断する。Vec、String は後続。usize、浮動小数点、非同期処理は対象外。
+生成型にReprとDecidableEqを導出する。識別子はASCIIに限定し、予約語・重複は診断する。usize、浮動小数点、非同期処理は対象外。
+
+**コレクションの長さ**　`[generation.max_lengths]` の引用符付きキーに型宣言上のパスを指定する。構造体は `"State.notes"`、単項タプルバリアントは `"Event::Rename"`、名前付き・複数タプルのフィールドは `"Event::Set.name"`・`"Event::Set._0"` を使う。入れ子では Vec 要素に `.item`、Option の Some に `.some` を付ける。上限 0 は空のみを許す。設定不足、未使用キー、最大エンコード時に IPC フレーム上限を超える設定は拒否する。コレクションを含む入力にはランダム検証を使う。`auto` はランダムへ戻り、`exhaustive` は設定エラーになる。
 
 **演算契約**　固定長型の一致だけでは計算の意味は決まらない。各対象でオーバーフローをエラー、飽和、ラップのどれとして扱うか仕様に明記する。既定例は境界を先に判定してエラーを返す。Rustでは必要に応じてchecked_*等を明示し、Leanでは符号なし型はNat、符号付き型はIntへ拡張してから範囲判定する。ゼロ除算や過大シフトも個別に規定する。panicは通常のErrに読み替えない。
 

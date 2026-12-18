@@ -6,7 +6,8 @@ use crate::cargo_meta::{
 };
 use crate::config::{ConfigError, LoadedConfig};
 use crate::extract::{
-    extract_from_file, validate_config_against_ir, ExtractContext, ExtractError, ExtractedTarget,
+    extract_from_file_with_lengths, validate_config_against_ir, ExtractContext, ExtractError,
+    ExtractedTarget,
 };
 use crate::gen_tests::{run_gen_tests_loaded, GenTestsError};
 use crate::ir::normalize_source_rel_path;
@@ -473,7 +474,11 @@ pub(crate) fn stage_target_config(
         module: loaded.config.target.module.clone(),
         source_rel_path: loaded.config.target.source.clone(),
     };
-    let extracted = match extract_from_file(&loaded.resolved.target_source, &ctx) {
+    let extracted = match extract_from_file_with_lengths(
+        &loaded.resolved.target_source,
+        &ctx,
+        &loaded.config.generation.max_lengths,
+    ) {
         Ok(e) => e,
         Err(err) => {
             push_extract_diagnostics("config", &err, diagnostics);

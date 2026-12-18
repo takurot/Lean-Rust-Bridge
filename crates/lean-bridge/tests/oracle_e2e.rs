@@ -1040,3 +1040,172 @@ serde = {{ version = "1", features = ["derive"] }}
         assert!(stderr.contains("oracle protocol error"), "{stderr}");
     }
 }
+
+#[test]
+fn e2e_bounded_collections_verify_and_reject_oversize_payloads() {
+    let _guard = LEAN_BUILD_MUTEX.lock().unwrap_or_else(|p| p.into_inner());
+    let config = r#"schema_version = 1
+[project]
+rust_manifest = "Cargo.toml"
+lean_dir = "spec"
+generated_tests_path = "tests/lean_bridge_generated.rs"
+
+[target]
+id = "Counter"
+source = "src/counter.rs"
+module = "counter"
+transition = "step"
+cases_file = "lean-bridge/cases.jsonl"
+
+[generation.max_lengths]
+"State.notes" = 2
+"State.notes.item.some" = 4
+"Event::Rename" = 4
+
+[verification]
+mode = "auto"
+proptest_cases = 64
+seed = 42
+"#;
+    let source = r#"/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub struct State {
+    pub notes: Vec<Option<String>>,
+}
+
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub enum Event {
+    Stay,
+    Rename(String),
+}
+
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub enum Error { Never }
+
+/// @lean_bridge transition
+pub fn step(s: State, event: Event) -> Result<State, Error> {
+    match event {
+        Event::Stay => Ok(s),
+        Event::Rename(name) => Ok(State { notes: vec![Some(name)] }),
+    }
+}
+"#;
+    let (tmp, spec, ir_digest) = setup_synced_project(
+        "collection-e2e",
+        "collection-e2e",
+        "src/counter.rs",
+        source,
+        config,
+        "Counter",
+    );
+    let root = tmp.path();
+    let runtime_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("lean-bridge-runtime");
+    fs::write(
+        root.join("Cargo.toml"),
+        format!(
+            r#"[package]
+name = "collection-e2e"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dev-dependencies]
+lean-bridge-runtime = {{ path = {runtime_path:?} }}
+proptest = "1"
+serde = {{ version = "1", features = ["derive"] }}
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "pub mod counter;\n").unwrap();
+    fs::write(
+        spec.join("Models/Counter.lean"),
+        r#"import Generated.Counter
+namespace Spec
+def initial : State := ⟨[]⟩
+def inv (_ : State) : Bool := true
+def step : Step
+  | s, .Stay => .ok s
+  | _, .Rename name => .ok ⟨[some name]⟩
+def post (_ : State) (_ : Event) (_ : Except Error State) : Bool := true
+end Spec
+"#,
+    )
+    .unwrap();
+    fs::write(
+        spec.join("Proofs/Counter.lean"),
+        r#"import Generated.Goals
+namespace Spec
+theorem init_ok : InitGoal := rfl
+theorem step_ok : StepGoal := by
+  intro s e hs
+  cases e <;> exact ⟨rfl, rfl⟩
+end Spec
+"#,
+    )
+    .unwrap();
+    fs::write(root.join("lean-bridge/cases.jsonl"), r#"{"name":"empty","state":{"notes":[]},"event":{"tag":"Stay"},"expected":{"ok":{"notes":[]}}}
+{"name":"max","state":{"notes":[{"tag":"None"},{"tag":"Some","value":"éé"}]},"event":{"tag":"Rename","value":"🦀"},"expected":{"ok":{"notes":[{"tag":"Some","value":"🦀"}]}}}
+"#).unwrap();
+    let lock = Command::new("cargo")
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(root)
+        .output()
+        .unwrap();
+    assert!(
+        lock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lock.stderr)
+    );
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_lean-bridge"))
+            .args(args)
+            .arg("--config")
+            .arg(root.join("lean-bridge.toml"))
+            .env("CARGO_TARGET_DIR", root.join("build"))
+            .output()
+            .unwrap()
+    };
+    let generated = cli(&["gen-tests"]);
+    assert!(generated.status.success(), "{generated:?}");
+    let verified = cli(&["verify", "--format", "json"]);
+    assert_eq!(
+        verified.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&verified.stdout),
+        String::from_utf8_lossy(&verified.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(
+        report["conformance"]["coverage"]["domain_scope"]["effective_mode"],
+        "random"
+    );
+
+    let oracle = spec.join(".lake/build/bin/oracle");
+    let handshake = serde_json::json!({
+        "v": 1, "id": 0, "op": "handshake", "target": "Counter", "ir_digest": ir_digest,
+    });
+    for (notes, reason) in [
+        (
+            serde_json::json!([{"tag":"None"}, {"tag":"None"}, {"tag":"None"}]),
+            "array exceeds 2 elements",
+        ),
+        (
+            serde_json::json!([{"tag":"Some", "value":"ééa"}]),
+            "string exceeds 4 UTF-8 bytes",
+        ),
+    ] {
+        let request = serde_json::json!({"v":1,"id":1,"op":"validate","state":{"notes":notes}});
+        let (code, stdout, stderr) = run_raw_oracle(&oracle, &format!("{handshake}\n{request}\n"));
+        assert_eq!(code, Some(6), "{request}: {stdout}\n{stderr}");
+        assert_eq!(stdout.lines().count(), 1, "{stdout}\n{stderr}");
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+}

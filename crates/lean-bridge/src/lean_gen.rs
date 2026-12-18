@@ -274,6 +274,11 @@ fn format_lean_type_ref(ty: &IrTypeRef, seen_field_names: &BTreeSet<&str>) -> St
                 name.to_owned()
             }
         }
+        IrTypeRef::Vec { element, .. } => format!(
+            "(_root_.List {})",
+            format_lean_type_ref(element, seen_field_names)
+        ),
+        IrTypeRef::String(_) => "_root_.String".to_owned(),
         IrTypeRef::Option(inner) => format!(
             "(_root_.Option {})",
             format_lean_type_ref(inner, seen_field_names)
@@ -292,6 +297,11 @@ fn codec_decode_fn_for_ref(ty: &IrTypeRef) -> String {
     match ty {
         IrTypeRef::Primitive(primitive) => format!("decode{}", primitive.lean_name()),
         IrTypeRef::Model(name) => format!("decodeType_{name}"),
+        IrTypeRef::Vec { max_len, element } => format!(
+            "(decodeBoundedList {max_len} {})",
+            codec_decode_fn_for_ref(element)
+        ),
+        IrTypeRef::String(max) => format!("(decodeBoundedString {max})"),
         IrTypeRef::Option(inner) => format!("(decodeOption {})", codec_decode_fn_for_ref(inner)),
     }
 }
@@ -300,6 +310,10 @@ fn codec_encode_fn_for_ref(ty: &IrTypeRef) -> String {
     match ty {
         IrTypeRef::Primitive(primitive) => format!("encode{}", primitive.lean_name()),
         IrTypeRef::Model(name) => format!("encodeType_{name}"),
+        IrTypeRef::Vec { element, .. } => {
+            format!("(encodeBoundedList {})", codec_encode_fn_for_ref(element))
+        }
+        IrTypeRef::String(_) => "Json.str".to_owned(),
         IrTypeRef::Option(inner) => format!("(encodeOption {})", codec_encode_fn_for_ref(inner)),
     }
 }
@@ -635,6 +649,26 @@ const LEAN_SIGNED_CODEC: &str = r#"private def parseCanonicalInt (j : Json) (min
 
 "#;
 
+const LEAN_COLLECTION_CODEC: &str = r#"def decodeBoundedString (maxBytes : Nat) (j : Json) : Except String String :=
+  match j with
+  | .str value =>
+    if value.utf8ByteSize ≤ maxBytes then .ok value
+    else .error s!"string exceeds {maxBytes} UTF-8 bytes"
+  | _ => .error "expected JSON string"
+
+def decodeBoundedList (maxLen : Nat) (decode : Json → Except String α) (j : Json) :
+    Except String (List α) := do
+  match j with
+  | .arr values =>
+    if values.size ≤ maxLen then values.toList.mapM decode
+    else .error s!"array exceeds {maxLen} elements"
+  | _ => .error "expected JSON array"
+
+def encodeBoundedList (encode : α → Json) (values : List α) : Json :=
+  .arr (values.toArray.map encode)
+
+"#;
+
 const LEAN_OPTION_CODEC: &str = r#"def decodeOption (decode : Json → Except String α) (j : Json) :
     Except String (Option α) := do
   let .obj obj := j | throw "expected option object"
@@ -733,9 +767,16 @@ fn render_target_types(ir: &IrDocument, ordered: &[&IrTypeDef], header: &str) ->
     if ordered
         .iter()
         .flat_map(|ty| ty.type_refs())
-        .any(|ty| matches!(ty, IrTypeRef::Option(_)))
+        .any(IrTypeRef::uses_option)
     {
         out.push_str(LEAN_OPTION_CODEC);
+    }
+    if ordered
+        .iter()
+        .flat_map(|ty| ty.type_refs())
+        .any(IrTypeRef::uses_collection)
+    {
+        out.push_str(LEAN_COLLECTION_CODEC);
     }
 
     for ty in ordered {
@@ -1335,6 +1376,8 @@ fn render_placeholder_expr(
         IrTypeRef::Primitive(IrPrimitive::Bool) => "false".to_owned(),
         IrTypeRef::Primitive(_) => "0".to_owned(),
         IrTypeRef::Option(_) => "none".to_owned(),
+        IrTypeRef::Vec { .. } => "[]".to_owned(),
+        IrTypeRef::String(_) => "\"\"".to_owned(),
         IrTypeRef::Model(name) => {
             let Some(def) = type_map.get(name.as_str()) else {
                 return "sorry".to_owned();
