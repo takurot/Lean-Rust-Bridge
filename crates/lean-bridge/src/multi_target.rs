@@ -54,12 +54,28 @@ pub(crate) fn try_run_multi_command(command: &Commands) -> Option<CliResponse> {
             }
             Some(response)
         }
-        Commands::Verify { format, seed, .. } => {
+        Commands::Verify {
+            format,
+            seed,
+            target,
+            ..
+        } => {
             let opts = VerifyOptions {
                 config_path: path.clone(),
                 format: format.report_format(),
                 seed_override: seed.clone(),
             };
+            let mut set = set;
+            if let Some(id) = target {
+                set.targets.retain(|loaded| loaded.config.target.id == *id);
+                if set.targets.is_empty() {
+                    return Some(render_config_error(
+                        command,
+                        path,
+                        unknown_verify_target(path, id),
+                    ));
+                }
+            }
             let outcomes = run_multi_verify(set, &opts);
             Some(render_verify_outcomes(*format, outcomes))
         }
@@ -132,6 +148,15 @@ pub(crate) fn run_multi_verify(set: MultiConfigSet, opts: &VerifyOptions) -> Vec
         .into_iter()
         .map(|loaded| run_verify_target(opts, &SystemVerifyRunner, Ok(loaded), Some(&set.tests)))
         .collect()
+}
+
+pub(crate) fn unknown_verify_target(path: &Path, id: &str) -> ConfigError {
+    ConfigError::Validation {
+        path: path.to_owned(),
+        field: "--target".to_owned(),
+        reason: format!("unknown verify target '{id}'"),
+        hint: "use a configured target ID or omit --target to verify all targets".to_owned(),
+    }
 }
 
 fn replay_selection_error(path: &Path, reason: &str) -> ConfigError {

@@ -123,6 +123,15 @@ fn rejects_multi_target_output_collisions_before_writing() {
     assert!(error.contains("generated_tests_path"), "{error}");
     assert!(!tmp.path().join("spec/counter/Generated").exists());
 
+    let selected = ["verify", "--target", "Counter", "--format", "json"];
+    let report: Value = serde_json::from_str(&cli(tmp.path(), &selected, 4)).unwrap();
+    assert_eq!(report["targets"][0]["failed_stage"], "config");
+    assert!(report["targets"][0]["diagnostics"][0]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("unique Cargo integration test filename"));
+    assert!(!tmp.path().join("target/lean-bridge").exists());
+
     let guard = ["spec-guard", "--base-ref", "HEAD", "--format", "json"];
     let report: Value = serde_json::from_str(&cli(tmp.path(), &guard, 4)).unwrap();
     assert_eq!(report["exit_code"], 4);
@@ -162,6 +171,16 @@ fn verifies_both_targets_and_keeps_drift_and_replay_local_to_one_target() {
     ] {
         cli(root, args, 0);
     }
+    let unknown = cli(
+        root,
+        &["verify", "--target", "Missing", "--format", "json"],
+        4,
+    );
+    assert!(
+        unknown.contains("unknown verify target 'Missing'"),
+        "{unknown}"
+    );
+    assert!(!root.join("target/lean-bridge").exists());
     let verify = ["verify", "--format", "json"];
     let report: Value = serde_json::from_str(&cli(root, &verify, 0)).unwrap();
     assert_eq!(report["passed"], true);
@@ -193,6 +212,26 @@ fn verifies_both_targets_and_keeps_drift_and_replay_local_to_one_target() {
     assert!(junit.contains(r#"<testsuite name="Counter" tests="5" failures="0""#));
     assert!(junit.contains(r#"<testsuite name="Backup" tests="5" failures="1""#));
     assert!(junit.contains(r#"<failure type="exit_1""#));
+    let backup_runs = root.join("target/lean-bridge/Backup");
+    let before = fs::read_dir(&backup_runs).unwrap().count();
+    let selected = ["verify", "--target", "Counter"];
+    let report: Value = serde_json::from_str(&cli(
+        root,
+        &[&selected[..], &["--format", "json"]].concat(),
+        0,
+    ))
+    .unwrap();
+    let targets = report["targets"].as_array().unwrap();
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0]["target"], "Counter");
+    assert_eq!(targets[0]["passed"], true);
+    let junit = cli(root, &[&selected[..], &["--format", "junit"]].concat(), 0);
+    assert!(junit.contains(r#"<testsuite name="Counter""#));
+    assert!(!junit.contains("Backup"));
+    let human = cli(root, &selected, 0);
+    assert!(human.contains("Counter"));
+    assert!(!human.contains("Backup"));
+    assert_eq!(fs::read_dir(backup_runs).unwrap().count(), before);
     fs::write(&backup_test, original_test).unwrap();
 
     let backup_src = root.join("src/backup.rs");
