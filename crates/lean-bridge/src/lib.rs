@@ -100,6 +100,9 @@ pub enum Commands {
         /// Override `[verification].seed` for conformance testing without causing drift.
         #[arg(long, value_name = "U64")]
         seed: Option<String>,
+        /// Verify only this configured target ID.
+        #[arg(long, value_name = "ID")]
+        target: Option<String>,
         /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
@@ -255,10 +258,11 @@ where
     if let Commands::Verify {
         format,
         seed,
+        target,
         config,
     } = cli.command
     {
-        return execute_verify(config, format, seed);
+        return execute_verify(config, format, seed, target);
     }
 
     if let Commands::Replay {
@@ -343,10 +347,11 @@ where
     if let Commands::Verify {
         format,
         seed,
+        target,
         config,
     } = cli.command
     {
-        let out = execute_verify(config, format, seed);
+        let out = execute_verify(config, format, seed, target);
         return if out.exit_code == ExitCode::Success {
             Ok(out.stdout)
         } else {
@@ -420,12 +425,25 @@ fn execute_verify(
     config: PathBuf,
     format: VerifyOutputFormat,
     seed: Option<String>,
+    target: Option<String>,
 ) -> CliResponse {
-    let out = run_verify(&VerifyOptions {
+    let opts = VerifyOptions {
         config_path: config,
         format: format.report_format(),
         seed_override: seed,
-    });
+    };
+    let out = if let Some(id) = target {
+        let loaded = config::LoadedConfig::load_from_file(&opts.config_path).and_then(|loaded| {
+            if loaded.config.target.id == id {
+                Ok(loaded)
+            } else {
+                Err(multi_target::unknown_verify_target(&opts.config_path, &id))
+            }
+        });
+        verify::run_verify_target(&opts, &verify::SystemVerifyRunner, loaded, None)
+    } else {
+        run_verify(&opts)
+    };
     let stdout = match format {
         VerifyOutputFormat::Junit => junit::render(std::slice::from_ref(&out.report)),
         _ => out.stdout,

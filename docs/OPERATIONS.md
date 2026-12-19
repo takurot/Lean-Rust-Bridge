@@ -119,6 +119,14 @@ target and returns the first failing target's exit code. Find `verify.json`,
 `target/lean-bridge/<id>/run-<run_id>/`. Pass the saved case to
 `lean-bridge replay`, which selects the configured target by the case's ID.
 
+For a local check of one target, run `lean-bridge verify --target ID`.
+The CLI validates the full configuration and runs the verification stages
+for the selected target. Compilation of a shared Cargo library may still
+compile modules that the library imports. An unknown ID exits with code 4
+before building. In a multi-target configuration, JSON contains one entry in
+`targets` and JUnit contains one suite. Use `verify` without `--target` in CI
+to check every target.
+
 `spec-guard` checks each configured target and classifies changed files using
 the paths in both current and base configurations. Review its `targets` JSON
 array for per-target drift, audit results, and policy diagnostics.
