@@ -63,12 +63,11 @@ fn phase0_latency_benchmarks() {
     assert!(st.success());
     let lake_warm_ms = t_lake_warm.elapsed().as_secs_f64() * 1000.0;
 
+    let mut cargo_build = Command::new("cargo");
+    cargo_build.args(["test", "--locked", "-p", "counter-poc", "--no-run"]);
+    assert!(cargo_build.status().unwrap().success());
     let t_cargo = Instant::now();
-    let st = Command::new("cargo")
-        .args(["test", "--locked", "-p", "counter-poc", "--no-run"])
-        .status()
-        .unwrap();
-    assert!(st.success());
+    assert!(cargo_build.status().unwrap().success());
     let cargo_warm_ms = t_cargo.elapsed().as_secs_f64() * 1000.0;
 
     // 3. 1,000 valid validate + check evaluations over a single persistent oracle

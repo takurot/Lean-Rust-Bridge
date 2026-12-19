@@ -179,6 +179,38 @@ pub struct CounterexampleRecord {
     pub dependency_versions: BTreeMap<String, String>,
 }
 
+/// Completeness of the configured-domain scan supporting an uncovered report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UncoveredScanStatus {
+    Complete,
+    ScanLimit,
+    EnumerationUnavailable,
+}
+
+/// Bounded observations of untested inputs from one verification run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UncoveredReport {
+    pub schema_version: u32,
+    pub target_id: String,
+    pub run_id: String,
+    pub ir_digest: String,
+    pub scan_status: UncoveredScanStatus,
+    pub configured_pairs: Option<String>,
+    pub scanned_pairs: usize,
+    pub missing_pairs: Option<usize>,
+    pub invariant_excluded_pairs: Option<usize>,
+    pub missing_examples: Vec<CaseInput>,
+    pub examples_truncated: bool,
+    pub unobserved_state_boundaries: Vec<String>,
+    pub boundaries_truncated: bool,
+    pub unobserved_event_boundaries: Vec<String>,
+    pub event_boundaries_truncated: bool,
+    pub unobserved_errors: Vec<String>,
+    pub errors_truncated: bool,
+}
+
 /// Run completion artifact written atomically to `target/lean-bridge/run-<id>/completion.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

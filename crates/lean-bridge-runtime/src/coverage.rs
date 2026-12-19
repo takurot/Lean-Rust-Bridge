@@ -73,7 +73,7 @@ impl fmt::Display for ExecutionMode {
     }
 }
 
-/// Recursive configured-domain schema derived from the `State` type AST/IR.
+/// Recursive configured-domain schema derived from a model type in the IR.
 ///
 /// Mirrors [`CanonicalValue`] structure so in-domain checks and leaf boundary coverage work
 /// identically across structs, nested/repeated structs, and unit or payload enums.
@@ -258,6 +258,8 @@ pub struct CoverageSpec {
     pub error_struct_name: Option<String>,
     pub state_type_name: String,
     pub state_schema: Option<DomainSchema>,
+    /// Event domain. Missing state or event metadata makes transition coverage unavailable.
+    pub event_schema: Option<DomainSchema>,
     pub configured_state_space: Option<u128>,
     pub configured_event_space: Option<u128>,
     pub configured_input_space: Option<u128>,
@@ -617,6 +619,7 @@ mod tests {
             error_struct_name: None,
             state_type_name: "State".to_owned(),
             state_schema: None,
+            event_schema: None,
             configured_state_space: Some(4),
             configured_event_space: Some(2),
             configured_input_space: Some(8),

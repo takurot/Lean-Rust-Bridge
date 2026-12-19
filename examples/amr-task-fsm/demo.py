@@ -31,7 +31,9 @@ def run(bridge, project, name, exit_code, *args):
 def main():
     parser = argparse.ArgumentParser(description="Run the AMR regression and replay demo.")
     parser.add_argument("lean_bridge", type=Path, help="Path to the compiled lean-bridge CLI")
-    bridge = parser.parse_args().lean_bridge.resolve(strict=True)
+    parser.add_argument("--promote", action="store_true", help="also verify the promoted fixture")
+    args = parser.parse_args()
+    bridge = args.lean_bridge.resolve(strict=True)
     example = Path(__file__).resolve().parent
     runtime = example.parents[1] / "crates" / "lean-bridge-runtime"
     scratch = Path(
@@ -89,16 +91,53 @@ def main():
         )
         repeated = run(bridge, project, "broken-replay", 3, "replay", case_path, "--format", "json")
         require(repeated["same_failure_classification"], "Replay did not reproduce the same failure")
+        if args.promote:
+            fixture_path = project / "lean-bridge" / "cases.jsonl"
+            fixture_bytes = fixture_path.read_bytes()
+            original_case_bytes = case_path.read_bytes()
+            preview = subprocess.check_output([bridge, "promote", case_path, "--dry-run"], cwd=project)
+            require(b"AlreadyActive" in preview, "Preview omitted the expected fixture result")
+            require(fixture_path.read_bytes() == fixture_bytes, "Preview changed cases.jsonl")
+            expected_path = project / "approved-expected.json"
+            expected_path.write_text('{"err":{"tag":"TerminalTask"}}', encoding="utf-8")
+            wrong = subprocess.run(
+                [bridge, "promote", case_path, "--approve", "--expected-file", expected_path],
+                cwd=project,
+                capture_output=True,
+            )
+            require(wrong.returncode != 0, "Promotion accepted the wrong reviewed expectation")
+            require(fixture_path.read_bytes() == fixture_bytes, "Rejected promotion changed cases.jsonl")
+            expected_path.write_text('{"err":{"tag":"AlreadyActive"}}', encoding="utf-8")
+            apply = [bridge, "promote", case_path, "--approve", "--expected-file", expected_path]
+            subprocess.run(apply, check=True, cwd=project)
+            appended = fixture_path.read_bytes()
+            require(appended.startswith(fixture_bytes), "Promotion changed existing fixtures")
+            require(len(appended.splitlines()) == len(fixtures) + 1, "Expected one appended fixture")
+            subprocess.run(apply, check=True, cwd=project)
+            require(fixture_path.read_bytes() == appended, "Promotion created a duplicate")
+            require(case_path.read_bytes() == original_case_bytes, "Promotion changed the saved case")
+            failed = run(bridge, project, "promoted-broken", 3, "verify", "--format", "json")
+            new_case = json.loads((project / failed["replay_file"]).read_bytes())
+            require(new_case["stage"] == "fixtures", "Promoted regression did not fail at fixtures")
     finally:
         time.sleep(1.1)
         task.write_text(correct)
 
     fixed = run(bridge, project, "fixed-replay", 0, "replay", case_path, "--format", "json")
     require(fixed["resolved"], "Replay did not confirm the fix")
+    if args.promote:
+        verified = run(bridge, project, "promoted-fixed", 0, "verify", "--format", "json")
+        require(
+            verified["conformance"]["fixture_cases_executed"] == len(fixtures) + 1,
+            "The corrected implementation did not verify the promoted fixture",
+        )
     reference = baseline["execution_record"]["hashes"]
     for report in (broken, fixed):
         hashes = report["execution_record"]["hashes"]
-        for name in ("ir", "config", "lean_model", "lean_proof", "cases_file"):
+        names = ("ir", "config", "lean_model", "lean_proof")
+        if report is broken or not args.promote:
+            names += ("cases_file",)
+        for name in names:
             require(hashes[name] == reference[name], f"The demo modified {name}")
     print(f"Verified, shrunk, and replayed {case_path}")
 

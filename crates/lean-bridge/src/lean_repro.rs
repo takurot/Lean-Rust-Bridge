@@ -1,6 +1,6 @@
 use crate::config::{load_multi_config, LoadedConfig};
 use crate::ir::IrTransition;
-use crate::verify::{render_diagnostics, stage_target_config, ExecutionHashes};
+use crate::verify::{render_diagnostics, stage_target_config, ExecutionHashes, StageConfigOk};
 use crate::CliError;
 use lean_bridge_runtime::record::{
     load_counterexample_record, CaseStage, CounterexampleRecord, RecordedActual, TraceInput,
@@ -9,6 +9,14 @@ use serde::Serialize;
 use std::path::Path;
 
 pub(crate) fn run(case_file: &Path, config: &Path) -> Result<String, CliError> {
+    let (saved, cfg) = load_case_target(case_file, config)?;
+    render(&saved, &cfg.extracted.ir.transition)
+}
+
+pub(crate) fn load_case_target(
+    case_file: &Path,
+    config: &Path,
+) -> Result<(CounterexampleRecord, StageConfigOk), CliError> {
     let saved = load_counterexample_record(case_file)
         .map_err(|err| CliError::Usage(format!("{}: {err}", case_file.display())))?;
     let (loaded, tests) = match load_multi_config(config) {
@@ -44,7 +52,7 @@ pub(crate) fn run(case_file: &Path, config: &Path) -> Result<String, CliError> {
             saved.target_id, saved.ir_digest, cfg.loaded.config.target.id, cfg.extracted.ir_digest
         )));
     }
-    render(&saved, &cfg.extracted.ir.transition)
+    Ok((saved, cfg))
 }
 
 fn json_literal(value: &impl Serialize) -> String {

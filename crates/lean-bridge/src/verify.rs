@@ -432,6 +432,26 @@ pub(crate) fn stage_target_config(
     hashes: &mut ExecutionHashes,
     diagnostics: &mut Vec<VerifyDiagnostic>,
 ) -> Result<StageConfigOk, (ExitCode, Option<PathBuf>)> {
+    stage_target_config_with_cargo(
+        loaded,
+        known_tests,
+        report_target,
+        report_ir_digest,
+        hashes,
+        diagnostics,
+        resolve_cargo_lib,
+    )
+}
+
+pub(crate) fn stage_target_config_with_cargo(
+    loaded: Result<LoadedConfig, ConfigError>,
+    known_tests: Option<&BTreeSet<String>>,
+    report_target: &mut Option<String>,
+    report_ir_digest: &mut Option<String>,
+    hashes: &mut ExecutionHashes,
+    diagnostics: &mut Vec<VerifyDiagnostic>,
+    resolve: impl FnOnce(&Path) -> Result<CargoLibInfo, crate::cargo_meta::CargoMetaError>,
+) -> Result<StageConfigOk, (ExitCode, Option<PathBuf>)> {
     let loaded = match loaded {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -449,7 +469,7 @@ pub(crate) fn stage_target_config(
     if known_tests.is_some() {
         artifact_dir.push(&loaded.config.target.id);
     }
-    let cargo = match resolve_cargo_lib(&loaded.resolved.rust_manifest) {
+    let cargo = match resolve(&loaded.resolved.rust_manifest) {
         Ok(c) => c,
         Err(err) => {
             diagnostics.push(VerifyDiagnostic {
@@ -1137,7 +1157,10 @@ pub(crate) fn run_verify_target<R: VerifyRunner>(
         }
     };
 
-    let envs = build_base_test_envs(&stage_cfg, &stage_aud, &run_id, effective_seed);
+    let mut envs = build_base_test_envs(&stage_cfg, &stage_aud, &run_id, effective_seed);
+    if std::env::var("LEAN_BRIDGE_RECORD_UNCOVERED").as_deref() == Ok("1") {
+        envs.insert("LEAN_BRIDGE_RECORD_UNCOVERED".to_owned(), "1".to_owned());
+    }
     let test_run = runner.run_test_binary(
         &test_exe,
         &stage_cfg.loaded.base_dir,
@@ -1856,7 +1879,7 @@ pub(crate) fn generate_run_id() -> String {
     format!("{ms}-{pid}-{seq}")
 }
 
-fn hash_optional_file(path: &Path) -> Option<String> {
+pub(crate) fn hash_optional_file(path: &Path) -> Option<String> {
     let mut file = File::open(path).ok()?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 8192];
@@ -2404,7 +2427,7 @@ pub(crate) fn compact_stderr(s: &str) -> String {
     }
 }
 
-fn run_command_captured(
+pub(crate) fn run_command_captured(
     mut cmd: Command,
     timeout: Option<Duration>,
     stdout_limit: usize,
@@ -2464,7 +2487,14 @@ fn wait_with_timeout(
     let mut poll = Duration::from_millis(PIPE_POLL_INITIAL_MS);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
+            Ok(Some(status))
+                if out_handle
+                    .as_ref()
+                    .is_none_or(thread::JoinHandle::is_finished)
+                    && err_handle
+                        .as_ref()
+                        .is_none_or(thread::JoinHandle::is_finished) =>
+            {
                 return CommandCaptureResult {
                     status_code: status.code(),
                     timed_out: false,
@@ -2473,7 +2503,7 @@ fn wait_with_timeout(
                     stderr: join_capture(err_handle),
                 };
             }
-            Ok(None) => {
+            Ok(Some(_)) | Ok(None) => {
                 let now = Instant::now();
                 if now >= deadline {
                     let _ = child.kill();
@@ -3607,6 +3637,12 @@ pub fn step(s: State, e: Event) -> Result<State, Error> {
             let res = run_command_captured(cmd, Some(Duration::from_millis(50)), 1024);
             assert!(res.timed_out);
             assert!(res.status_code.is_none());
+
+            // A wrapper can exit before a background process has closed its output pipes.
+            let mut wrapper = Command::new("sh");
+            wrapper.args(["-c", "sleep 0.2 & exit 0"]);
+            let res = run_command_captured(wrapper, Some(Duration::from_millis(20)), 1024);
+            assert!(res.timed_out, "{res:?}");
 
             let warmup_err = sys
                 .warm_oracle_bin(tmp.path(), Path::new("/nonexistent/oracle-bin"), 50)

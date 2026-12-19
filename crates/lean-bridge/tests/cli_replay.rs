@@ -245,6 +245,53 @@ fn write_config(root: &Path) {
     fs::write(root.join("lean-bridge.toml"), toml).unwrap();
 }
 
+fn assert_promoted_fixture(bin: &str, root: &Path, case: &Path, target: &Path) {
+    let fixtures = root.join("cases/counter.jsonl");
+    let original = fs::read(&fixtures).unwrap();
+    let case_bytes = fs::read(case).unwrap();
+    let promote = |args: &[&str]| {
+        Command::new(bin)
+            .env("CARGO_TARGET_DIR", target)
+            .current_dir(root)
+            .arg("promote")
+            .arg(case)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let preview = promote(&["--dry-run"]);
+    assert!(preview.status.success(), "{preview:?}");
+    assert!(
+        String::from_utf8_lossy(&preview.stdout).contains("Candidate would append one fixture.")
+    );
+    assert_eq!(fs::read(&fixtures).unwrap(), original);
+
+    fs::write(root.join("expected.json"), r#"{"err":{"tag":"Full"}}"#).unwrap();
+    let approved = ["--approve", "--expected-file", "expected.json"];
+    let applied = promote(&approved);
+    assert!(applied.status.success(), "{applied:?}");
+    let updated = fs::read(&fixtures).unwrap();
+    assert!(updated.starts_with(&original));
+    assert_eq!(updated.iter().filter(|b| **b == b'\n').count(), 3);
+    assert_eq!(fs::read(case).unwrap(), case_bytes);
+    let repeated = promote(&approved);
+    assert!(repeated.status.success(), "{repeated:?}");
+    assert!(String::from_utf8_lossy(&repeated.stdout).contains("already present"));
+    assert_eq!(fs::read(&fixtures).unwrap(), updated);
+
+    let verified = Command::new(bin)
+        .env("CARGO_TARGET_DIR", target)
+        .current_dir(root)
+        .args(["verify", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(verified.status.code(), Some(3), "{verified:?}");
+    let report: serde_json::Value = serde_json::from_slice(&verified.stdout).unwrap();
+    assert_eq!(report["stage"], "fixtures");
+    assert_eq!(report["code"], "RESULT_TAG_MISMATCH");
+}
+
 #[test]
 fn cli_replay_end_to_end_reproduces_verifies_fix_and_detects_ir_drift_and_mismatch() {
     let bin = env!("CARGO_BIN_EXE_lean-bridge");
@@ -491,6 +538,8 @@ fn cli_replay_end_to_end_reproduces_verifies_fix_and_detects_ir_drift_and_mismat
         human_err.contains("RESULT_TAG_MISMATCH"),
         "stderr={human_err}"
     );
+
+    assert_promoted_fixture(bin, root, &orig_case_abs, target_cache.path());
 
     // 3. Fix Rust transition body (sleep 1.1s for 1s filesystem mtime granularity) -> `replay` Exit 0
     thread::sleep(Duration::from_millis(1100));

@@ -290,7 +290,7 @@ pub fn compute_coverage_spec(
 
     let event_def = type_map[ir.transition.event_type.as_str()];
     let mut event_unbounded = Vec::new();
-    let (_, event_space) = build_type_domain(
+    let (event_schema, event_space) = build_type_domain(
         &IrTypeRef::Model(ir.transition.event_type.clone()),
         None,
         &ir.transition.event_type,
@@ -334,6 +334,7 @@ pub fn compute_coverage_spec(
         error_struct_name,
         state_type_name: ir.transition.state_type.clone(),
         state_schema: Some(state_schema),
+        event_schema: Some(event_schema),
         configured_state_space: state_space,
         configured_event_space: event_space,
         configured_input_space,
@@ -1835,6 +1836,13 @@ fn render_coverage_spec_fn(out: &mut String, spec: &CoverageSpec) {
         ),
         None => "::std::option::Option::None".to_owned(),
     };
+    let event_schema_expr = match &spec.event_schema {
+        Some(s) => format!(
+            "::std::option::Option::Some({})",
+            render_domain_schema_expr(s)
+        ),
+        None => "::std::option::Option::None".to_owned(),
+    };
     let state_space_expr = match spec.configured_state_space {
         Some(n) => format!("::std::option::Option::Some({n}u128)"),
         None => "::std::option::Option::None".to_owned(),
@@ -1879,7 +1887,7 @@ fn render_coverage_spec_fn(out: &mut String, spec: &CoverageSpec) {
     }
     let _ = writeln!(
         out,
-        "    ::lean_bridge_runtime::coverage::CoverageSpec {{\n        requested_mode,\n        exhaustive_threshold,\n        event_tags: ::std::vec![{}],\n        error_tags: ::std::vec![{}],\n        error_struct_name: {err_struct_expr},\n        state_type_name: {:?}.to_owned(),\n        state_schema: {state_schema_expr},\n        configured_state_space: {state_space_expr},\n        configured_event_space: {event_space_expr},\n        configured_input_space: {input_space_expr},\n        configured_ranges,\n        unbounded_fields: ::std::vec![{}],\n    }}\n}}\n\n",
+        "    ::lean_bridge_runtime::coverage::CoverageSpec {{\n        requested_mode,\n        exhaustive_threshold,\n        event_tags: ::std::vec![{}],\n        error_tags: ::std::vec![{}],\n        error_struct_name: {err_struct_expr},\n        state_type_name: {:?}.to_owned(),\n        state_schema: {state_schema_expr},\n        event_schema: {event_schema_expr},\n        configured_state_space: {state_space_expr},\n        configured_event_space: {event_space_expr},\n        configured_input_space: {input_space_expr},\n        configured_ranges,\n        unbounded_fields: ::std::vec![{}],\n    }}\n}}\n\n",
         event_tags_expr.join(", "),
         error_tags_expr.join(", "),
         spec.state_type_name,
@@ -2697,6 +2705,46 @@ mod tests {
             let err = generate_rust_test_file(&ir, &digest, &cfg).unwrap_err();
             assert!(err.to_string().contains(message), "{key}: {err}");
         }
+    }
+
+    #[test]
+    fn coverage_schema_applies_configured_ranges_inside_event_payloads() {
+        use lean_bridge_runtime::value::CanonicalValue;
+        let mut ir = sample_ir();
+        let IrTypeKind::Enum { variants } = &mut ir.types[1].kind else {
+            panic!("expected Event enum");
+        };
+        *variants = vec![IrEnumVariant {
+            name: "Set".to_owned(),
+            payload: Some(IrTypeRef::Model("Amount".to_owned())),
+            fields: None,
+        }];
+        ir.types.push(IrTypeDef {
+            name: "Amount".to_owned(),
+            kind: IrTypeKind::Struct {
+                fields: vec![IrStructField {
+                    name: "n".to_owned(),
+                    ty: IrTypeRef::Primitive(IrPrimitive::U8),
+                }],
+            },
+        });
+        let mut cfg = sample_config();
+        cfg.generation
+            .ranges
+            .insert("Amount.n".to_owned(), RangeSpec { min: 0, max: 1 });
+        let spec = compute_coverage_spec(&ir, &cfg).unwrap();
+        let schema = spec.event_schema.unwrap();
+        let event = |n| CanonicalValue::Enum {
+            tag: "Set".to_owned(),
+            value: Some(Box::new(CanonicalValue::Struct(BTreeMap::from([(
+                "n".to_owned(),
+                CanonicalValue::U8(n),
+            )])))),
+        };
+        assert_eq!(spec.configured_event_space, Some(2));
+        assert!(schema.is_in_domain(&event(0)));
+        assert!(schema.is_in_domain(&event(1)));
+        assert!(!schema.is_in_domain(&event(2)));
     }
 
     #[test]

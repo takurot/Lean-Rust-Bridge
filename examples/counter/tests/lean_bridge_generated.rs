@@ -249,6 +249,7 @@ fn __lb_coverage_spec(
         error_struct_name: ::std::option::Option::None,
         state_type_name: "State".to_owned(),
         state_schema: ::std::option::Option::Some(::lean_bridge_runtime::coverage::DomainSchema::Struct { fields: ::std::vec![("count".to_owned(), ::lean_bridge_runtime::coverage::DomainSchema::Uint { min: 0u64, max: 3u64, boundaries: ::std::vec![0u64, 1u64, 2u64, 3u64] })] }),
+        event_schema: ::std::option::Option::Some(::lean_bridge_runtime::coverage::DomainSchema::Enum { variants: ::std::vec![("Inc".to_owned(), ::std::option::Option::None), ("Dec".to_owned(), ::std::option::Option::None)] }),
         configured_state_space: ::std::option::Option::Some(4u128),
         configured_event_space: ::std::option::Option::Some(2u128),
         configured_input_space: ::std::option::Option::Some(8u128),
