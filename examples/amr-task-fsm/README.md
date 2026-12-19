@@ -43,3 +43,9 @@ The demo prints the temporary project path and leaves its JSON reports there. It
 2. It changes Rust so a robot task in `Executing` accepts another `Assign` at priority 2 or higher. The fixed fixtures still pass. Property testing returns exit 3 and saves a smaller failing priority in `target/lean-bridge/run-*/case.json`.
 3. It replays that file and checks that the classification remains `RESULT_TAG_MISMATCH`.
 4. It restores the Rust transition and replays the same file. Exit 0 and `resolved: true` confirm the repair. The demo checks that the IR, configuration, Lean model, Lean proof, and fixtures retain their original fingerprints.
+
+
+Pass `--promote` to the demo to preview and append the reviewed
+`AlreadyActive` expectation in the temporary copy. The demo checks that
+the new fixture catches the bad transition before the random tests run and
+passes after correction.

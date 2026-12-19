@@ -84,7 +84,39 @@ Measured on Apple M1 (8 cores, macOS 27.2.1) via `cargo test --workspace --locke
 |---|---:|---|
 | 1. Process startup + handshake (10 runs) | min `23.09 ms`, median `23.36 ms`, mean `177.72 ms`, max `1565.67 ms` | First cold Mach-O launch incurs macOS verification overhead (`1565.67 ms`); warm steady-state startup + handshake is ~`23 ms`. |
 | 2. Builds | `lake` clean: `33612.57 ms` (~33.6 s)<br>`lake` warm: `479.97 ms`<br>`cargo test --no-run` warm: `2912.49 ms` | Clean `lake build audit oracle` links the 270 MB interpreter-enabled `audit` binary; incremental/warm rebuilds are sub-second. |
-| 3. 1,000 `validate` + `check` evaluations (persistent oracle) | `60.38 ms` total (`0.060 ms` / evaluation) | Persistent stdio JSON Lines IPC adds ~60 µs per full `validate`+`check` round-trip. |
+| 3. 1,000 `validate` + `check` evaluations (persistent oracle) | `60.38 ms` total (`0.060 ms` / evaluation) | Includes encoding, Lean evaluation, and two JSON Lines request/response pairs per evaluation. |
 | 4. Fault discovery + shrinking (`step_wrap_mod4`) | `0.41 ms` total (4 attempts) | Sub-millisecond counterexample discovery and shrinking over persistent oracle. |
 
-**Phase 0 Conclusion**: Persistent Lean oracle IPC (`0.060 ms/eval`, `60 ms` per 1,000 cases) is fast enough to make the MVP bridge architecture immediately practical without needing a transpiler in Phase 1.
+**Phase 0 Conclusion**: Persistent Lean oracle evaluation (`0.060 ms/eval`, `60 ms` per 1,000 cases) is fast enough to make the MVP bridge architecture immediately practical without needing a transpiler in Phase 1.
+
+## 6. MVP Oracle Profile and Batching Decision
+
+Issue [#22](https://github.com/takurot/Lean-Rust-Bridge/issues/22) repeated the
+Counter benchmark on 2026-12-19 on Apple M1, macOS 27.2.1, Rust 1.99.0,
+Lean 4.34.1, and Lake 5.0.0. The Cargo build measurement follows an untimed
+build of the same test targets. The clean Lake measurement starts with
+`.lake` removed from a disposable copy.
+
+```sh
+cargo test --offline --locked -p counter-poc --test benchmarks -- --ignored --nocapture --test-threads=1
+```
+
+| Measurement | Observed wall time |
+|---|---:|
+| Oracle startup and handshake (10 runs) | 24.86 ms minimum, 26.01 ms median, 26.28 ms mean, 29.32 ms maximum |
+| Lake build of audit and oracle, clean | 25,863.34 ms |
+| Lake build of audit and oracle, warm | 390.31 ms |
+| Cargo test build without execution, warm | 63.84 ms |
+| 1,000 valid `validate` + `check` evaluations on one oracle | 58.89 ms total, 0.059 ms per evaluation |
+| Fault discovery and shrinking | 0.68 ms over five attempts |
+
+The 58.89 ms includes Rust and Lean evaluation, JSON encoding and decoding,
+and 2,000 round trips. It bounds the transport cost for these inputs. The
+entire evaluation loop accounts for about 11% of the measured warm build,
+startup, and evaluation subtotal. The clean Lake build takes about 440 times
+as long as the loop.
+
+The project keeps the single-request protocol for this 1,000-case workflow.
+Workloads that amortize builds and startup across substantially more
+evaluations or use larger payloads need their own measurements before making
+a batching decision.

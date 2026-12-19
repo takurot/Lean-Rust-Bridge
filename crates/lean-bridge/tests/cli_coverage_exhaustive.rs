@@ -64,9 +64,28 @@ fn copy_counter_reference(dst: &Path) {
 fn run_cli(args: &[&str], cargo_target_dir: &Path) -> Output {
     Command::new(lean_bridge_bin())
         .env("CARGO_TARGET_DIR", cargo_target_dir)
+        .env("LEAN_BRIDGE_RECORD_UNCOVERED", "1")
         .args(args)
         .output()
         .unwrap_or_else(|e| panic!("lean-bridge {args:?}: {e}"))
+}
+
+fn uncovered(root: &Path, target_dir: &Path, verify: &serde_json::Value) -> serde_json::Value {
+    let run_id = verify["run_id"].as_str().unwrap();
+    let run = root.join(format!("target/lean-bridge/run-{run_id}/verify.json"));
+    let out = run_cli(
+        &[
+            "coverage",
+            "--uncovered",
+            "--run",
+            run.to_str().unwrap(),
+            "--target",
+            "Counter",
+        ],
+        target_dir,
+    );
+    assert!(out.status.success(), "{out:?}");
+    parse_strict(std::str::from_utf8(&out.stdout).unwrap()).unwrap()
 }
 
 fn run_gen_tests(cfg_path: &Path, cargo_target_dir: &Path) {
@@ -171,6 +190,39 @@ fn coverage_telemetry_and_exhaustive_auto_modes_e2e() {
         "stderr={}",
         String::from_utf8_lossy(&out1.stderr)
     );
+    let observations = uncovered(&project_dir, &target_dir, &json1);
+    assert_eq!(observations["scan_status"], "complete");
+    assert_eq!(observations["missing_pairs"], 0);
+    assert_eq!(observations["invariant_excluded_pairs"], 0);
+    assert_eq!(observations["scanned_pairs"], 8);
+    let first_run = json1["run_id"].as_str().unwrap();
+    let first_path = project_dir.join(format!("target/lean-bridge/run-{first_run}/verify.json"));
+    let selection = run_cli(
+        &[
+            "coverage",
+            "--uncovered",
+            "--run",
+            first_path.to_str().unwrap(),
+            "--target",
+            "Backup",
+        ],
+        &target_dir,
+    );
+    assert_eq!(selection.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&selection.stderr).contains("record is for target 'Counter'"));
+    fs::remove_file(first_path.with_file_name("uncovered.json")).unwrap();
+    let legacy = run_cli(
+        &[
+            "coverage",
+            "--uncovered",
+            "--run",
+            first_path.to_str().unwrap(),
+        ],
+        &target_dir,
+    );
+    assert_eq!(legacy.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("coverage observations unavailable"));
+
     let conf1 = &json1["conformance"];
     assert_eq!(conf1["random_valid_cases_executed"], 1000);
     assert_eq!(conf1["exhaustive_valid_cases_executed"], 0);
@@ -294,6 +346,11 @@ fn coverage_telemetry_and_exhaustive_auto_modes_e2e() {
         "stderr={}",
         String::from_utf8_lossy(&out5a.stderr)
     );
+    let observations = uncovered(&project_dir, &target_dir, &json5a);
+    assert_eq!(observations["scan_status"], "complete");
+    assert_eq!(observations["missing_pairs"], 0);
+    assert_eq!(observations["invariant_excluded_pairs"], 4);
+    assert_eq!(observations["scanned_pairs"], 12);
     let conf5a = &json5a["conformance"];
     assert_eq!(conf5a["exhaustive_valid_cases_executed"], 8);
     assert_eq!(conf5a["exhaustive_rejected_cases"], 4);
@@ -337,6 +394,27 @@ fn coverage_telemetry_and_exhaustive_auto_modes_e2e() {
         minimal_fixtures,
     )
     .unwrap();
+    write_counter_config(&cfg_path, 0, 5, "mode = \"random\"\n");
+    let sparse_cfg = fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("proptest_cases = 1000", "proptest_cases = 1");
+    fs::write(&cfg_path, sparse_cfg).unwrap();
+    run_gen_tests(&cfg_path, &target_dir);
+    let (sparse_code, sparse, _) = run_verify_json(&cfg_path, &target_dir);
+    assert_eq!(sparse_code, 0);
+    let sparse_observations = uncovered(&project_dir, &target_dir, &sparse);
+    let covered = sparse["conformance"]["coverage"]["transitions"]["covered"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(sparse_observations["missing_pairs"], 8 - covered);
+    assert_eq!(sparse_observations["invariant_excluded_pairs"], 4);
+    assert!(!sparse_observations["missing_examples"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    write_counter_config(&cfg_path, 0, 3, "mode = \"exhaustive\"\n");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
     run_gen_tests(&cfg_path, &target_dir);
 
     let buggy_rs = orig_counter_rs.replacen(
@@ -491,6 +569,26 @@ end Spec
         true
     );
 
+    let observed = uncovered(&root, &target, &report);
+    assert_eq!(
+        observed["unobserved_event_boundaries"],
+        serde_json::json!([])
+    );
+
+    write_counter_config(&config, 0, 8, "mode = \"random\"\n");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    run_gen_tests(&config, &target);
+    let (code, partial, out) = run_verify_json(&config, &target);
+    assert_eq!(code, 0, "{partial}: {out:?}");
+    let cap = uncovered(&root, &target, &partial);
+    assert_eq!(cap["scan_status"], "scan_limit");
+    assert_eq!(cap["configured_pairs"], "4635");
+    assert_eq!(cap["scanned_pairs"], 3605);
+    assert!(cap["missing_pairs"].is_null());
+    assert!(cap["invariant_excluded_pairs"].is_null());
+    assert_eq!(cap["examples_truncated"], true);
+    assert_eq!(cap["missing_examples"].as_array().unwrap().len(), 100);
+
     write_counter_config(&config, 0, 3, "mode = \"random\"\n");
     std::thread::sleep(std::time::Duration::from_millis(1100));
     run_gen_tests(&config, &target);
@@ -520,4 +618,106 @@ end Spec
     let (code, replay, _) = run_replay_json(&case_path, &config, &target);
     assert_eq!(code, 0, "{replay}");
     assert_eq!(replay["resolved"], true);
+}
+
+#[test]
+fn configured_payload_range_excludes_out_of_domain_fixture_from_coverage() {
+    let _guard = SERIAL_GUARD.lock().unwrap_or_else(|err| err.into_inner());
+    let temp = TestTempDir::new("payload-event-coverage");
+    let root = temp.path().join("project");
+    let target = temp.path().join("build");
+    copy_counter_reference(&root);
+    let config = root.join("lean-bridge.toml");
+    write_counter_config(&config, 0, 0, "mode = \"random\"\n");
+    let random = fs::read_to_string(&config)
+        .unwrap()
+        .replace("[verification]", "\"Amount.n\" = [0, 1]\n\n[verification]")
+        .replace("proptest_cases = 1000", "proptest_cases = 1");
+    fs::write(&config, &random).unwrap();
+    fs::write(
+        root.join("src/counter.rs"),
+        r#"/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub struct State { pub count: u8 }
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub struct Amount { pub n: u8 }
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub enum Event { Set(Amount) }
+/// @lean_bridge model
+#[derive(Clone, Debug)]
+pub enum Error { Invalid }
+/// @lean_bridge transition
+pub fn step(s: State, _e: Event) -> Result<State, Error> { Ok(s) }
+"#,
+    )
+    .unwrap();
+    let sync = run_cli(&["sync", "--config", config.to_str().unwrap()], &target);
+    assert!(sync.status.success(), "{sync:?}");
+    run_gen_tests(&config, &target);
+    fs::write(
+        root.join("spec/Models/Counter.lean"),
+        r#"import Generated.Counter
+namespace Spec
+def initial : State := ⟨0⟩
+def inv (_ : State) : Bool := true
+def step : Step := fun s _ => .ok s
+def post (_ : State) (_ : Event) (_ : Except Error State) : Bool := true
+end Spec
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("spec/Proofs/Counter.lean"),
+        r#"import Generated.Goals
+namespace Spec
+theorem init_ok : InitGoal := rfl
+theorem step_ok : StepGoal := by
+  intro s e hs
+  exact ⟨rfl, rfl⟩
+end Spec
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("lean-bridge/cases.jsonl"),
+        "{\"state\":{\"count\":\"0\"},\"event\":{\"tag\":\"Set\",\"value\":{\"n\":\"2\"}},\"expected\":{\"ok\":{\"count\":\"0\"}}}\n",
+    )
+    .unwrap();
+
+    let (code, report, output) = run_verify_json(&config, &target);
+    assert_eq!(
+        code,
+        0,
+        "{report}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let conformance = &report["conformance"];
+    assert_eq!(conformance["fixture_cases_executed"], 1);
+    assert_eq!(conformance["random_valid_cases_executed"], 1);
+    assert_eq!(conformance["coverage"]["unique_inputs"], 2);
+    assert_eq!(conformance["coverage"]["transitions"]["covered"], 1);
+    assert_eq!(conformance["coverage"]["transitions"]["total"], "2");
+
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    fs::write(
+        &config,
+        random.replace("mode = \"random\"", "mode = \"exhaustive\""),
+    )
+    .unwrap();
+    run_gen_tests(&config, &target);
+    let (code, report, output) = run_verify_json(&config, &target);
+    assert_eq!(
+        code,
+        0,
+        "{report}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let conformance = &report["conformance"];
+    assert_eq!(conformance["fixture_cases_executed"], 1);
+    assert_eq!(conformance["exhaustive_valid_cases_executed"], 2);
+    assert_eq!(conformance["coverage"]["unique_inputs"], 3);
+    assert_eq!(conformance["coverage"]["transitions"]["covered"], 2);
+    assert_eq!(conformance["coverage"]["transitions"]["total"], "2");
 }

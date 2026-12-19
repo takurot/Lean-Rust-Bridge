@@ -283,6 +283,13 @@ Rustは `cargo test --locked --test lean_bridge_generated --no-run` でまずコ
 
 **Phase 3 — 高速化**　計測で通信が支配的ならバッチ化を先に評価する。変換器を導入する場合は型付きの限定式IRを定義し、未対応式を拒否する。各演算の境界値とランダム入力でLeanとの対照試験を行う。対照試験の成功だけで変換の正しさを証明済みとは扱わない。
 
+### 任意の式変換と保証範囲
+
+`transpile` は、固定した Lean 4.34.1 で elaboration 済みの公開定義から型付き式を抽出する。
+対応範囲は具体的な `UInt8` と `Bool` の引数・戻り値、定数、加減乗算、論理演算、条件式とする。
+対応しない定義と式はエラーを返す。参照定義と生成してコンパイルした Rust 関数に同一の境界値と固定 seed の乱数入力を与え、対照試験の一致を求める。
+対照試験の成功が示す範囲は実行した入力に限る。変換の正しさを形式的に証明する機能は提供しない。
+
 ## 10. 設計根拠と検証状況
 
 - [Lean — Validating a Lean Proof](https://lean-lang.org/doc/reference/latest/find/?domain=Verso.Genre.Manual.section&name=The-Lean-Language-Reference--Validating-a-Lean-Proof--The-Blue-Double-Check-Marks--Significance) は公理依存と証明の信頼範囲を確認する際の参照先。

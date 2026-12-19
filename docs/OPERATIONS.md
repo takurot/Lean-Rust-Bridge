@@ -6,7 +6,97 @@ This guide covers installation, pinned Lean 4 / Rust toolchains, integrating `le
 
 ## 1. Prerequisites & Installation
 
-### Toolchains
+### Inspect untested inputs
+
+Set `LEAN_BRIDGE_RECORD_UNCOVERED=1` for a verification run to record
+the observations. Read them from the target's run directory after a
+successful verification.
+
+```sh
+LEAN_BRIDGE_RECORD_UNCOVERED=1 lean-bridge verify
+lean-bridge coverage --uncovered --run target/lean-bridge/run-<run-id>/verify.json --target Counter
+```
+
+A completed random run scans up to 4,096 configured state and event
+pairs with its audited Lean oracle. For a complete scan, `missing_pairs`
+counts valid pairs that the run did not exercise and
+`invariant_excluded_pairs` counts pairs whose state failed the model
+invariant. Exhaustive verification uses its completed scan. These
+observations concern the configured domain. They do not establish which
+states a real system can reach.
+
+If the scan is capped or enumeration is unavailable, the full-domain
+counts are null. The report limits input examples and lists of
+unobserved error tags, state boundaries, and event payload boundaries independently, with
+truncation flags. An unobserved error can still be possible.
+Failed runs, older runs without observations, and trace runs have no
+usable single-transition observation file. The command requires matching
+verification, completion, and observation records for the selected target.
+
+### Diagnose a project before verification
+
+Run `lean-bridge doctor --config lean-bridge.toml` to diagnose the available
+Rust and Cargo versions, the pinned Lean and Lake installation, target
+configuration, Cargo.lock, fixture syntax, and generated files.
+Use `--format json` for a versioned report with a `checks` array.
+Each check has a name, status, detail, and a remediation hint when applicable.
+
+The command exits 0 if no checks fail, or 4 if at least one check fails.
+Warnings and unverified checks retain their individual statuses in both
+formats. The command probes installed toolchains without requesting an
+installation. An Elan probe checks the pinned toolchain explicitly. Check
+directory and environment overrides before running `verify`.
+Lockfile freshness and fixture semantics require `verify`, which builds
+and checks the audited reference model.
+
+### Promote a saved counterexample
+
+Run `lean-bridge promote case.json --dry-run` to preview a fixture for
+the saved target and its shrunk input. The displayed Lean result comes
+from the saved record. Review the expectation against the requirements
+and save the reviewed result as a separate JSON file such as
+`expected.json`. A result must use the fixture's `{"ok": ...}` or
+`{"err": ...}` representation.
+
+Run `lean-bridge promote case.json --approve --expected-file expected.json`
+to validate the candidate against the current audited Lean oracle and
+append it to `cases.jsonl`. Existing matching fixtures are kept. A
+conflicting expectation fails and includes the existing line number.
+Review the resulting fixture diff under the project's spec-guard policy.
+Use replay to reproduce a saved trace. Promotion supports single
+transitions.
+
+While promotion runs, keep the target's configuration and Lean sources
+stable. Concurrent promotions respect the fixture lock. If the command
+terminates abruptly and leaves `.<filename>.promote.lock`, check that
+no promotion is active and inspect the fixture before removing the lock.
+
+### Translate a limited Lean definition
+
+Build the module with the pinned Lean 4.34.1 toolchain. Run this command
+on a trusted Lake project whose public module contains the definition.
+
+```sh
+lean-bridge transpile --lean-dir spec --module Sample --definition Sample.transition --seed 42
+```
+
+The accepted expression language has up to four explicit `UInt8` or
+`Bool` arguments and one result of either type. Write direct calls to
+`UInt8.add`, `UInt8.sub`, `UInt8.mul`, `UInt8.ofNat` with a Nat
+literal, `Bool.and`, `Bool.or`, `Bool.not`, and `cond`. The compiler
+reports an error for unsupported elaborated expressions such as arbitrary
+calls, overloaded operators, recursive definitions, and user execution
+overrides. Arithmetic wraps modulo 256 in both languages.
+
+The command evaluates boundary combinations and 128 inputs generated
+from the seed, then compares the actual compiled Rust function against
+the original Lean definition. A mismatch fails and identifies the input.
+Standard output contains the emitted Rust on success. Pass `--json` for
+a report with the seed, counts, guarantee, and Rust. Differential testing
+covers the executed inputs. The result is empirical evidence and provides
+no formal proof of the translation.
+
+## Toolchains
 - **Rust**: `rustc >= 1.90.0` (`edition = "2021"`, tested up to `1.99.0`), with `rustfmt` and `clippy`.
 - **Lean 4 / Lake**: Installed via [`elan`](https://github.com/leanprover/elan) and **pinned per project** in `spec/lean-toolchain`. Phase 1 MVP is verified against:
   ```text
@@ -170,6 +260,12 @@ In `lean-bridge.toml` `[verification]`, `mode` controls how test inputs are gene
 - `mode = "random"` (default): Runs deterministic `proptest` for `proptest_cases` valid inputs while collecting coverage telemetry (`unique_inputs`, `unique_states`, `states`, `events`, `transitions`, `errors`, `boundaries`, `error_counts`, and `domain_scope`).
 - `mode = "auto"`: Computes the exact configured `(state, event)` input space in `u128`. If finite and `<= exhaustive_threshold` (default `100000`, must be `> 0`), switches automatically to duplicate-free streaming exhaustive enumeration (`CaseStage::Exhaustive`, ignoring `max_rejects`); otherwise falls back cleanly to `"random"` and records `domain_scope.fallback_reason`.
 - `mode = "exhaustive"`: Requires a finite input space `<= exhaustive_threshold`; fails before Lean compilation with `Exit 4` (`EXHAUSTIVE_THRESHOLD_EXCEEDED`) if unbounded or larger than `exhaustive_threshold`, and fails with `Exit 7` if 0 states inside `[generation.ranges]` satisfy Lean `inv`.
+
+Transition coverage counts a unique input only when both its state and its
+event fall within the configured domain, including event payload fields.
+Fixed cases outside those ranges still run and count toward the total
+executed cases. Regenerate existing Rust harnesses with `lean-bridge gen-tests`
+when updating to a release that adds the event schema.
 
 > **Interpreting `exhaustive_within_configured_domain`**: Even `transitions = 100.00%` (`exhaustive_within_configured_domain = true`) certifies conformance **strictly inside** the configured `[generation.ranges]` domain (`domain_scope.scope_disclaimer`). Unbounded integer fields (`u8`..`u64` without ranges) remain unverified outside the tested domain. Always inspect `unbounded_fields` and `configured_ranges` alongside percentage metrics.
 

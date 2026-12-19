@@ -2,6 +2,8 @@
 
 pub mod cargo_meta;
 pub mod config;
+mod coverage_cmd;
+mod doctor;
 pub mod extract;
 pub mod gen_tests;
 pub mod ident;
@@ -11,11 +13,13 @@ mod junit;
 pub mod lean_gen;
 mod lean_repro;
 mod multi_target;
+mod promote;
 pub mod replay;
 pub mod spec_guard;
 pub mod sync;
 pub mod sync_engine;
 pub mod test_gen;
+mod transpile;
 pub mod verify;
 
 use crate::cargo_meta::CargoMetaError;
@@ -142,6 +146,50 @@ pub enum Commands {
         /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
+    },
+    /// Read bounded observations of untested input pairs from a completed verify run.
+    Coverage {
+        #[arg(long, required = true)]
+        uncovered: bool,
+        /// Path to the selected target's persisted verify.json.
+        #[arg(long, value_name = "VERIFY_JSON")]
+        run: PathBuf,
+        /// Require this target ID in the saved run.
+        #[arg(long, value_name = "ID")]
+        target: Option<String>,
+    },
+    /// Diagnose toolchains, configuration, fixed cases, and generated files.
+    Doctor {
+        #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
+        format: VerifyFormat,
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+    },
+    /// Review or append a regression fixture from a saved counterexample.
+    Promote {
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+        #[arg(long, conflicts_with_all = ["approve", "expected_file"], required_unless_present = "approve")]
+        dry_run: bool,
+        #[arg(long, requires = "expected_file")]
+        approve: bool,
+        #[arg(long, value_name = "JSON", requires = "approve")]
+        expected_file: Option<PathBuf>,
+    },
+    /// Translate a supported Lean definition and compare Lean with the compiled Rust result.
+    Transpile {
+        #[arg(long, value_name = "DIR")]
+        lean_dir: PathBuf,
+        #[arg(long, value_name = "MODULE")]
+        module: String,
+        #[arg(long, value_name = "NAME")]
+        definition: String,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+        #[arg(long)]
+        json: bool,
     },
     /// Print CLI version.
     Version,
@@ -301,6 +349,10 @@ where
             stdout: out.stdout,
             stderr: out.stderr,
         };
+    }
+
+    if let Commands::Doctor { config, format } = cli.command {
+        return doctor::run(&config, format);
     }
 
     match run_parsed_non_verify(cli.command) {
@@ -484,6 +536,24 @@ fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
             Ok(outcome.summary)
         }
         Commands::LeanRepro { file, config } => lean_repro::run(&file, &config),
+        Commands::Coverage { run, target, .. } => coverage_cmd::run(&run, target.as_deref()),
+        Commands::Doctor { config, format } => {
+            let response = doctor::run(&config, format);
+            if response.exit_code == ExitCode::Success {
+                Ok(response.stdout)
+            } else {
+                Err(CliError::VerifyFailure {
+                    code: response.exit_code,
+                    message: response.stdout,
+                })
+            }
+        }
+        Commands::Promote { file, config, expected_file, .. } => {
+            promote::run(&file, &config, expected_file.as_deref())
+        }
+        Commands::Transpile { lean_dir, module, definition, seed, json } => {
+            transpile::run(&lean_dir, &module, &definition, seed, json)
+        }
         Commands::Verify { .. } | Commands::Replay { .. } | Commands::SpecGuard { .. } => {
             unreachable!("handled by caller")
         }

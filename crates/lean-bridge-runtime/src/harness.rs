@@ -1,5 +1,7 @@
 //! End-to-end conformance test harness (fixtures, proptest, classification-preserving shrink, records).
 
+mod uncovered;
+
 use crate::cases::{load_regression_cases_from_file, LoadedRegressionCase};
 use crate::coverage::{
     CoverageDimension, CoverageReport, CoverageSpec, DomainScope, ExecutionMode,
@@ -264,7 +266,13 @@ impl RunCounters {
                         &mut self.boundary_hits,
                     );
                     self.in_domain_states_random.insert(can_state.clone());
-                    self.in_domain_inputs_random.insert((can_state, can_event));
+                    if sp
+                        .event_schema
+                        .as_ref()
+                        .is_some_and(|s| s.is_in_domain(&can_event))
+                    {
+                        self.in_domain_inputs_random.insert((can_state, can_event));
+                    }
                 }
             }
         }
@@ -333,8 +341,12 @@ impl RunCounters {
         let unique_inputs = self.unique_inputs.len() + self.exhaustive_valid_inputs_new;
         let states_covered =
             self.in_domain_states_random.len() + self.exhaustive_in_domain_states_new;
-        let transitions_covered =
-            self.in_domain_inputs_random.len() + self.exhaustive_in_domain_inputs_new;
+        let has_transition_domain = spec.state_schema.is_some() && spec.event_schema.is_some();
+        let transitions_covered = if has_transition_domain {
+            self.in_domain_inputs_random.len() + self.exhaustive_in_domain_inputs_new
+        } else {
+            0
+        };
         let events_covered = spec
             .event_tags
             .iter()
@@ -352,14 +364,17 @@ impl RunCounters {
 
         let exhaustive_done =
             effective_mode == ExecutionMode::Exhaustive && self.exhaustive_scan_completed;
-        let exhaustive_within_configured_domain = exhaustive_done && exit_code == ExitCode::Success;
+        let exhaustive_within_configured_domain =
+            has_transition_domain && exhaustive_done && exit_code == ExitCode::Success;
 
         let state_total = if exhaustive_done {
             Some(self.exhaustive_valid_states_total as u128)
         } else {
             spec.configured_state_space
         };
-        let transition_total = if exhaustive_done {
+        let transition_total = if !has_transition_domain {
+            None
+        } else if exhaustive_done {
             Some(self.exhaustive_valid_cases_executed as u128)
         } else {
             spec.configured_input_space
@@ -391,12 +406,15 @@ impl RunCounters {
                 configured_input_space: spec.configured_input_space.map(|n| n.to_string()),
                 valid_state_space_in_domain: exhaustive_done
                     .then(|| self.exhaustive_valid_states_total.to_string()),
-                valid_input_space_in_domain: exhaustive_done
+                valid_input_space_in_domain: (has_transition_domain && exhaustive_done)
                     .then(|| self.exhaustive_valid_cases_executed.to_string()),
                 configured_ranges,
                 unbounded_fields: spec.unbounded_fields.clone(),
                 exhaustive_within_configured_domain,
-                scope_disclaimer: spec.build_scope_disclaimer(effective_mode, exhaustive_done),
+                scope_disclaimer: spec.build_scope_disclaimer(
+                    effective_mode,
+                    has_transition_domain && exhaustive_done,
+                ),
             },
         }
     }
@@ -586,7 +604,15 @@ where
         &step_fn,
         |started_at, counters, mode, oracle| {
             run_random_phase(
-                config, started_at, counters, mode, codec, oracle, strategy, &step_fn,
+                config,
+                started_at,
+                counters,
+                mode,
+                codec,
+                oracle,
+                strategy,
+                &step_fn,
+                |_, _| Ok(()),
             )
         },
     )
@@ -619,7 +645,24 @@ where
         &step_fn,
         |started_at, counters, mode, oracle| {
             run_random_phase(
-                config, started_at, counters, mode, codec, oracle, strategy, &step_fn,
+                config,
+                started_at,
+                counters,
+                mode,
+                codec,
+                oracle,
+                strategy,
+                &step_fn,
+                |counters, oracle| {
+                    uncovered::record_random(
+                        config,
+                        counters,
+                        codec,
+                        oracle,
+                        &state_enumerator,
+                        &event_enumerator,
+                    )
+                },
             )
         },
     )
@@ -1000,8 +1043,40 @@ where
         })
         .collect();
 
+    if let Some(schema) = spec_ref.and_then(|spec| spec.event_schema.as_ref()) {
+        if prepared_events
+            .iter()
+            .any(|ev| !schema.is_in_domain(&ev.can))
+        {
+            return finalize_run(
+                config,
+                started_at,
+                counters,
+                resolved_mode,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                "event enumerator yielded an event outside the configured domain".to_owned(),
+            );
+        }
+    }
+
     for state in state_enumerator() {
         let wire_state = codec.encode_state(&state);
+        let can_state = wire_state.to_canonical_value();
+        if spec_ref
+            .and_then(|spec| spec.state_schema.as_ref())
+            .is_some_and(|schema| !schema.is_in_domain(&can_state))
+        {
+            return finalize_run(
+                config,
+                started_at,
+                counters,
+                resolved_mode,
+                ExitCode::ConfigOrSyntaxError,
+                None,
+                "state enumerator yielded a state outside the configured domain".to_owned(),
+            );
+        }
         match oracle.validate(&wire_state) {
             Ok(false) => {
                 counters.exhaustive_rejected_cases = counters
@@ -1023,7 +1098,6 @@ where
             Ok(true) => {}
         }
 
-        let can_state = wire_state.to_canonical_value();
         let state_seen_in_fixtures = counters.fixture_states.contains(&can_state);
         let state_in_dom = counters.record_exhaustive_valid_state(spec_ref, &can_state);
 
@@ -1145,6 +1219,22 @@ where
         );
     }
 
+    if let Err(err) = uncovered::record_exhaustive(
+        config,
+        &counters,
+        prepared_events.iter().map(|event| &event.can),
+    ) {
+        return finalize_run(
+            config,
+            started_at,
+            counters,
+            resolved_mode,
+            ExitCode::RuntimeOrIpcError,
+            None,
+            format!("could not record uncovered inputs: {err}"),
+        );
+    }
+
     finalize_run(
         config,
         started_at,
@@ -1186,6 +1276,7 @@ fn run_random_phase<C, O, S, F>(
     oracle: &mut O,
     strategy: S,
     step_fn: F,
+    record_uncovered: impl FnOnce(&RunCounters, &mut O) -> Result<(), String>,
 ) -> HarnessReport
 where
     C: BridgeCodec,
@@ -1396,11 +1487,11 @@ where
     }
 
     if proptest_res.is_err()
-        || counters.random_valid_cases_executed < config.proptest_cases as usize
+        || finished.counters.random_valid_cases_executed < config.proptest_cases as usize
     {
         let diag = format!(
             "insufficient valid test cases: {} < {}",
-            counters.random_valid_cases_executed, config.proptest_cases
+            finished.counters.random_valid_cases_executed, config.proptest_cases
         );
         return finalize_run(
             config,
@@ -1410,6 +1501,18 @@ where
             ExitCode::InsufficientCases,
             None,
             diag,
+        );
+    }
+
+    if let Err(err) = record_uncovered(finished.counters, finished.oracle) {
+        return finalize_run(
+            config,
+            started_at,
+            counters,
+            resolved_mode,
+            ExitCode::RuntimeOrIpcError,
+            None,
+            format!("could not record uncovered inputs: {err}"),
         );
     }
 
@@ -2706,12 +2809,101 @@ mod tests {
                     },
                 )],
             }),
+            event_schema: Some(DomainSchema::Enum {
+                variants: vec![("Inc".to_owned(), None), ("Dec".to_owned(), None)],
+            }),
             configured_state_space: Some(state_space),
             configured_event_space: Some(2),
             configured_input_space: Some(state_space * 2),
             configured_ranges: BTreeMap::from([("State.count".to_owned(), (min, max))]),
             unbounded_fields: Vec::new(),
         }
+    }
+
+    #[test]
+    fn transition_coverage_excludes_fixed_events_outside_the_configured_domain() {
+        let mut spec = counter_coverage_spec(VerificationMode::Random, 100, 0, 0);
+        spec.event_tags = vec!["Set".to_owned()];
+        spec.event_schema = Some(crate::coverage::DomainSchema::Enum {
+            variants: vec![(
+                "Set".to_owned(),
+                Some(crate::coverage::DomainSchema::Struct {
+                    fields: vec![(
+                        "n".to_owned(),
+                        crate::coverage::DomainSchema::Uint {
+                            min: 0,
+                            max: 1,
+                            boundaries: Vec::new(),
+                        },
+                    )],
+                }),
+            )],
+        });
+        spec.configured_ranges.insert("Amount.n".to_owned(), (0, 1));
+        let state = CanonicalValue::Struct(BTreeMap::from([(
+            "count".to_owned(),
+            CanonicalValue::U8(0),
+        )]));
+        let event = |n| CanonicalValue::Enum {
+            tag: "Set".to_owned(),
+            value: Some(Box::new(CanonicalValue::Struct(BTreeMap::from([(
+                "n".to_owned(),
+                CanonicalValue::U8(n),
+            )])))),
+        };
+        let mut counters = RunCounters::from_spec(Some(&spec));
+        counters.record_valid_case_random_or_fixture(Some(&spec), state.clone(), event(2), true);
+        for _ in 0..2 {
+            counters.record_valid_case_random_or_fixture(
+                Some(&spec),
+                state.clone(),
+                event(0),
+                false,
+            );
+        }
+        counters.fixture_cases_executed = 1;
+        counters.random_valid_cases_executed = 2;
+        let report =
+            counters.build_coverage_report(&spec, ExecutionMode::Random, None, ExitCode::Success);
+        assert_eq!(report.total_valid_cases_executed, 3);
+        assert_eq!(report.unique_inputs, 2);
+        assert_eq!(report.states.covered, 1);
+        assert_eq!(report.transitions.total.as_deref(), Some("2"));
+        assert_eq!(report.transitions.covered, 1);
+        assert_eq!(report.transitions.pct_bps, Some(5_000));
+
+        counters.record_valid_case_random_or_fixture(Some(&spec), state.clone(), event(1), false);
+        let report =
+            counters.build_coverage_report(&spec, ExecutionMode::Random, None, ExitCode::Success);
+        assert_eq!(report.transitions.covered, 2);
+        assert_eq!(report.transitions.pct_bps, Some(10_000));
+
+        let mut exhaustive = RunCounters::from_spec(Some(&spec));
+        for n in [0, 2] {
+            exhaustive.record_valid_case_random_or_fixture(
+                Some(&spec),
+                state.clone(),
+                event(n),
+                true,
+            );
+        }
+        exhaustive.fixture_cases_executed = 2;
+        let state_in_domain = exhaustive.record_exhaustive_valid_state(Some(&spec), &state);
+        for n in [0, 1] {
+            exhaustive.record_exhaustive_valid_input(state_in_domain, true, &state, &event(n));
+        }
+        exhaustive.exhaustive_valid_cases_executed = 2;
+        exhaustive.exhaustive_scan_completed = true;
+        let report = exhaustive.build_coverage_report(
+            &spec,
+            ExecutionMode::Exhaustive,
+            None,
+            ExitCode::Success,
+        );
+        assert_eq!(report.total_valid_cases_executed, 4);
+        assert_eq!(report.unique_inputs, 3);
+        assert_eq!(report.transitions.total.as_deref(), Some("2"));
+        assert_eq!(report.transitions.covered, 2);
     }
 
     #[test]
@@ -2928,6 +3120,8 @@ mod tests {
         assert_eq!(cov_ns.unique_inputs, 8);
         assert_eq!(cov_ns.states.covered, 0);
         assert_eq!(cov_ns.transitions.covered, 0);
+        assert_eq!(cov_ns.transitions.pct_bps, None);
+        assert!(!cov_ns.domain_scope.exhaustive_within_configured_domain);
     }
     #[test]
     fn trace_error_policy_controls_which_steps_are_counted() {
