@@ -572,7 +572,8 @@ fn validate_ranges(
         };
         let Some(max_allowed) = prim.max_uint_value() else {
             return Err(TestGenError::InvalidInput(format!(
-                "range key '{key}' targets `bool` field, which does not accept integer ranges"
+                "field '{key}' has type `{}`, which does not accept integer ranges. Use an unsigned type (`u8`, `u16`, `u32`, or `u64`) or remove `{key}` from `[generation.ranges]`",
+                prim.rust_name()
             )));
         };
         if range.max > max_allowed {

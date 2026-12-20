@@ -64,7 +64,7 @@ impl IrPrimitive {
         }
     }
 
-    /// Returns the inclusive upper bound for unsigned integer primitives (`None` for `bool`).
+    /// Returns the inclusive upper bound for unsigned integer primitives.
     pub fn max_uint_value(self) -> Option<u64> {
         match self {
             Self::Bool | Self::I8 | Self::I16 | Self::I32 | Self::I64 => None,
