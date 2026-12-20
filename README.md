@@ -208,9 +208,14 @@ def StepGoal : Prop :=
 | `lean-bridge init --lean-version VERSION` | Implemented (`P1-1`) | Initializes Lake configuration, pins exact `4.34.1` toolchain, and emits starter `lean-bridge.toml` (protects existing files) |
 | `lean-bridge sync [--check]` | Implemented (`P1-2`, `P1-3`) | Extracts Rust AST (`syn`), computes Normalized IR + `SHA-256`, generates Lean `4.34.1` modules and starter `Models`/`Proofs` (`--check` fails `Exit 1` on drift without writing) |
 | `lean-bridge gen-tests [--check]` | Implemented (`P1-5b`) | Generates deterministic `tests/lean_bridge_generated.rs` from IR and Lean API contracts (`--check` fails `Exit 1` on drift) |
-| `lean-bridge verify [--format human\|json] [--seed U64]` | Implemented (`P1-6a`, `P2-7`) | Runs `--check` gates, builds Lean audit & oracle via Lake, executes proof/axiom audit, builds & runs Rust tests (`random`, `auto`, or `exhaustive`), checks case counts, and outputs coverage + domain-scope telemetry |
+| `lean-bridge verify [--format human\|json\|junit] [--seed U64]` | Implemented (`P1-6a`, `P2-7`) | Runs `--check` gates, builds Lean audit & oracle via Lake, executes proof/axiom audit, builds & runs Rust tests (`random`, `auto`, or `exhaustive`), checks case counts, and outputs coverage + domain-scope telemetry |
 | `lean-bridge replay FILE [--format human\|json]` | Implemented (`P1-6b`) | Re-runs sync/audit gates and executes a single saved counterexample against the current build without mutating the source `case.json` |
+| `lean-bridge lean-repro FILE` | Implemented (`P2-5b`) | Prints a Lean snippet for inspecting a saved counterexample. Use `replay` to rerun it against the current Rust build. |
 | `lean-bridge spec-guard --base-ref REF [--allow-approved-spec-changes] [--format human\|json]` | Implemented (`P2-6`) | Detects unauthorized changes to `Models/`, `cases.jsonl`, config, Cargo/build TCB, and CI workflows (`Exit 8`), enforces generated-file drift (`Exit 1`), blocks Lean `initialize`/`@[init]`, surfaces weakening signals, and requires audit (`Exit 2`) on `Proofs/` or generated changes |
+
+Save JUnit XML from standard output with `lean-bridge verify --format junit > verify.xml`.
+See [Lean counterexample reproduction](docs/OPERATIONS.md#lean-counterexample-reproduction)
+for how to run the snippet from `lean-repro`.
 
 ### Sample Configuration (`lean-bridge.toml`)
 

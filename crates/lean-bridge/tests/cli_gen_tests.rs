@@ -282,6 +282,52 @@ fn extract_ir_digest(stdout: &str) -> String {
 }
 
 #[test]
+fn cli_gen_tests_reports_the_field_type_for_unsupported_ranges() {
+    let tmp = TestTempDir::new("gen-tests-range-types");
+    let root = tmp.path();
+    let cfg_path = root.join("lean-bridge.toml");
+    write_counter_cargo_and_src(root, "counter", "counter", COUNTER_RUST_SRC);
+    write_counter_bridge_toml(root, "tests/lean_bridge_generated.rs", 3);
+    let cfg_with_range = fs::read_to_string(&cfg_path).unwrap();
+    let cfg_without_range = cfg_with_range.replace("\"State.count\" = [0, 3]\n", "");
+    let gen_tests = || {
+        Command::new(env!("CARGO_BIN_EXE_lean-bridge"))
+            .args(["gen-tests", "--config"])
+            .arg(&cfg_path)
+            .output()
+            .unwrap()
+    };
+
+    assert!(gen_tests().status.success(), "u8 accepts an integer range");
+    for rust_type in ["i8", "i16", "i32", "i64", "bool"] {
+        fs::write(
+            root.join("src/counter.rs"),
+            COUNTER_RUST_SRC.replace("count: u8", &format!("count: {rust_type}")),
+        )
+        .unwrap();
+        fs::write(&cfg_path, &cfg_with_range).unwrap();
+        let result = gen_tests();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(4), "{rust_type}: {stderr}");
+        assert!(stderr.contains("RANGE_NON_INTEGER_FIELD"), "{stderr}");
+        assert!(
+            stderr.contains(&format!("'State.count' has type `{rust_type}`")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("`u8`, `u16`, `u32`, or `u64`"), "{stderr}");
+        assert!(stderr.contains("remove `State.count`"), "{stderr}");
+
+        fs::write(&cfg_path, &cfg_without_range).unwrap();
+        let result = gen_tests();
+        assert!(
+            result.status.success(),
+            "{rust_type}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}
+
+#[test]
 fn cli_gen_tests_lifecycle_drift_safety_and_root_non_crawling() {
     let bin = env!("CARGO_BIN_EXE_lean-bridge");
     let tmp = TestTempDir::new("p1-5b-cli-lifecycle");

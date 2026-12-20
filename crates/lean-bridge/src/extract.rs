@@ -914,9 +914,12 @@ pub fn validate_config_against_ir(
                 location: field_loc,
                 code: "RANGE_NON_INTEGER_FIELD",
                 reason: format!(
-                    "field '{key}' has type `bool`, which does not accept integer ranges"
+                    "field '{key}' has type `{}`, which does not accept integer ranges",
+                    prim.rust_name()
                 ),
-                hint: "remove the range entry for boolean fields".to_owned(),
+                hint: format!(
+                    "use an unsigned type (`u8`, `u16`, `u32`, or `u64`) or remove `{key}` from `[generation.ranges]`"
+                ),
             });
             continue;
         };
