@@ -2654,6 +2654,42 @@ mod tests {
     }
 
     #[test]
+    fn generation_reports_the_field_type_for_unsupported_ranges() {
+        for primitive in [
+            IrPrimitive::I8,
+            IrPrimitive::I16,
+            IrPrimitive::I32,
+            IrPrimitive::I64,
+            IrPrimitive::Bool,
+        ] {
+            let mut ir = sample_ir();
+            let IrTypeKind::Struct { fields } = &mut ir.types[0].kind else {
+                unreachable!()
+            };
+            fields[0].ty = IrTypeRef::Primitive(primitive);
+            let mut cfg = sample_config();
+            cfg.generation
+                .ranges
+                .insert("State.count".into(), RangeSpec { min: 0, max: 3 });
+            let error = generate_rust_test_file(&ir, &sample_digest(), &cfg)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!(
+                    "'State.count' has type `{}`",
+                    primitive.rust_name()
+                )),
+                "{error}"
+            );
+            assert!(error.contains("`u8`, `u16`, `u32`, or `u64`"), "{error}");
+            assert!(error.contains("remove `State.count`"), "{error}");
+
+            cfg.generation.ranges.clear();
+            assert!(generate_rust_test_file(&ir, &sample_digest(), &cfg).is_ok());
+        }
+    }
+
+    #[test]
     fn rejects_ranges_outside_unsigned_struct_fields() {
         let digest = sample_digest();
         for (key, field_type, message) in [
