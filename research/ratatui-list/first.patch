@@ -1,0 +1,46 @@
+--- a/src/list_nav.rs
++++ b/src/list_nav.rs
+@@ -15,6 +15,7 @@
+ #[derive(Clone, Debug)]
+ pub enum Event {
+     Next,
++    First,
+ }
+
+ /// @lean_bridge model
+@@ -32,6 +33,7 @@
+     StatefulWidget::render(list, area, &mut Buffer::empty(area), &mut list_state);
+     match e {
+         Event::Next => list_state.select_next(),
++        Event::First => list_state.select_first(),
+     }
+     let selection = match list_state.selected() {
+         Some(index) => u8::try_from(index)
+--- a/spec/Models/ListNav.lean
++++ b/spec/Models/ListNav.lean
+@@ -10,6 +10,8 @@
+ def step : Step
+   | s, .Next =>
+     .ok { s with selection := UInt8.ofNat (min s.items.toNat (s.selection.toNat + 1)) }
++  | s, .First =>
++    .ok { s with selection := if s.items == 0 then 0 else 1 }
+
+ def post (s : State) (e : Event) (r : Except Error State) : Bool :=
+   match e, r with
+@@ -17,6 +19,8 @@
+     let i := s.selection.toNat
+     t.items == s.items &&
+       t.selection.toNat == (if i < s.items.toNat then i + 1 else i)
++  | .First, .ok t =>
++    t.items == s.items && t.selection.toNat == min 1 s.items.toNat
+   | _, .error _ => false
+
+ end Spec
+--- a/lean-bridge/cases.jsonl
++++ b/lean-bridge/cases.jsonl
+@@ -2,3 +2,5 @@
+ {"name":"select_first_when_unselected","state":{"items":"3","selection":"0"},"event":{"tag":"Next"},"expected":{"ok":{"items":"3","selection":"1"}}}
+ {"name":"advance_one","state":{"items":"3","selection":"1"},"event":{"tag":"Next"},"expected":{"ok":{"items":"3","selection":"2"}}}
+ {"name":"clamp_at_last_item","state":{"items":"3","selection":"3"},"event":{"tag":"Next"},"expected":{"ok":{"items":"3","selection":"3"}}}
++{"name":"first_selects_first_from_end","state":{"items":"3","selection":"3"},"event":{"tag":"First"},"expected":{"ok":{"items":"3","selection":"1"}}}
++{"name":"first_keeps_empty_unselected","state":{"items":"0","selection":"0"},"event":{"tag":"First"},"expected":{"ok":{"items":"0","selection":"0"}}}

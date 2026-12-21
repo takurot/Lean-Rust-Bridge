@@ -1,0 +1,4 @@
+{"name":"empty_remains_unselected","state":{"items":"0","selection":"0"},"event":{"tag":"Next"},"expected":{"ok":{"items":"0","selection":"0"}}}
+{"name":"select_first_when_unselected","state":{"items":"3","selection":"0"},"event":{"tag":"Next"},"expected":{"ok":{"items":"3","selection":"1"}}}
+{"name":"advance_one","state":{"items":"3","selection":"1"},"event":{"tag":"Next"},"expected":{"ok":{"items":"3","selection":"2"}}}
+{"name":"clamp_at_last_item","state":{"items":"3","selection":"3"},"event":{"tag":"Next"},"expected":{"ok":{"items":"3","selection":"3"}}}

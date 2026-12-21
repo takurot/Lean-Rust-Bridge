@@ -1,0 +1,27 @@
+schema_version = 1
+
+[[mutations]]
+id = "early_error"
+operator = "branch_condition"
+before = "Some(next) => Ok(State { count: next }),"
+after = "Some(_) => Err(Error::Full),"
+
+[[mutations]]
+id = "stale_state"
+operator = "state_update"
+before = "Some(prev) => Ok(State { count: prev }),"
+after = "Some(_) => Ok(s),"
+
+[[mutations]]
+id = "wrong_error"
+operator = "error_kind"
+before = """            } else {
+                Err(Error::Empty)"""
+after = """            } else {
+                Err(Error::Full)"""
+
+[[mutations]]
+id = "inclusive_upper_bound"
+operator = "boundary"
+before = "if s.count < 3 {"
+after = "if s.count <= 3 {"

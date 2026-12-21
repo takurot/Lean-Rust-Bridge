@@ -1,0 +1,23 @@
+schema_version = 1
+
+[project]
+rust_manifest = "Cargo.toml"
+lean_dir = "spec"
+generated_tests_path = "tests/lean_bridge_generated.rs"
+
+[target]
+id = "ListNav"
+source = "src/list_nav.rs"
+module = "list_nav"
+transition = "step"
+cases_file = "lean-bridge/cases.jsonl"
+
+[generation.ranges]
+"State.items" = [0, 3]
+"State.selection" = [0, 3]
+
+[verification]
+oracle_mode = "bridge"
+mode = "exhaustive"
+exhaustive_threshold = 32
+seed = 42

@@ -1,0 +1,9 @@
+schema_version = 1
+
+[[mutations]]
+id = "double_assignment"
+operator = "transition_destination"
+before = """        (Phase::Assigned | Phase::Executing | Phase::Paused, Event::Assign) => {
+            return Err(Error::AlreadyActive);
+        }"""
+after = """        (Phase::Assigned | Phase::Executing | Phase::Paused, Event::Assign) => Phase::Assigned,"""
