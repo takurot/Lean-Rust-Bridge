@@ -1,0 +1,24 @@
+name = "spec"
+version = "0.1.0"
+defaultTargets = ["Generated", "Models", "Proofs"]
+
+[[lean_lib]]
+name = "Generated"
+roots = ["Generated.ListNav", "Generated.Goals"]
+
+[[lean_lib]]
+name = "Models"
+roots = ["Models.ListNav"]
+
+[[lean_lib]]
+name = "Proofs"
+roots = ["Proofs.ListNav"]
+
+[[lean_exe]]
+name = "audit"
+root = "Generated.Audit"
+supportInterpreter = true
+
+[[lean_exe]]
+name = "oracle"
+root = "Generated.Oracle"

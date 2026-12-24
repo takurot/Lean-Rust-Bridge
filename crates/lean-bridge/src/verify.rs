@@ -317,13 +317,7 @@ impl VerifyRunner for SystemVerifyRunner {
     }
 
     fn cargo_build_test(&self, rust_manifest: &Path, test_target: &str) -> CommandCaptureResult {
-        let cargo_bin = resolve_cargo_bin();
-        let mut cmd = Command::new(cargo_bin);
-        cmd.args(["test", "--locked", "--manifest-path"])
-            .arg(rust_manifest)
-            .args(["--test", test_target, "--no-run", "--message-format=json"])
-            .stdin(Stdio::null());
-        run_command_captured(cmd, None, MAX_JSON_STDOUT_BYTES)
+        cargo_build_test(rust_manifest, test_target, |_| {})
     }
 
     fn run_test_binary(
@@ -2425,6 +2419,21 @@ pub(crate) fn compact_stderr(s: &str) -> String {
         }
         format!("{}...", &trimmed[..cut])
     }
+}
+
+pub(crate) fn cargo_build_test(
+    rust_manifest: &Path,
+    test_target: &str,
+    configure: impl FnOnce(&mut Command),
+) -> CommandCaptureResult {
+    let mut command = Command::new(resolve_cargo_bin());
+    command
+        .args(["test", "--locked", "--manifest-path"])
+        .arg(rust_manifest)
+        .args(["--test", test_target, "--no-run", "--message-format=json"])
+        .stdin(Stdio::null());
+    configure(&mut command);
+    run_command_captured(command, None, MAX_JSON_STDOUT_BYTES)
 }
 
 pub(crate) fn run_command_captured(

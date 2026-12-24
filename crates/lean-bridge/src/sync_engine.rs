@@ -621,7 +621,7 @@ fn scan_dir_recursive(
     Ok(())
 }
 
-fn atomic_replace_file(target: &Path, content: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_replace_file(target: &Path, content: &[u8]) -> std::io::Result<()> {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = parent.join(format!(".lean-bridge.tmp.{}.{seq}", std::process::id()));

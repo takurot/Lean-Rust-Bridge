@@ -63,17 +63,18 @@ def classify(name, process_code, report):
     raise ValueError(f"{name}: verification inconclusive at exit {process_code}: {diagnostics}")
 
 
-def prepare_project(repo, project, weak):
+def prepare_project(repo, project, weak, rewrite_runtime=True):
     shutil.copytree(
         repo / "examples" / "counter", project,
         ignore=shutil.ignore_patterns("target", ".lake", ".DS_Store", "runs"),
     )
-    manifest = project / "Cargo.toml"
-    runtime = str(repo / "crates" / "lean-bridge-runtime")
-    manifest.write_text(apply_mutation(manifest.read_text(encoding="utf-8"), Mutation(
-        "sandbox dependency", '"../../crates/lean-bridge-runtime"',
-        json.dumps(runtime, ensure_ascii=False),
-    )), encoding="utf-8")
+    if rewrite_runtime:
+        manifest = project / "Cargo.toml"
+        runtime = str(repo / "crates" / "lean-bridge-runtime")
+        manifest.write_text(apply_mutation(manifest.read_text(encoding="utf-8"), Mutation(
+            "sandbox dependency", '"../../crates/lean-bridge-runtime"',
+            json.dumps(runtime, ensure_ascii=False),
+        )), encoding="utf-8")
     if weak:
         model = project / "spec" / "Models" / "Counter.lean"
         text = model.read_text(encoding="utf-8")
@@ -141,19 +142,43 @@ def score(cli, repo, project, weak):
     }
 
 
+def run_generic_weak(cli, repo, root):
+    for name in ("Cargo.toml", "Cargo.lock"):
+        shutil.copy2(repo / name, root / name)
+    ignore = shutil.ignore_patterns("target", ".lake", ".DS_Store", "runs")
+    for name in ("crates", "examples/counter-poc"):
+        shutil.copytree(repo / name, root / name, ignore=ignore)
+    project = root / "examples" / "counter"
+    prepare_project(repo, project, True, rewrite_runtime=False)
+    for command in ("sync", "gen-tests"):
+        subprocess.run([cli, command], cwd=project, stdout=sys.stderr, check=True)
+    return subprocess.run(
+        [cli, "mutate", "--format", "json", "--seed", "42",
+         "--plan", project / "mutations" / "verification.toml",
+         "--config", project / "lean-bridge.toml", "--workspace-root", root],
+        cwd=project, check=False,
+    ).returncode
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--lean-bridge", default="lean-bridge", help="path to the built lean-bridge CLI")
     parser.add_argument("--weak-demo", action="store_true", help="use deliberately sparse synthetic coverage")
+    parser.add_argument("--generic", action="store_true", help="use the mutate CLI on the weak profile")
     args = parser.parse_args()
+    if args.generic and not args.weak_demo:
+        parser.error("--generic requires --weak-demo")
     cli = shutil.which(args.lean_bridge)
     if cli is None:
         parser.error("lean-bridge CLI not found; build it first and pass --lean-bridge")
     try:
         with tempfile.TemporaryDirectory(prefix="lean-bridge-mutation-",
                                          dir=os.environ.get("LEAN_BRIDGE_TEST_TMPDIR")) as sandbox:
-            report = score(str(Path(cli).resolve()), Path(__file__).resolve().parents[1],
-                           Path(sandbox) / "counter", args.weak_demo)
+            cli = str(Path(cli).resolve())
+            repo = Path(__file__).resolve().parents[1]
+            if args.generic:
+                return run_generic_weak(cli, repo, Path(sandbox))
+            report = score(cli, repo, Path(sandbox) / "counter", args.weak_demo)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"mutation score unavailable: {error}", file=sys.stderr)
         return 1

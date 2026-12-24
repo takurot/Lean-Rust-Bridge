@@ -1,0 +1,128 @@
+{
+  "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+  "tools": {
+    "cargo": "cargo 1.99.0 (5f94df478 2026-08-27)",
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)\nbinary: rustc\ncommit-hash: b940084d7eb6a299eb4bfeb8e34901bc051e7ac4\ncommit-date: 2026-09-28\nhost: aarch64-apple-darwin\nrelease: 1.99.0\nLLVM version: 23.1.1",
+    "lean-bridge": "lean-bridge 0.1.0"
+  },
+  "historical": "ecfd84e22aef9862a2d43940daa40dbd49b4085e",
+  "fixed": "0b1cb6364dc76f8e827b2c417a43a3411c38dcd2",
+  "native_test_sha256": "133ee3ea5991be68dc0f184c6dfed63b02a34f9f363ad0476a2b024fb82a7d23",
+  "rows": {
+    "fixed": {
+      "revision": "0b1cb6364dc76f8e827b2c417a43a3411c38dcd2",
+      "native": {
+        "outcome": "passed",
+        "passed_tests": 65,
+        "failed_tests": 0,
+        "exit_code": 0,
+        "seconds": 87.07075154175982
+      },
+      "bridge": {
+        "outcome": "passed",
+        "exhaustive_valid_cases": 10,
+        "exit_code": 0,
+        "seconds": 109.97089299978688
+      }
+    },
+    "historical": {
+      "revision": "ecfd84e22aef9862a2d43940daa40dbd49b4085e",
+      "native": {
+        "outcome": "passed",
+        "passed_tests": 65,
+        "failed_tests": 0,
+        "exit_code": 0,
+        "seconds": 21.050292250234634
+      },
+      "bridge": {
+        "outcome": "detected",
+        "stage": "fixtures",
+        "code": "RESULT_VALUE_MISMATCH",
+        "input": {
+          "state": {
+            "items": "0",
+            "selection": "0"
+          },
+          "event": {
+            "tag": "Next"
+          }
+        },
+        "exit_code": 3,
+        "seconds": 19.24791374988854
+      }
+    },
+    "skip_item": {
+      "revision": "0b1cb6364dc76f8e827b2c417a43a3411c38dcd2",
+      "native": {
+        "outcome": "detected",
+        "passed_tests": 43,
+        "failed_tests": 22,
+        "exit_code": 101,
+        "seconds": 16.776153417304158
+      },
+      "bridge": {
+        "outcome": "detected",
+        "stage": "fixtures",
+        "code": "RESULT_VALUE_MISMATCH",
+        "input": {
+          "state": {
+            "items": "3",
+            "selection": "1"
+          },
+          "event": {
+            "tag": "Next"
+          }
+        },
+        "exit_code": 3,
+        "seconds": 19.67314212489873
+      }
+    },
+    "inflated_count": {
+      "revision": "0b1cb6364dc76f8e827b2c417a43a3411c38dcd2",
+      "native": {
+        "outcome": "passed",
+        "passed_tests": 65,
+        "failed_tests": 0,
+        "exit_code": 0,
+        "seconds": 13.419762125238776
+      },
+      "bridge": {
+        "outcome": "detected",
+        "stage": "fixtures",
+        "code": "RESULT_VALUE_MISMATCH",
+        "input": {
+          "state": {
+            "items": "0",
+            "selection": "0"
+          },
+          "event": {
+            "tag": "Next"
+          }
+        },
+        "exit_code": 3,
+        "seconds": 20.37825654167682
+      }
+    }
+  },
+  "probe_lock_sha256": "6111b3c86276ada4de050641abbc2c86403b21ec76d5faefed2f1c76b334a4c0",
+  "warm_runs": [
+    {
+      "native_seconds": 1.2630561250261962,
+      "additional_bridge_seconds": 8.909357333090156
+    },
+    {
+      "native_seconds": 0.8820869592018425,
+      "additional_bridge_seconds": 9.563980583101511
+    },
+    {
+      "native_seconds": 1.4639796251431108,
+      "additional_bridge_seconds": 11.00489699980244
+    }
+  ],
+  "maintenance": {
+    "outcome": "passed",
+    "exhaustive_valid_cases": 20,
+    "exit_code": 0,
+    "seconds": 64.50773612502962
+  }
+}

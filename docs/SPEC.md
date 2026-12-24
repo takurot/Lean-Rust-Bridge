@@ -260,6 +260,37 @@ Rustは `cargo test --locked --test lean_bridge_generated --no-run` でまずコ
 
 診断には可能な限りソース相対パス、行・列、理由、修正候補を付与する。成功時も証明名、公理集合、固定例数、有効件数、棄却数、イベント別・結果別件数、所要時間と再現情報を出す。CIの定常ジョブは固定seed、夜間はseedを変えて記録する。
 
+### Compare verification reports
+
+```sh
+lean-bridge verify --format json > current.json
+lean-bridge verify diff baseline.json current.json --format json
+```
+
+The comparison command only reads the two saved JSON files. Use the default
+human output for review or `--format json` for CI. It accepts single-target
+reports and aggregate reports produced by `verify --format json`, and matches
+them by target ID. Added and removed targets appear explicitly.
+
+The output shows the verdict and each verification stage, counterexamples,
+elapsed time, observed coverage, untested counts, and changed input hashes.
+Comparisons require matching configuration, fixture, Lean model and proof
+hashes, IR, seed and RNG. Coverage also requires completed successful runs
+with matching input ranges, execution modes and a known, equal, nonzero
+denominator for each metric. Missing information is null. The output
+records a reason when it cannot rate a comparison. The configuration hash
+covers the whole file, so even a change to ordering in that file can make
+a comparison conservative. Reordering unchanged report entries has no effect.
+Changes to Rust implementation are displayed separately as source hash changes.
+Timings are observations and do not trigger a regression.
+
+Exit 3 means the comparison found a regression under matching conditions
+(a new failed verification, added or changed counterexample, or decreased
+coverage). Exit 4 means a report could not be read or validated. Exit 0 means
+the comparison ran and found no comparable regression. CI can separately
+require `verify` to pass and inspect the comparison's reasons when it needs
+matched conditions. Save the original `verify` exit code when capturing JSON.
+
 ## 9. リリース判定と段階計画
 
 | ID | 試験 | 合格基準 |

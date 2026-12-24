@@ -13,6 +13,7 @@ mod junit;
 pub mod lean_gen;
 mod lean_repro;
 mod multi_target;
+mod mutate;
 mod promote;
 pub mod replay;
 pub mod spec_guard;
@@ -21,6 +22,7 @@ pub mod sync_engine;
 pub mod test_gen;
 mod transpile;
 pub mod verify;
+mod verify_diff;
 
 use crate::cargo_meta::CargoMetaError;
 use crate::config::ConfigError;
@@ -66,6 +68,18 @@ impl VerifyOutputFormat {
     }
 }
 
+/// Read-only actions on verification reports.
+#[derive(Debug, Subcommand)]
+pub enum VerifyAction {
+    /// Compare two saved verify JSON reports.
+    Diff {
+        baseline: PathBuf,
+        current: PathBuf,
+        #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
+        format: VerifyFormat,
+    },
+}
+
 /// Supported CLI subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
@@ -97,7 +111,10 @@ pub enum Commands {
         config: PathBuf,
     },
     /// Run all 5 verification gates sequentially and emit human, JSON, or JUnit output.
+    #[command(args_conflicts_with_subcommands = true)]
     Verify {
+        #[command(subcommand)]
+        action: Option<VerifyAction>,
         /// Output format (`human`, `json`, or `junit`).
         #[arg(long, value_enum, default_value_t = VerifyOutputFormat::Human)]
         format: VerifyOutputFormat,
@@ -110,6 +127,23 @@ pub enum Commands {
         /// Path to lean-bridge.toml (defaults to ./lean-bridge.toml).
         #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
         config: PathBuf,
+    },
+    /// Measure which intentional Rust source changes conformance detects.
+    Mutate {
+        /// TOML file specifying exact source replacements.
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long, value_enum, default_value_t = VerifyFormat::Human)]
+        format: VerifyFormat,
+        #[arg(long, value_name = "PATH", default_value = "lean-bridge.toml")]
+        config: PathBuf,
+        #[arg(long, value_name = "ID")]
+        target: Option<String>,
+        /// Copy this directory to preserve relative path dependencies and workspace layout.
+        #[arg(long, value_name = "DIR")]
+        workspace_root: Option<PathBuf>,
+        #[arg(long, value_name = "U64")]
+        seed: Option<String>,
     },
     /// Replay a saved counterexample `case.json` against the current target & spec.
     Replay {
@@ -299,6 +333,40 @@ where
         },
     };
 
+    if let Commands::Verify {
+        action: Some(action),
+        ..
+    } = cli.command
+    {
+        return verify_diff::run(action);
+    }
+
+    if let Commands::Mutate {
+        plan,
+        format,
+        config,
+        target,
+        workspace_root,
+        seed,
+    } = cli.command
+    {
+        return match mutate::run(mutate::Options {
+            plan,
+            format,
+            config,
+            target,
+            workspace_root,
+            seed,
+        }) {
+            Ok(response) => response,
+            Err(error) => CliResponse {
+                exit_code: error.exit_code(),
+                stdout: String::new(),
+                stderr: error.to_string(),
+            },
+        };
+    }
+
     if let Some(response) = multi_target::try_run_multi_command(&cli.command) {
         return response;
     }
@@ -308,6 +376,7 @@ where
         seed,
         target,
         config,
+        ..
     } = cli.command
     {
         return execute_verify(config, format, seed, target);
@@ -384,6 +453,49 @@ where
         },
     };
 
+    if let Commands::Verify {
+        action: Some(action),
+        ..
+    } = cli.command
+    {
+        let response = verify_diff::run(action);
+        return if response.exit_code == ExitCode::Success {
+            Ok(response.stdout)
+        } else {
+            Err(CliError::VerifyFailure {
+                code: response.exit_code,
+                message: [response.stdout, response.stderr].concat(),
+            })
+        };
+    }
+
+    if let Commands::Mutate {
+        plan,
+        format,
+        config,
+        target,
+        workspace_root,
+        seed,
+    } = cli.command
+    {
+        let response = mutate::run(mutate::Options {
+            plan,
+            format,
+            config,
+            target,
+            workspace_root,
+            seed,
+        })?;
+        return if response.exit_code == ExitCode::Success {
+            Ok(response.stdout)
+        } else {
+            Err(CliError::VerifyFailure {
+                code: response.exit_code,
+                message: response.stdout,
+            })
+        };
+    }
+
     if let Some(response) = multi_target::try_run_multi_command(&cli.command) {
         return if response.exit_code == ExitCode::Success {
             Ok(response.stdout)
@@ -401,6 +513,7 @@ where
         seed,
         target,
         config,
+        ..
     } = cli.command
     {
         let out = execute_verify(config, format, seed, target);
@@ -554,7 +667,7 @@ fn run_parsed_non_verify(command: Commands) -> Result<String, CliError> {
         Commands::Transpile { lean_dir, module, definition, seed, json } => {
             transpile::run(&lean_dir, &module, &definition, seed, json)
         }
-        Commands::Verify { .. } | Commands::Replay { .. } | Commands::SpecGuard { .. } => {
+        Commands::Verify { .. } | Commands::Mutate { .. } | Commands::Replay { .. } | Commands::SpecGuard { .. } => {
             unreachable!("handled by caller")
         }
     }
