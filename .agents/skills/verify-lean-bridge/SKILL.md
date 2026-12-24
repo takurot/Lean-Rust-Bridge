@@ -7,12 +7,12 @@ description: Verify Lean-Rust-Bridge through its production CLI and MCP stdio se
 
 ## Launch
 
-Run in the repository root with Rust, Python 3, jq, and the repository's pinned Lean toolchain available. Set `LEAN_BRIDGE_TEST_TMPDIR` to the absolute path of the host's test scratch directory. Use a new scratch project per run and serialize Cargo and Lake builds on low-memory hosts.
+Start a dedicated shell with `bash -e` in the repository root. Run the following sections in that shell with Rust, Python 3, jq, and the repository's pinned Lean toolchain available. Set `LEAN_BRIDGE_TEST_TMPDIR` to the absolute path of the host's test scratch directory. Use a new scratch project per run and serialize Cargo and Lake builds on low-memory hosts.
 
 ```sh
 export CARGO_BUILD_JOBS=1
-LRB_REPO=$(git rev-parse --show-toplevel)
-CARGO_TARGET_DIR="$LRB_REPO/target" cargo build --locked -p lean-bridge
+LRB_REPO=$(git rev-parse --show-toplevel) || exit
+CARGO_TARGET_DIR="$LRB_REPO/target" cargo build --locked -p lean-bridge || exit
 LRB_CLI="$LRB_REPO/target/debug/lean-bridge"
 LRB_MCP="$LRB_REPO/target/debug/lean-bridge-mcp"
 mkdir -p "${LEAN_BRIDGE_TEST_TMPDIR:?Set the test scratch directory}"
@@ -47,7 +47,7 @@ Run the real binary against the copied project. Check `passed` and inspect any w
 ```sh
 "$LRB_CLI" --version > "$LRB_EVIDENCE/version.txt"
 (
-	cd "$LRB_PROJECT"
+	cd "$LRB_PROJECT" || exit
 	"$LRB_CLI" doctor --format json
 ) > "$LRB_EVIDENCE/doctor.json"
 jq -e '.passed and .exit_code == 0' "$LRB_EVIDENCE/doctor.json"
