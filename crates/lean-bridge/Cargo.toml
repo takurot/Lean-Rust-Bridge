@@ -1,5 +1,6 @@
 [package]
 name = "lean-bridge"
+default-run = "lean-bridge"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
