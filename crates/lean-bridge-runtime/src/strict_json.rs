@@ -4,7 +4,7 @@ use crate::protocol::{WireEnum, WirePayloadEnum, WireUnitEnum};
 use crate::value::{CanonicalValue, ToCanonicalValue};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::str::FromStr;
 use thiserror::Error;
 
@@ -41,6 +41,19 @@ pub enum StrictJsonError {
 /// Validates JSON strictly without deserializing into a target Rust type.
 pub fn validate_strict(input: &str) -> Result<(), StrictJsonError> {
     validate_json_strict(input)
+}
+
+/// Validates JSON and returns the source text of each top-level object field.
+pub fn strict_object_fields(
+    input: &str,
+) -> Result<Option<BTreeMap<String, &str>>, StrictJsonError> {
+    let mut parser = StrictValidator {
+        input,
+        pos: 0,
+        object_fields: input.trim_start().starts_with('{').then(BTreeMap::new),
+    };
+    parser.validate()?;
+    Ok(parser.object_fields)
 }
 
 /// Validates JSON strictly (no duplicate keys, depth <= 128, no trailing data) and deserializes `T`.
@@ -270,30 +283,36 @@ where
 }
 
 fn validate_json_strict(input: &str) -> Result<(), StrictJsonError> {
-    let mut parser = StrictValidator {
-        bytes: input.as_bytes(),
+    StrictValidator {
+        input,
         pos: 0,
-    };
-    parser.skip_ws();
-    parser.parse_value(0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(StrictJsonError::Syntax(format!(
-            "unexpected trailing character at byte {}",
-            parser.pos
-        )));
+        object_fields: None,
     }
-    Ok(())
+    .validate()
 }
 
 struct StrictValidator<'a> {
-    bytes: &'a [u8],
+    input: &'a str,
     pos: usize,
+    object_fields: Option<BTreeMap<String, &'a str>>,
 }
 
 impl<'a> StrictValidator<'a> {
+    fn validate(&mut self) -> Result<(), StrictJsonError> {
+        self.skip_ws();
+        self.parse_value(0)?;
+        self.skip_ws();
+        if self.pos != self.input.len() {
+            return Err(StrictJsonError::Syntax(format!(
+                "unexpected trailing character at byte {}",
+                self.pos
+            )));
+        }
+        Ok(())
+    }
+
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        self.input.as_bytes().get(self.pos).copied()
     }
 
     fn next_byte(&mut self) -> Result<u8, StrictJsonError> {
@@ -367,7 +386,11 @@ impl<'a> StrictValidator<'a> {
                 )));
             }
             self.skip_ws();
+            let start = self.pos;
             self.parse_value(next_depth)?;
+            if let Some(fields) = self.object_fields.as_mut().filter(|_| next_depth == 1) {
+                fields.insert(key, &self.input[start..self.pos]);
+            }
             self.skip_ws();
             match self.next_byte()? {
                 b',' => continue,
@@ -478,14 +501,11 @@ impl<'a> StrictValidator<'a> {
                 }
                 ascii if ascii < 0x80 => out.push(ascii as char),
                 _ => {
-                    // `input` is valid UTF-8, so step back and read the full UTF-8 char.
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|e| StrictJsonError::Syntax(e.to_string()))?;
-                    let ch = rest
+                    let ch = self.input[start..]
                         .chars()
                         .next()
-                        .ok_or_else(|| StrictJsonError::Syntax("invalid UTF-8".to_owned()))?;
+                        .expect("current character");
                     out.push(ch);
                     self.pos = start + ch.len_utf8();
                 }
@@ -588,6 +608,17 @@ mod tests {
     }
 
     #[test]
+    fn returns_validated_top_level_fields_with_their_original_text() {
+        let input = r#" {"\u0069d": 18446744073709551617, "params":{"id":"nested","text":"🚁"}} "#;
+        let fields = strict_object_fields(input).unwrap().unwrap();
+        assert_eq!(fields["id"], "18446744073709551617");
+        assert_eq!(fields["params"], r#"{"id":"nested","text":"🚁"}"#);
+        assert!(strict_object_fields("[{}]").unwrap().is_none());
+        assert!(strict_object_fields(r#"{"id":1,"\u0069d":2}"#).is_err());
+        assert!(strict_object_fields(r#"{"id":1}def"#).is_err());
+    }
+
+    #[test]
     fn rejects_duplicate_keys_top_level_and_nested() {
         let top = r#"{"count":"1","count":"2"}"#;
         assert!(matches!(
@@ -599,6 +630,12 @@ mod tests {
         assert!(matches!(
             parse_strict::<BoxedCount>(escaped),
             Err(StrictJsonError::DuplicateKey(k)) if k == "count"
+        ));
+
+        let unicode = r#"{"🚁":1,"\uD83D\uDE81":2}"#;
+        assert!(matches!(
+            parse_strict::<serde_json::Value>(unicode),
+            Err(StrictJsonError::DuplicateKey(k)) if k == "🚁"
         ));
 
         let nested = r#"{"inner":{"count":"1","count":"2"}}"#;
