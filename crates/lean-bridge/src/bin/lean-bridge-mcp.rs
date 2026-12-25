@@ -1,10 +1,7 @@
 use clap::Parser;
 use lean_bridge::{run_cli_with_exit, CliResponse};
-use lean_bridge_runtime::strict_json::{parse_strict, validate_strict};
-use serde::Serialize;
-use serde_json::value::RawValue;
+use lean_bridge_runtime::strict_json::{parse_strict, strict_object_fields};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
@@ -153,9 +150,23 @@ fn dispatch(session: &mut Session, project: &Path, method: &str, params: &Value)
                 "2025-06-18" => "2025-06-18",
                 _ => PROTOCOL_VERSION,
             };
+            let client_info = &params["clientInfo"];
             if !valid_capabilities(&params["capabilities"], version)
-                || !params["clientInfo"]["name"].is_string()
-                || !params["clientInfo"]["version"].is_string()
+                || !client_info["name"].is_string()
+                || !client_info["version"].is_string()
+                || client_info
+                    .get("title")
+                    .is_some_and(|title| !title.is_string())
+                || (version == PROTOCOL_VERSION
+                    && !["description", "websiteUrl"]
+                        .iter()
+                        .all(|key| client_info.get(key).is_none_or(Value::is_string)))
+                || (version == PROTOCOL_VERSION
+                    && client_info.get("icons").is_some_and(|icons| {
+                        !icons
+                            .as_array()
+                            .is_some_and(|icons| icons.iter().all(|icon| icon["src"].is_string()))
+                    }))
             {
                 return Err(invalid_params);
             }
@@ -234,59 +245,65 @@ fn tool_result(body: Value, is_error: bool) -> Value {
     })
 }
 
-#[derive(Serialize)]
 struct Reply<'a> {
-    jsonrpc: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    id: Option<&'a RawValue>,
-    #[serde(flatten)]
-    body: ReplyBody,
+    id: Option<&'a str>,
+    result: RpcResult,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "lowercase")]
-enum ReplyBody {
-    Result(Value),
-    Error { code: i32, message: &'static str },
-}
-
-fn reply(id: Option<&RawValue>, result: RpcResult) -> Reply<'_> {
-    Reply {
-        jsonrpc: "2.0",
-        id,
-        body: match result {
-            Ok(result) => ReplyBody::Result(result),
-            Err((code, message)) => ReplyBody::Error { code, message },
-        },
+impl Reply<'_> {
+    fn write(&self, output: &mut impl Write) -> io::Result<()> {
+        output.write_all(br#"{"jsonrpc":"2.0","#)?;
+        if let Some(id) = self.id {
+            write!(output, r#""id":{id},"#)?;
+        }
+        match &self.result {
+            Ok(result) => {
+                output.write_all(br#""result":"#)?;
+                serde_json::to_writer(&mut *output, result)?;
+            }
+            Err((code, message)) => {
+                output.write_all(br#""error":"#)?;
+                serde_json::to_writer(&mut *output, &json!({"code":code,"message":message}))?;
+            }
+        }
+        output.write_all(b"}\n")?;
+        output.flush()
     }
 }
 
 fn handle_line<'a>(session: &mut Session, project: &Path, line: &'a [u8]) -> Option<Reply<'a>> {
     let unreadable_id = match session {
-        Session::Initializing("2025-06-18") | Session::Ready("2025-06-18") => Some(RawValue::NULL),
+        Session::Initializing("2025-06-18") | Session::Ready("2025-06-18") => Some("null"),
         _ => None,
     };
-    let Some(line) = std::str::from_utf8(line)
+    let message = std::str::from_utf8(line)
         .ok()
-        .filter(|line| validate_strict(line).is_ok())
-    else {
-        return Some(reply(unreadable_id, Err((-32700, "Parse error"))));
-    };
-    let Ok(message) = serde_json::from_str::<BTreeMap<String, &RawValue>>(line) else {
-        return Some(reply(unreadable_id, Err((-32600, "Invalid request"))));
+        .and_then(|line| strict_object_fields(line).ok());
+    let message = match message {
+        Some(Some(fields)) => fields,
+        result => {
+            return Some(Reply {
+                id: unreadable_id,
+                result: Err(if result.is_some() {
+                    (-32600, "Invalid request")
+                } else {
+                    (-32700, "Parse error")
+                }),
+            });
+        }
     };
     let supplied_id = message.get("id").copied();
-    let id = supplied_id
-        .filter(|id| matches!(id.get().as_bytes().first(), Some(b'"' | b'-' | b'0'..=b'9')));
+    let id =
+        supplied_id.filter(|id| matches!(id.as_bytes().first(), Some(b'"' | b'-' | b'0'..=b'9')));
     let invalid = || {
-        Some(reply(
-            id.or(unreadable_id),
-            Err((-32600, "Invalid request")),
-        ))
+        Some(Reply {
+            id: id.or(unreadable_id),
+            result: Err((-32600, "Invalid request")),
+        })
     };
     let version = message
         .get("jsonrpc")
-        .and_then(|value| serde_json::from_str::<String>(value.get()).ok());
+        .and_then(|value| serde_json::from_str::<String>(value).ok());
     if version.as_deref() != Some("2.0") {
         return invalid();
     }
@@ -299,13 +316,13 @@ fn handle_line<'a>(session: &mut Session, project: &Path, line: &'a [u8]) -> Opt
     }
     let Some(method) = message
         .get("method")
-        .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
+        .and_then(|value| serde_json::from_str::<String>(value).ok())
     else {
         return invalid();
     };
     let raw_params = message.get("params");
     let params = raw_params
-        .and_then(|value| serde_json::from_str::<Value>(value.get()).ok())
+        .and_then(|value| serde_json::from_str::<Value>(value).ok())
         .unwrap_or(Value::Null);
     let valid_params = raw_params.is_none()
         || (params.is_object()
@@ -331,7 +348,10 @@ fn handle_line<'a>(session: &mut Session, project: &Path, line: &'a [u8]) -> Opt
     } else {
         Err((-32602, "Invalid params"))
     };
-    Some(reply(Some(id), result))
+    Some(Reply {
+        id: Some(id),
+        result,
+    })
 }
 
 fn main() -> io::Result<()> {
@@ -343,9 +363,7 @@ fn main() -> io::Result<()> {
     let mut line = Vec::new();
     while input.read_until(b'\n', &mut line)? != 0 {
         if let Some(reply) = handle_line(&mut session, &project, &line) {
-            serde_json::to_writer(&mut output, &reply)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
+            reply.write(&mut output)?;
         }
         line.clear();
     }

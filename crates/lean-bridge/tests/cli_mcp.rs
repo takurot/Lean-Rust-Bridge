@@ -143,29 +143,49 @@ fn mcp_recovers_from_invalid_frames_and_rejects_unsupported_parameters() {
     let temp = TestTempDir::new("mcp-frames");
     let mut mcp = Session::start(temp.path());
 
-    for (version, capabilities) in [
-        ("2025-11-25", json!({"roots":{"listChanged":"false"}})),
-        ("2025-11-25", json!({"sampling":{"tools":false}})),
+    for (version, extra) in [
         (
             "2025-11-25",
-            json!({"tasks":{"requests":{"sampling":false}}}),
+            json!({"capabilities":{"roots":{"listChanged":"false"}}}),
         ),
-        ("2025-06-18", json!({"elicitation":false})),
+        (
+            "2025-11-25",
+            json!({"capabilities":{"sampling":{"tools":false}}}),
+        ),
+        (
+            "2025-11-25",
+            json!({"capabilities":{"tasks":{"requests":{"sampling":false}}}}),
+        ),
+        ("2025-06-18", json!({"capabilities":{"elicitation":false}})),
+        (
+            "2025-06-18",
+            json!({"clientInfo":{"name":"client","version":"1","title":false}}),
+        ),
+        (
+            "2025-11-25",
+            json!({"clientInfo":{"name":"client","version":"1","icons":false}}),
+        ),
     ] {
-        let rejected = mcp.request(
-            "initialize",
-            json!({
-                "protocolVersion":version,
-                "clientInfo":{"name":"integration-test","version":"1"},
-                "capabilities":capabilities,
-            }),
-        );
-        assert_eq!(rejected["error"]["code"], -32602);
+        let mut params = json!({
+            "protocolVersion":version,
+            "clientInfo":{"name":"integration-test","version":"1"},
+            "capabilities":{},
+        });
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(mcp.request("initialize", params)["error"]["code"], -32602);
     }
-    assert_eq!(
-        mcp.initialize("2025-11-25")["protocolVersion"],
-        "2025-11-25"
+    let initialized = mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion":"2025-11-25",
+            "clientInfo":{"name":"client","version":"1","title":"Client","icons":[{"src":"https://example.com/icon.png"}]},
+            "capabilities":{"roots":{"listChanged":true},"sampling":{"tools":{}},"custom":{}},
+        }),
     );
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-11-25");
     mcp.ready();
 
     for extra in [
