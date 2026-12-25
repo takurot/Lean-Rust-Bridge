@@ -270,14 +270,11 @@ where
 }
 
 fn validate_json_strict(input: &str) -> Result<(), StrictJsonError> {
-    let mut parser = StrictValidator {
-        bytes: input.as_bytes(),
-        pos: 0,
-    };
+    let mut parser = StrictValidator { input, pos: 0 };
     parser.skip_ws();
     parser.parse_value(0)?;
     parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
+    if parser.pos != input.len() {
         return Err(StrictJsonError::Syntax(format!(
             "unexpected trailing character at byte {}",
             parser.pos
@@ -287,13 +284,13 @@ fn validate_json_strict(input: &str) -> Result<(), StrictJsonError> {
 }
 
 struct StrictValidator<'a> {
-    bytes: &'a [u8],
+    input: &'a str,
     pos: usize,
 }
 
 impl<'a> StrictValidator<'a> {
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        self.input.as_bytes().get(self.pos).copied()
     }
 
     fn next_byte(&mut self) -> Result<u8, StrictJsonError> {
@@ -478,14 +475,11 @@ impl<'a> StrictValidator<'a> {
                 }
                 ascii if ascii < 0x80 => out.push(ascii as char),
                 _ => {
-                    // `input` is valid UTF-8, so step back and read the full UTF-8 char.
                     let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..])
-                        .map_err(|e| StrictJsonError::Syntax(e.to_string()))?;
-                    let ch = rest
+                    let ch = self.input[start..]
                         .chars()
                         .next()
-                        .ok_or_else(|| StrictJsonError::Syntax("invalid UTF-8".to_owned()))?;
+                        .expect("current character");
                     out.push(ch);
                     self.pos = start + ch.len_utf8();
                 }
@@ -599,6 +593,12 @@ mod tests {
         assert!(matches!(
             parse_strict::<BoxedCount>(escaped),
             Err(StrictJsonError::DuplicateKey(k)) if k == "count"
+        ));
+
+        let unicode = r#"{"🚁":1,"\uD83D\uDE81":2}"#;
+        assert!(matches!(
+            parse_strict::<serde_json::Value>(unicode),
+            Err(StrictJsonError::DuplicateKey(k)) if k == "🚁"
         ));
 
         let nested = r#"{"inner":{"count":"1","count":"2"}}"#;

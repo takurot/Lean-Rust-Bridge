@@ -110,7 +110,11 @@ fn dispatch(session: &mut Session, project: &Path, method: &str, params: &Value)
         "ping" => Ok(json!({})),
         "initialize" if *session == Session::New => {
             let requested = params["protocolVersion"].as_str().ok_or(invalid_params)?;
-            if !params["capabilities"].is_object()
+            let capabilities = params["capabilities"].as_object().ok_or(invalid_params)?;
+            let valid_roots = capabilities.get("roots").is_none_or(|roots| {
+                roots.is_object() && roots.get("listChanged").is_none_or(Value::is_boolean)
+            });
+            if !valid_roots
                 || !params["clientInfo"]["name"].is_string()
                 || !params["clientInfo"]["version"].is_string()
             {
@@ -136,6 +140,9 @@ fn dispatch(session: &mut Session, project: &Path, method: &str, params: &Value)
             Ok(json!({"tools":Tool::ALL.map(Tool::definition)}))
         }
         "tools/call" => {
+            if params.get("task").is_some() {
+                return Err(invalid_params);
+            }
             let name = params["name"].as_str().ok_or(invalid_params)?;
             let tool = Tool::ALL
                 .into_iter()
@@ -200,16 +207,19 @@ fn error_response(id: Option<&Value>, code: i32, message: &str) -> Value {
     response
 }
 
-fn handle_line(session: &mut Session, project: &Path, line: &str) -> Option<Value> {
+fn handle_line(session: &mut Session, project: &Path, line: &[u8]) -> Option<Value> {
     let unreadable_id = match session {
         Session::Initializing("2025-06-18") | Session::Ready("2025-06-18") => Some(&Value::Null),
         _ => None,
     };
-    let Ok(message) = parse_strict::<Value>(line) else {
+    let Some(message) = std::str::from_utf8(line)
+        .ok()
+        .and_then(|line| parse_strict::<Value>(line).ok())
+    else {
         return Some(error_response(unreadable_id, -32700, "Parse error"));
     };
     let supplied_id = message.get("id");
-    let id = supplied_id.filter(|id| id.is_string() || id.is_i64() || id.is_u64());
+    let id = supplied_id.filter(|id| id.is_string() || id.is_number());
     let invalid = || {
         Some(error_response(
             id.or(unreadable_id),
@@ -220,11 +230,24 @@ fn handle_line(session: &mut Session, project: &Path, line: &str) -> Option<Valu
     if message["jsonrpc"] != "2.0" {
         return invalid();
     }
+    if message.get("method").is_none()
+        && (message.get("result").is_some() || message.get("error").is_some())
+    {
+        return None;
+    }
     let Some(method) = message["method"].as_str() else {
         return invalid();
     };
     let params = &message["params"];
-    let valid_params = message.get("params").is_none() || params.is_object();
+    let valid_params = message.get("params").is_none_or(|params| {
+        params.is_object()
+            && params.get("_meta").is_none_or(|meta| {
+                meta.is_object()
+                    && meta.get("progressToken").is_none_or(|token| {
+                        supplied_id.is_none() || token.is_string() || token.is_number()
+                    })
+            })
+    });
     let Some(id) = id else {
         if supplied_id.is_some() {
             return invalid();
@@ -252,12 +275,15 @@ fn main() -> io::Result<()> {
     env::set_current_dir(&project)?;
     let mut session = Session::New;
     let mut output = io::stdout().lock();
-    for line in io::stdin().lock().lines() {
-        if let Some(reply) = handle_line(&mut session, &project, &line?) {
+    let mut input = io::stdin().lock();
+    let mut line = Vec::new();
+    while input.read_until(b'\n', &mut line)? != 0 {
+        if let Some(reply) = handle_line(&mut session, &project, &line) {
             serde_json::to_writer(&mut output, &reply)?;
             output.write_all(b"\n")?;
             output.flush()?;
         }
+        line.clear();
     }
     Ok(())
 }

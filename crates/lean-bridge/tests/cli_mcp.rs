@@ -134,6 +134,65 @@ fn result(response: &Value, exit_code: i32) -> &Value {
 }
 
 #[test]
+fn mcp_recovers_from_invalid_frames_and_rejects_unsupported_parameters() {
+    let temp = TestTempDir::new("mcp-frames");
+    let mut mcp = Session::start(temp.path());
+
+    let invalid_capabilities = mcp.request(
+        "initialize",
+        json!({
+            "protocolVersion":"2025-11-25",
+            "clientInfo":{"name":"integration-test","version":"1"},
+            "capabilities":{"roots":{"listChanged":"false"}}
+        }),
+    );
+    assert_eq!(invalid_capabilities["error"]["code"], -32602);
+    assert_eq!(
+        mcp.initialize("2025-11-25")["protocolVersion"],
+        "2025-11-25"
+    );
+    mcp.ready();
+
+    for extra in [
+        json!({"task":{}}),
+        json!({"_meta":{"progressToken":false}}),
+        json!({"_meta":[]}),
+    ] {
+        let mut params = json!({"name":"verify"});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert_eq!(mcp.request("tools/call", params)["error"]["code"], -32602);
+    }
+    assert!(!temp.path().join("target").exists());
+
+    mcp.child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"\xff\n")
+        .unwrap();
+    assert_eq!(mcp.receive()["error"]["code"], -32700);
+    mcp.send(json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}));
+    writeln!(
+        mcp.child.stdin.as_mut().unwrap(),
+        r#"{{"jsonrpc":"2.0","id":-0,"method":"ping"}}"#
+    )
+    .unwrap();
+    let pong = mcp.receive();
+    assert_eq!(pong["id"].as_f64(), Some(0.0));
+    assert_eq!(pong["result"], json!({}));
+    assert_eq!(
+        mcp.request(
+            "ping",
+            json!({"_meta":{"progressToken":"準備完了","custom":true}})
+        )["result"],
+        json!({})
+    );
+}
+
+#[test]
 fn mcp_protocol_and_project_boundary() {
     let temp = TestTempDir::new("mcp-protocol");
     let project = temp.path().join("counter project");
