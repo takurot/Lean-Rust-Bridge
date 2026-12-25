@@ -36,9 +36,14 @@ impl Session {
         writeln!(self.child.stdin.as_mut().unwrap(), "{message}").unwrap();
     }
 
-    fn receive(&mut self) -> Value {
+    fn receive_line(&mut self) -> String {
         let mut line = String::new();
         assert_ne!(self.output.read_line(&mut line).unwrap(), 0);
+        line
+    }
+
+    fn receive(&mut self) -> Value {
+        let line = self.receive_line();
         serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line}"))
     }
 
@@ -138,15 +143,25 @@ fn mcp_recovers_from_invalid_frames_and_rejects_unsupported_parameters() {
     let temp = TestTempDir::new("mcp-frames");
     let mut mcp = Session::start(temp.path());
 
-    let invalid_capabilities = mcp.request(
-        "initialize",
-        json!({
-            "protocolVersion":"2025-11-25",
-            "clientInfo":{"name":"integration-test","version":"1"},
-            "capabilities":{"roots":{"listChanged":"false"}}
-        }),
-    );
-    assert_eq!(invalid_capabilities["error"]["code"], -32602);
+    for (version, capabilities) in [
+        ("2025-11-25", json!({"roots":{"listChanged":"false"}})),
+        ("2025-11-25", json!({"sampling":{"tools":false}})),
+        (
+            "2025-11-25",
+            json!({"tasks":{"requests":{"sampling":false}}}),
+        ),
+        ("2025-06-18", json!({"elicitation":false})),
+    ] {
+        let rejected = mcp.request(
+            "initialize",
+            json!({
+                "protocolVersion":version,
+                "clientInfo":{"name":"integration-test","version":"1"},
+                "capabilities":capabilities,
+            }),
+        );
+        assert_eq!(rejected["error"]["code"], -32602);
+    }
     assert_eq!(
         mcp.initialize("2025-11-25")["protocolVersion"],
         "2025-11-25"
@@ -165,6 +180,12 @@ fn mcp_recovers_from_invalid_frames_and_rejects_unsupported_parameters() {
             .extend(extra.as_object().unwrap().clone());
         assert_eq!(mcp.request("tools/call", params)["error"]["code"], -32602);
     }
+    mcp.send(json!({
+        "jsonrpc":"2.0","id":801,"method":"tools/call","params":{"name":"verify"},"result":{}
+    }));
+    let error = mcp.receive();
+    assert_eq!(error["error"]["code"], -32600);
+    assert_eq!(error["id"], 801);
     assert!(!temp.path().join("target").exists());
 
     mcp.child
@@ -175,14 +196,19 @@ fn mcp_recovers_from_invalid_frames_and_rejects_unsupported_parameters() {
         .unwrap();
     assert_eq!(mcp.receive()["error"]["code"], -32700);
     mcp.send(json!({"jsonrpc":"2.0","error":{"code":-32700,"message":"Parse error"}}));
-    writeln!(
-        mcp.child.stdin.as_mut().unwrap(),
-        r#"{{"jsonrpc":"2.0","id":-0,"method":"ping"}}"#
-    )
-    .unwrap();
-    let pong = mcp.receive();
-    assert_eq!(pong["id"].as_f64(), Some(0.0));
-    assert_eq!(pong["result"], json!({}));
+    for id in ["-0", "18446744073709551616", "18446744073709551617"] {
+        writeln!(
+            mcp.child.stdin.as_mut().unwrap(),
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"ping"}}"#
+        )
+        .unwrap();
+        let pong = mcp.receive_line();
+        assert!(pong.contains(&format!(r#""id":{id},"#)), "{pong}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&pong).unwrap()["result"],
+            json!({})
+        );
+    }
     assert_eq!(
         mcp.request(
             "ping",

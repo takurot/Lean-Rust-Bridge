@@ -51,7 +51,7 @@ Check `isError` and the CLI verdict. A nonzero CLI exit sets `isError` and prese
 
 1. Call `sync_check` to check generated Lean definitions for drift.
 2. Call `verify` and inspect the failed stage. When the report has a counterexample, compare `input`, `expected`, and `actual`. For an aggregate report, read these fields from the affected target's report.
-3. For `FIXTURE_MODEL_MISMATCH`, compare `counterexample.fixture_expected` with `counterexample.expected` and send the discrepancy to the specification owner. Apply the following steps to Rust implementation defects.
+3. For `FIXTURE_MODEL_MISMATCH`, compare the target report’s `counterexample.fixture_expected` with its top-level `expected` and send the discrepancy to the specification owner. Apply the following steps to Rust implementation defects.
 4. Correct the Rust implementation under the reviewed contract, then call `replay` with `{"case_file":"<replay_file from the report>"}`. Verify that the replay report says `resolved: true`.
 5. Run `verify` again to check all gates. Keep the reports for review.
 
