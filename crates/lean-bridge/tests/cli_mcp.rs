@@ -272,6 +272,14 @@ fn mcp_protocol_and_project_boundary() {
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["sync_check", "verify", "replay"]);
+    assert_eq!(
+        mcp.request("tools/list", json!({"cursor":"unsupported"}))["error"]["code"],
+        -32602
+    );
+    mcp.send(json!([]));
+    let invalid_envelope = mcp.receive();
+    assert_eq!(invalid_envelope["error"]["code"], -32600);
+    assert!(invalid_envelope.get("id").is_none());
     assert!(!project.join("target").exists());
     assert_eq!(mcp.call("spec_guard", json!({}))["error"]["code"], -32602);
     assert_eq!(
@@ -325,6 +333,11 @@ fn mcp_verify_preserves_audit_failure_and_replays_counterexample() {
         "2025-06-18"
     );
     mcp.ready();
+
+    writeln!(mcp.child.stdin.as_mut().unwrap(), "{{").unwrap();
+    let parse_error = mcp.receive();
+    assert_eq!(parse_error["error"]["code"], -32700);
+    assert_eq!(parse_error.get("id"), Some(&Value::Null));
 
     let verified = mcp.call("verify", json!({"target":"Counter"}));
     assert_eq!(result(&verified, 0)["report"]["audit"]["passed"], true);
